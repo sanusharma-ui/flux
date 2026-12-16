@@ -1,4 +1,4 @@
-"""Private JSON-lines bridge. Qt stays alive for settings and screen capture."""
+"""Private JSON-lines bridge between Electron FLUX HUD and Python backend runtime."""
 import json
 import sys
 import threading
@@ -7,15 +7,14 @@ from PyQt5.QtCore import QObject, QThread, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from backend import config
-from backend.services.agent import DesktopAgent
-from backend.services.browser import BrowserController
-from backend.services.commands import CommandRouter
-from backend.services.friday_service import FridayService, is_ai_error
-from backend.services.speech_recognition import listen_command, wake_word_loop
+from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, WindowsController
+from backend.services.agent import FluxAgent
+from backend.services.groq_service import GroqService, is_ai_error
 from backend.services.screenshot import capture_primary_screen
+from backend.services.speech_recognition import listen_command, wake_word_loop
 from backend.services.telegram_access import TelegramWorker
-from backend.settings_dialog import SettingsDialog
 from backend.services.weather import WeatherService
+from backend.settings_dialog import SettingsDialog
 
 
 class Job(QThread):
@@ -65,14 +64,13 @@ class Runtime(QObject):
     def __init__(self, emit):
         super().__init__()
         self.emit = emit
-        self.browser = BrowserController(config.BROWSER_CHANNEL)
-        self.reload()
         self.jobs = set()
         self.busy = False
         self.paused = False
         self.active_job_id = 0
         self.closing = False
         self.telegram = None
+        self.reload()
         self.wake_detected_signal.connect(self.wake_detected)
         self.wake_error_signal.connect(self.wake_error)
         self.wake_listener = WakeWordListener(self.wake_detected_signal.emit, self.wake_error_signal.emit)
@@ -83,8 +81,20 @@ class Runtime(QObject):
         self.wake_listener.start()
 
     def reload(self):
-        self.ai = FridayService()
-        self.agent = DesktopAgent(self.ai, CommandRouter(self.ai, browser=self.browser))
+        self.safety = SafetyGuard(
+            mouse_takeover_enabled=config.FLUX_MOUSE_TAKEOVER_GUARD,
+            confirm_sensitive=config.FLUX_CONFIRM_SENSITIVE,
+        )
+        self.screen = ScreenCapture()
+        self.controller = WindowsController(safety=self.safety)
+        self.os_executor = OSExecutor(controller=self.controller, safety=self.safety)
+        self.groq = GroqService()
+        self.agent = FluxAgent(
+            groq=self.groq,
+            safety=self.safety,
+            screen=self.screen,
+            os_executor=self.os_executor,
+        )
 
     def message(self, text, role="system"):
         self.emit({"type": "message", "role": role, "text": str(text)})
@@ -125,8 +135,8 @@ class Runtime(QObject):
     def command(self, text, remote=None):
         self.busy = True
         self.state("thinking")
-        action = (lambda: self.agent.handle(text, mail_context=f"telegram:{remote.user_id}")) if remote else (lambda: self.agent.handle(text))
-        self.job(action, lambda result, error: self.reply(result, error, remote))
+        context = f"telegram:{remote.user_id}" if remote else "desktop"
+        self.job(lambda: self.agent.handle(text, context=context), lambda result, error: self.reply(result, error, remote))
 
     def heard(self, text, error):
         self.busy = False
@@ -156,10 +166,12 @@ class Runtime(QObject):
         kind = request.get("type")
         if kind == "shutdown":
             self.closing = True
+            self.safety.abort("Shutting down FLUX.")
             self.shutdown()
             return
         if kind == "abort":
             self.active_job_id += 1
+            self.safety.abort("FLUX halted by emergency stop.")
             self.busy = False
             self.paused = True
             self.wake_listener.pause()
@@ -175,6 +187,7 @@ class Runtime(QObject):
             return
         if kind == "resume":
             self.paused = False
+            self.safety.reset()
             if not self.busy:
                 self.wake_listener.resume()
                 self.state("idle")
@@ -224,8 +237,13 @@ class Runtime(QObject):
             self.telegram.stop()
             return
         try:
-            worker = TelegramWorker(config.TELEGRAM_BOT_TOKEN, config.TELEGRAM_ALLOWED_USER_IDS,
-                                    config.TELEGRAM_WHISPER_MODEL, config.TELEGRAM_VOICE_LANGUAGE, self)
+            worker = TelegramWorker(
+                config.TELEGRAM_BOT_TOKEN,
+                config.TELEGRAM_ALLOWED_USER_IDS,
+                config.TELEGRAM_WHISPER_MODEL,
+                config.TELEGRAM_VOICE_LANGUAGE,
+                self,
+            )
             self.telegram = worker
             worker.status.connect(self.message)
             worker.task.connect(self.remote)
@@ -262,7 +280,6 @@ class Runtime(QObject):
             self.telegram.stop()
         if self.jobs or self.telegram:
             return
-        self.browser.close()
         QApplication.instance().quit()
 
 
@@ -271,12 +288,15 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
     output = sys.stdout
     sys.stdout = sys.stderr  # third-party logs cannot corrupt the protocol
+
     def emit(event):
         output.write(json.dumps(event, ensure_ascii=True) + "\n")
         output.flush()
+
     app = QApplication([])
     app.setQuitOnLastWindowClosed(False)
     runtime = Runtime(emit)
+
     def read():
         for line in sys.stdin:
             try:
@@ -284,6 +304,7 @@ def main():
             except ValueError:
                 continue
         runtime.incoming.emit({"type": "shutdown"})
+
     threading.Thread(target=read, daemon=True).start()
     return app.exec_()
 

@@ -1,0 +1,512 @@
+"""Native Windows OS controller using Win32 SendInput, DPI-aware coordinates, and window APIs."""
+
+import ctypes
+from ctypes import wintypes
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+import webbrowser
+
+from backend.os_control.safety import SafetyGuard, SafetyViolation
+from backend.os_control.screen import norm_to_pixel
+
+
+# Ensure process is Per-Monitor DPI aware so screen capture and cursor pixels align 1:1.
+def _enable_dpi_awareness() -> None:
+    if os.name != "nt":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_enable_dpi_awareness()
+
+# Win32 SendInput constants and structures
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
+
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
+SW_RESTORE = 9
+
+ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("_u",)
+    _fields_ = [("type", wintypes.DWORD), ("_u", _INPUT_UNION)]
+
+
+# Virtual-Key map for common keys and modifiers
+VK_MAP: Dict[str, int] = {
+    "backspace": 0x08,
+    "bs": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "menu": 0x12,
+    "pause": 0x13,
+    "capslock": 0x14,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "pageup": 0x21,
+    "pgup": 0x21,
+    "pagedown": 0x22,
+    "pgdn": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "printscreen": 0x2C,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "win": 0x5B,
+    "windows": 0x5B,
+    "super": 0x5B,
+    "meta": 0x5B,
+    "f1": 0x70,
+    "f2": 0x71,
+    "f3": 0x72,
+    "f4": 0x73,
+    "f5": 0x74,
+    "f6": 0x75,
+    "f7": 0x76,
+    "f8": 0x77,
+    "f9": 0x78,
+    "f10": 0x79,
+    "f11": 0x7A,
+    "f12": 0x7B,
+    "volumeup": 0xAF,
+    "volumedown": 0xAE,
+    "volumemute": 0xAD,
+    "playpause": 0xB3,
+    "nexttrack": 0xB0,
+    "prevtrack": 0xB1,
+}
+
+EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
+
+# Direct executable / URI shortcuts for common Windows applications
+APP_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "notepad": ("notepad.exe",),
+    "calculator": ("calc.exe",),
+    "calc": ("calc.exe",),
+    "explorer": ("explorer.exe",),
+    "file explorer": ("explorer.exe",),
+    "files": ("explorer.exe",),
+    "chrome": ("chrome.exe",),
+    "google chrome": ("chrome.exe",),
+    "edge": ("msedge.exe",),
+    "microsoft edge": ("msedge.exe",),
+    "paint": ("mspaint.exe",),
+    "task manager": ("taskmgr.exe",),
+    "settings": ("ms-settings:",),
+    "whatsapp": ("whatsapp:",),
+    "spotify": ("spotify:",),
+    "terminal": ("wt.exe", "powershell.exe"),
+    "powershell": ("powershell.exe",),
+    "cmd": ("cmd.exe",),
+    "command prompt": ("cmd.exe",),
+    "vscode": ("code.cmd", "Code.exe"),
+    "vs code": ("code.cmd", "Code.exe"),
+    "visual studio code": ("code.cmd", "Code.exe"),
+}
+
+
+def resolve_vk(key_name: str) -> int:
+    key = key_name.strip().lower()
+    if key in VK_MAP:
+        return VK_MAP[key]
+    if len(key) == 1 and ("a" <= key <= "z" or "0" <= key <= "9"):
+        return ord(key.upper())
+    raise SafetyViolation(f"Unknown key name: {key_name!r}")
+
+
+class WindowsController:
+    """Controls mouse, keyboard, apps, and windows natively on Windows."""
+
+    def __init__(self, safety: Optional[SafetyGuard] = None):
+        self.user32 = ctypes.windll.user32 if os.name == "nt" else None
+        self.safety = safety or SafetyGuard(cursor_provider=self.get_cursor_pos)
+        if self.safety._cursor_provider is None:
+            self.safety._cursor_provider = self.get_cursor_pos
+
+    def get_screen_size(self) -> Tuple[int, int]:
+        if not self.user32:
+            return 1920, 1080
+        w = int(self.user32.GetSystemMetrics(SM_CXSCREEN))
+        h = int(self.user32.GetSystemMetrics(SM_CYSCREEN))
+        return max(1, w), max(1, h)
+
+    def get_cursor_pos(self) -> Tuple[int, int]:
+        if not self.user32:
+            return 0, 0
+        pt = wintypes.POINT()
+        self.user32.GetCursorPos(ctypes.byref(pt))
+        return int(pt.x), int(pt.y)
+
+    def _send_inputs(self, items: List[INPUT]) -> None:
+        if not self.user32 or not items:
+            return
+        arr = (INPUT * len(items))(*items)
+        self.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+
+    def _abs_mouse_coords(self, px: int, py: int) -> Tuple[int, int]:
+        w, h = self.get_screen_size()
+        ax = int(round((max(0, min(w - 1, px)) * 65535) / max(1, w - 1)))
+        ay = int(round((max(0, min(h - 1, py)) * 65535) / max(1, h - 1)))
+        return ax, ay
+
+    def _move_pixel(self, px: int, py: int) -> None:
+        self.safety.check()
+        ax, ay = self._abs_mouse_coords(px, py)
+        inp = INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(dx=ax, dy=ay, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0),
+        )
+        self._send_inputs([inp])
+        self.safety.record_agent_cursor(px, py)
+
+    def move(self, nx: float, ny: float) -> Tuple[int, int]:
+        nx = self.safety.validate_norm_coord(nx, "x")
+        ny = self.safety.validate_norm_coord(ny, "y")
+        w, h = self.get_screen_size()
+        px, py = norm_to_pixel(nx, ny, w, h)
+        self._move_pixel(px, py)
+        return px, py
+
+    def click(self, nx: float, ny: float, button: str = "left", clicks: int = 1) -> Tuple[int, int]:
+        btn = button.strip().lower()
+        if btn not in {"left", "right", "middle"}:
+            raise SafetyViolation(f"Unsupported mouse button: {button!r}")
+        count = max(1, min(3, int(clicks)))
+        px, py = self.move(nx, ny)
+        self.safety.sleep_interruptible(0.03)
+
+        down_flag, up_flag = {
+            "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        }[btn]
+
+        for idx in range(count):
+            self.safety.check()
+            self._send_inputs([
+                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)),
+                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
+            ])
+            if idx + 1 < count:
+                self.safety.sleep_interruptible(0.06)
+        return px, py
+
+    def double_click(self, nx: float, ny: float) -> Tuple[int, int]:
+        return self.click(nx, ny, button="left", clicks=2)
+
+    def right_click(self, nx: float, ny: float) -> Tuple[int, int]:
+        return self.click(nx, ny, button="right", clicks=1)
+
+    def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, steps: int = 12) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        nx1 = self.safety.validate_norm_coord(nx1, "x1")
+        ny1 = self.safety.validate_norm_coord(ny1, "y1")
+        nx2 = self.safety.validate_norm_coord(nx2, "x2")
+        ny2 = self.safety.validate_norm_coord(ny2, "y2")
+        w, h = self.get_screen_size()
+        x1, y1 = norm_to_pixel(nx1, ny1, w, h)
+        x2, y2 = norm_to_pixel(nx2, ny2, w, h)
+
+        self._move_pixel(x1, y1)
+        self.safety.sleep_interruptible(0.04)
+        self._send_inputs([
+            INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0))
+        ])
+        try:
+            n_steps = max(2, min(40, int(steps)))
+            for i in range(1, n_steps + 1):
+                self.safety.check()
+                ix = int(round(x1 + (x2 - x1) * (i / n_steps)))
+                iy = int(round(y1 + (y2 - y1) * (i / n_steps)))
+                self._move_pixel(ix, iy)
+                self.safety.sleep_interruptible(0.015)
+        finally:
+            self._send_inputs([
+                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0))
+            ])
+        return (x1, y1), (x2, y2)
+
+    def scroll(self, amount: int, nx: Optional[float] = None, ny: Optional[float] = None) -> int:
+        if nx is not None and ny is not None:
+            self.move(nx, ny)
+        self.safety.check()
+        # Positive = scroll up, negative = scroll down; 1 notch = 120 WHEEL_DELTA.
+        clamped = max(-25, min(25, int(amount)))
+        delta = clamped * 120
+        inp = INPUT(
+            type=INPUT_MOUSE,
+            mi=MOUSEINPUT(dx=0, dy=0, mouseData=ctypes.c_uint32(delta).value, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
+        )
+        self._send_inputs([inp])
+        return clamped
+
+    def type_text(self, text: str, press_enter: bool = False) -> int:
+        """Type arbitrary Unicode text (English, Hindi, Hinglish, symbols) via KEYEVENTF_UNICODE."""
+        if not isinstance(text, str):
+            raise SafetyViolation("text must be a string.")
+        if len(text) > 4000:
+            raise SafetyViolation("text exceeds maximum length of 4000 characters.")
+        self.safety.check()
+
+        # Encode as UTF-16LE code units so surrogate pairs (emoji) and Devanagari work cleanly.
+        encoded = text.encode("utf-16-le")
+        code_units = [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
+
+        # Send in small batches so abort_event can interrupt mid-typing if needed.
+        batch: List[INPUT] = []
+        for idx, unit in enumerate(code_units):
+            if unit == 0x000A:  # newline -> Enter
+                if batch:
+                    self._send_inputs(batch)
+                    batch.clear()
+                self.press_key("enter")
+                continue
+            if unit == 0x000D:
+                continue
+            batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)))
+            batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)))
+            if len(batch) >= 32:
+                self.safety.check()
+                self._send_inputs(batch)
+                batch.clear()
+                time.sleep(0.004)
+        if batch:
+            self.safety.check()
+            self._send_inputs(batch)
+
+        if press_enter:
+            self.safety.sleep_interruptible(0.03)
+            self.press_key("enter")
+        return len(text)
+
+    def press_key(self, key: str) -> str:
+        self.safety.check()
+        vk = resolve_vk(key)
+        ext = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
+        self._send_inputs([
+            INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=ext, time=0, dwExtraInfo=0)),
+            INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=ext | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
+        ])
+        return key.strip().lower()
+
+    def hotkey(self, keys: List[str]) -> List[str]:
+        normalized = self.safety.validate_hotkey(keys)
+        self.safety.check()
+        vks = [resolve_vk(k) for k in normalized]
+        downs = [
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0, time=0, dwExtraInfo=0),
+            )
+            for vk in vks
+        ]
+        ups = [
+            INPUT(
+                type=INPUT_KEYBOARD,
+                ki=KEYBDINPUT(
+                    wVk=vk,
+                    wScan=0,
+                    dwFlags=(KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0) | KEYEVENTF_KEYUP,
+                    time=0,
+                    dwExtraInfo=0,
+                ),
+            )
+            for vk in reversed(vks)
+        ]
+        self._send_inputs(downs)
+        try:
+            self.safety.sleep_interruptible(0.04)
+        finally:
+            self._send_inputs(ups)
+        return normalized
+
+    def get_active_window(self) -> Dict[str, object]:
+        if not self.user32:
+            return {"title": "", "hwnd": 0}
+        hwnd = self.user32.GetForegroundWindow()
+        if not hwnd:
+            return {"title": "", "hwnd": 0}
+        length = self.user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        self.user32.GetWindowTextW(hwnd, buf, length + 1)
+        return {"title": buf.value.strip(), "hwnd": int(hwnd)}
+
+    def list_windows(self, limit: int = 25) -> List[Dict[str, object]]:
+        if not self.user32:
+            return []
+        windows: List[Dict[str, object]] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum_proc(hwnd, _lparam):
+            if not self.user32.IsWindowVisible(hwnd):
+                return True
+            length = self.user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            self.user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value.strip()
+            if title and title.lower() not in {"program manager", "flux"}:
+                windows.append({"title": title, "hwnd": int(hwnd)})
+            return len(windows) < limit
+
+        self.user32.EnumWindows(_enum_proc, 0)
+        return windows
+
+    def focus_window(self, query: str) -> str:
+        self.safety.check()
+        needle = query.strip().lower()
+        if not needle:
+            raise SafetyViolation("Window title query cannot be empty.")
+        for win in self.list_windows(limit=60):
+            title = str(win["title"])
+            if needle in title.lower():
+                hwnd = int(win["hwnd"])
+                if self.user32:
+                    self.user32.ShowWindow(hwnd, SW_RESTORE)
+                    self.user32.SetForegroundWindow(hwnd)
+                return title
+        raise RuntimeError(f"No visible window matching {query!r} was found.")
+
+    def _find_start_menu_shortcut(self, query: str) -> Optional[Path]:
+        needle = query.strip().lower()
+        roots = [
+            Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+            Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        ]
+        partial: Optional[Path] = None
+        for root in roots:
+            if not root.is_dir():
+                continue
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.lower()
+                if stem == needle:
+                    return lnk
+                if needle in stem and partial is None:
+                    partial = lnk
+        return partial
+
+    def open_app(self, name: str) -> str:
+        self.safety.check()
+        clean = name.strip()
+        if not clean or len(clean) > 120:
+            raise SafetyViolation("Application name must be between 1 and 120 characters.")
+        if any(ch in clean for ch in (";", "&", "|", "`", "$", "\n", "\r")):
+            raise SafetyViolation("Application name contains disallowed shell characters.")
+
+        key = clean.lower()
+        # 1. Try known aliases / URI protocols
+        if key in APP_ALIASES:
+            for target in APP_ALIASES[key]:
+                try:
+                    if target.endswith(":"):
+                        os.startfile(target)
+                        return clean
+                    subprocess.Popen([target], close_fds=True)
+                    return clean
+                except OSError:
+                    continue
+
+        # 2. Try Start Menu shortcut match
+        shortcut = self._find_start_menu_shortcut(clean)
+        if shortcut is not None:
+            os.startfile(str(shortcut))
+            return shortcut.stem
+
+        # 3. Try direct executable name (without shell=True)
+        try:
+            subprocess.Popen([clean], close_fds=True)
+            return clean
+        except OSError as exc:
+            raise RuntimeError(f"Could not launch app {clean!r}: {exc}") from exc
+
+    def open_url(self, url: str) -> str:
+        self.safety.check()
+        clean = url.strip()
+        if not clean:
+            raise SafetyViolation("URL cannot be empty.")
+        if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", clean):
+            clean = "https://" + clean
+        parsed = urlparse(clean)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise SafetyViolation(f"Only valid http/https URLs are allowed (got {url!r}).")
+        webbrowser.open(clean, new=2)
+        return clean
+
+    def wait(self, seconds: float) -> float:
+        clamped = max(0.05, min(15.0, float(seconds)))
+        self.safety.sleep_interruptible(clamped)
+        return clamped

@@ -1,8 +1,9 @@
 PyQt5>=5.15
+google-genai>=1.0
+Pillow>=10.0
+mss>=9.0
 faster-whisper>=1.1,<2
 sounddevice>=0.4.6
 numpy>=1.26
-pyttsx3>=2.90
 requests>=2.31.0
 python-dotenv>=1.0
-playwright>=1.48,<2

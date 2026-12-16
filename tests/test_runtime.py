@@ -12,16 +12,22 @@ class RuntimeTests(unittest.TestCase):
         script = '''
 from backend import config
 config.TELEGRAM_ENABLED = False
-from backend.services.friday_service import FridayService
-FridayService.ask = lambda self, prompt: '{"type":"chat"}' if 'desktop assistant planner' in prompt else 'Bridge reply: नमस्ते'
+from backend.services.groq_service import GroqService
+GroqService.ask = lambda self, prompt, system_prompt=None: 'Bridge reply: नमस्ते'
 from backend.runtime import main
 raise SystemExit(main())
 '''
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONIOENCODING="utf-8")
-        result = subprocess.run([sys.executable, "-u", "-c", script],
-            input=json.dumps({"type": "chat", "text": "Explain stars"}) + '\n',
-            cwd=Path(__file__).resolve().parents[1], env=env,
-            capture_output=True, text=True, encoding="utf-8", timeout=20)
+        result = subprocess.run(
+            [sys.executable, "-u", "-c", script],
+            input=json.dumps({"type": "chat", "text": "Explain stars"}) + "\n",
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(events[0], {"type": "ready"})
@@ -33,33 +39,38 @@ raise SystemExit(main())
         script = '''
 from backend import config
 config.TELEGRAM_ENABLED = False
-from backend.services.agent import DesktopAgent
+from backend.services.agent import FluxAgent
 import time
-def handle(self, text):
+def handle(self, text, context="desktop"):
     time.sleep(.1)
     return "Handled " + text
-DesktopAgent.handle = handle
+FluxAgent.handle = handle
 from backend.runtime import main
 raise SystemExit(main())
 '''
         requests = [{"type": "chat", "text": "first"}, {"type": "chat", "text": "second"}]
-        result = subprocess.run([sys.executable, "-u", "-c", script],
-            input='\n'.join(json.dumps(r) for r in requests) + '\n',
+        result = subprocess.run(
+            [sys.executable, "-u", "-c", script],
+            input="\n".join(json.dumps(r) for r in requests) + "\n",
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
-            capture_output=True, text=True, encoding="utf-8", timeout=20)
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         events = [json.loads(line) for line in result.stdout.splitlines()]
-        replies = [e['text'] for e in events if e.get('role') == 'flux']
-        self.assertEqual(replies, ['Handled first'])
-        self.assertTrue(any('busy' in e.get('text', '') for e in events))
+        replies = [e["text"] for e in events if e.get("role") == "flux"]
+        self.assertEqual(replies, ["Handled first"])
+        self.assertTrue(any("busy" in e.get("text", "") for e in events))
 
     def test_pause_resume_and_abort_controls(self):
         script = '''
 from backend import config
 config.TELEGRAM_ENABLED = False
-from backend.services.agent import DesktopAgent
-DesktopAgent.handle = lambda self, text: "Handled " + text
+from backend.services.agent import FluxAgent
+FluxAgent.handle = lambda self, text, context="desktop": "Handled " + text
 from backend.runtime import main
 raise SystemExit(main())
 '''
@@ -70,11 +81,16 @@ raise SystemExit(main())
             {"type": "chat", "text": "after resume"},
             {"type": "abort"},
         ]
-        result = subprocess.run([sys.executable, "-u", "-c", script],
-            input='\n'.join(json.dumps(r) for r in requests) + '\n',
+        result = subprocess.run(
+            [sys.executable, "-u", "-c", script],
+            input="\n".join(json.dumps(r) for r in requests) + "\n",
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
-            capture_output=True, text=True, encoding="utf-8", timeout=20)
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertIn({"type": "state", "status": "paused"}, events)
