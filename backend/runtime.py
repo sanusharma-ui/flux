@@ -69,6 +69,8 @@ class Runtime(QObject):
         self.reload()
         self.jobs = set()
         self.busy = False
+        self.paused = False
+        self.active_job_id = 0
         self.closing = False
         self.telegram = None
         self.wake_detected_signal.connect(self.wake_detected)
@@ -91,11 +93,17 @@ class Runtime(QObject):
         self.emit({"type": "state", "status": status})
 
     def job(self, action, callback):
+        self.active_job_id += 1
+        job_id = self.active_job_id
         job = Job(action)
         self.jobs.add(job)
-        job.done.connect(callback)
+        job.done.connect(lambda result, error: self._on_job_done(job_id, callback, result, error))
         job.finished.connect(lambda: self.finished(job))
         job.start()
+
+    def _on_job_done(self, job_id, callback, result, error):
+        if job_id == self.active_job_id:
+            callback(result, error)
 
     def finished(self, job):
         self.jobs.discard(job)
@@ -107,9 +115,10 @@ class Runtime(QObject):
         self.busy = False
         if not error and is_ai_error(result):
             error = result
-        self.message(error or result, "system" if error else "sunday")
-        self.state("error" if error else "idle")
-        self.wake_listener.resume()
+        self.message(error or result, "system" if error else "flux")
+        self.state("paused" if self.paused else ("error" if error else "idle"))
+        if not self.paused:
+            self.wake_listener.resume()
         if remote:
             remote.finish(error or result)
 
@@ -128,8 +137,9 @@ class Runtime(QObject):
         self.command(text)
 
     def wake_detected(self, transcript):
-        if self.closing or self.busy:
-            self.wake_listener.resume()
+        if self.closing or self.busy or self.paused:
+            if not self.paused:
+                self.wake_listener.resume()
             return
         self.message(f"Wake word detected: {transcript}", "system")
         self.busy = True
@@ -148,19 +158,35 @@ class Runtime(QObject):
             self.closing = True
             self.shutdown()
             return
-        if self.closing or self.busy:
-            self.message("The assistant is busy. Please wait for the current task.")
-            return
-        if kind == "chat":
-            text = request.get("text")
-            if isinstance(text, str) and text.strip() and len(text) <= 4000:
-                self.command(text.strip())
-        elif kind == "listen":
+        if kind == "abort":
+            self.active_job_id += 1
+            self.busy = False
+            self.paused = True
             self.wake_listener.pause()
-            self.busy = True
-            self.state("listening")
-            self.job(listen_command, self.heard)
-        elif kind == "settings":
+            self.state("paused")
+            self.message("FLUX halted by emergency stop. Click Resume when ready.")
+            return
+        if kind == "pause":
+            self.paused = True
+            self.wake_listener.pause()
+            if not self.busy:
+                self.state("paused")
+            self.message("FLUX paused.")
+            return
+        if kind == "resume":
+            self.paused = False
+            if not self.busy:
+                self.wake_listener.resume()
+                self.state("idle")
+            self.message("FLUX resumed.")
+            return
+        if kind == "status":
+            self.emit({"type": "status", "paused": self.paused, "busy": self.busy, "telegram": bool(self.telegram)})
+            return
+        if self.closing or self.busy:
+            self.message("FLUX is busy. Please wait for the current task or press Stop.")
+            return
+        if kind == "settings":
             self.busy = True
             self.state("working")
             dialog = SettingsDialog()
@@ -171,9 +197,23 @@ class Runtime(QObject):
                     self.message("Telegram disconnecting; reconnect to apply saved settings.")
                 self.message("Backend settings saved.")
             self.busy = False
-            self.state("idle")
-        elif kind == "telegram":
+            self.state("paused" if self.paused else "idle")
+            return
+        if kind == "telegram":
             self.toggle_telegram()
+            return
+        if self.paused:
+            self.message("FLUX is paused. Click Resume to run commands.")
+            return
+        if kind == "chat":
+            text = request.get("text")
+            if isinstance(text, str) and text.strip() and len(text) <= 4000:
+                self.command(text.strip())
+        elif kind == "listen":
+            self.wake_listener.pause()
+            self.busy = True
+            self.state("listening")
+            self.job(listen_command, self.heard)
         elif kind == "weather":
             self.busy = True
             self.state("thinking")
@@ -191,19 +231,22 @@ class Runtime(QObject):
             worker.task.connect(self.remote)
             worker.finished.connect(self.telegram_finished)
             worker.start()
+            self.emit({"type": "telegram_state", "connected": True})
         except ValueError as exc:
             self.message(str(exc))
+            self.emit({"type": "telegram_state", "connected": False})
 
     def telegram_finished(self):
         worker, self.telegram = self.telegram, None
         worker.deleteLater()
+        self.emit({"type": "telegram_state", "connected": False})
         self.message("Telegram: off")
         if self.closing:
             self.shutdown()
 
     def remote(self, task):
-        if self.closing or self.busy or task.cancelled.is_set() or not self.telegram or self.telegram.stopped.is_set():
-            task.finish("The assistant is busy or disconnected. Please try again later.")
+        if self.closing or self.busy or self.paused or task.cancelled.is_set() or not self.telegram or self.telegram.stopped.is_set():
+            task.finish("FLUX is paused, busy, or disconnected. Please try again later.")
         elif task.kind == "screenshot":
             try:
                 task.finish(capture_primary_screen())

@@ -1,4 +1,4 @@
-"""Preferences and Diagnostics modal dialog for NEO AI Assistant."""
+"""Preferences and Diagnostics modal dialog for FLUX Desktop Assistant."""
 
 from pathlib import Path
 import os
@@ -18,8 +18,8 @@ from backend.services.telegram_access import parse_allowed_ids
 class SettingsDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Preferences & System Settings")
-        self.resize(620, 560)
+        self.setWindowTitle("FLUX — Backend Settings")
+        self.resize(620, 600)
         self.setModal(True)
         self._init_ui()
         self._apply_dialog_styles()
@@ -32,10 +32,10 @@ class SettingsDialog(QDialog):
         # Header
         header = QHBoxLayout()
         title_box = QVBoxLayout()
-        title = QLabel("System Settings")
-        title.setStyleSheet("color: #ffffff; font-size: 18px; font-weight: 800;")
-        subtitle = QLabel("Configure AI backend connection, weather keys, and voice options.")
-        subtitle.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        title = QLabel("FLUX System Settings")
+        title.setStyleSheet("color: #faf7f2; font-size: 18px; font-weight: 800;")
+        subtitle = QLabel("Configure AI providers (Friday, Groq, Gemini), weather keys, and Telegram.")
+        subtitle.setStyleSheet("color: #a8a29e; font-size: 12px;")
         title_box.addWidget(title)
         title_box.addWidget(subtitle)
         header.addLayout(title_box)
@@ -49,7 +49,7 @@ class SettingsDialog(QDialog):
         ai_tab = QWidget()
         ai_layout = QVBoxLayout(ai_tab)
         ai_layout.setContentsMargins(14, 16, 14, 16)
-        ai_layout.setSpacing(12)
+        ai_layout.setSpacing(10)
 
         ai_layout.addWidget(QLabel("Friday Colab Backend URL (Ngrok)"))
         self.endpoint_input = QLineEdit()
@@ -65,8 +65,8 @@ class SettingsDialog(QDialog):
         ai_layout.addWidget(self.api_key_input)
 
         test_row = QHBoxLayout()
-        self.show_key_btn = QPushButton("Show Key")
-        self.show_key_btn.setFixedWidth(90)
+        self.show_key_btn = QPushButton("Show Keys")
+        self.show_key_btn.setFixedWidth(96)
         self.show_key_btn.clicked.connect(self._toggle_key_visibility)
         test_row.addWidget(self.show_key_btn)
         test_row.addStretch()
@@ -75,8 +75,33 @@ class SettingsDialog(QDialog):
         self.test_ai_btn.clicked.connect(self._test_ai_connection)
         test_row.addWidget(self.test_ai_btn)
         ai_layout.addLayout(test_row)
+
+        self.groq_enabled = QCheckBox("Enable Groq Fallback")
+        self.groq_enabled.setChecked(config.GROQ_ENABLED)
+        ai_layout.addWidget(self.groq_enabled)
+
+        ai_layout.addWidget(QLabel("Groq API Key"))
+        self.groq_key_input = QLineEdit()
+        self.groq_key_input.setEchoMode(QLineEdit.Password)
+        self.groq_key_input.setText(config.GROQ_API_KEY)
+        self.groq_key_input.setPlaceholderText("gsk_...")
+        ai_layout.addWidget(self.groq_key_input)
+
+        ai_layout.addWidget(QLabel("Groq Model"))
+        self.groq_model_input = QLineEdit()
+        self.groq_model_input.setText(config.GROQ_MODEL)
+        self.groq_model_input.setPlaceholderText("llama-3.3-70b-versatile")
+        ai_layout.addWidget(self.groq_model_input)
+
+        ai_layout.addWidget(QLabel("Gemini API Key (for Phase 2 Live Screen Vision)"))
+        self.gemini_key_input = QLineEdit()
+        self.gemini_key_input.setEchoMode(QLineEdit.Password)
+        self.gemini_key_input.setText(config.GEMINI_API_KEY)
+        self.gemini_key_input.setPlaceholderText("AIza...")
+        ai_layout.addWidget(self.gemini_key_input)
+
         ai_layout.addStretch()
-        self.tabs.addTab(ai_tab, "Friday AI")
+        self.tabs.addTab(ai_tab, "AI Providers")
 
         # Tab 2: Weather & Tools
         tools_tab = QWidget()
@@ -141,34 +166,26 @@ class SettingsDialog(QDialog):
         sc_layout.setSpacing(10)
 
         cheat_text = QLabel("""
-        <table style="width:100%; border-collapse:collapse; color:#cbd5e1; font-size:12px;">
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + Return / Enter</td>
-                <td style="padding:6px 0;">Send query or command</td>
+        <table style="width:100%; border-collapse:collapse; color:#d6d3d1; font-size:12px;">
+            <tr style="border-bottom: 1px solid #292524;">
+                <td style="padding:6px 0; color:#f59e0b; font-weight:bold;">Ctrl + Space</td>
+                <td style="padding:6px 0;">Toggle FLUX Edge HUD &amp; focus input</td>
             </tr>
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + Space / F2</td>
-                <td style="padding:6px 0;">Start 6-second voice recording</td>
+            <tr style="border-bottom: 1px solid #292524;">
+                <td style="padding:6px 0; color:#f59e0b; font-weight:bold;">Ctrl + Shift + X</td>
+                <td style="padding:6px 0;">Emergency Stop / Pause FLUX immediately</td>
             </tr>
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + N</td>
-                <td style="padding:6px 0;">Start fresh conversation</td>
+            <tr style="border-bottom: 1px solid #292524;">
+                <td style="padding:6px 0; color:#f59e0b; font-weight:bold;">Enter / Shift + Enter</td>
+                <td style="padding:6px 0;">Send command / insert newline</td>
             </tr>
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + L</td>
-                <td style="padding:6px 0;">Focus command prompt box</td>
-            </tr>
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + M</td>
-                <td style="padding:6px 0;">Toggle spoken replies (TTS)</td>
-            </tr>
-            <tr style="border-bottom: 1px solid #1e293b;">
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">F5</td>
-                <td style="padding:6px 0;">Refresh current weather forecast</td>
+            <tr style="border-bottom: 1px solid #292524;">
+                <td style="padding:6px 0; color:#f59e0b; font-weight:bold;">"Hey Flux"</td>
+                <td style="padding:6px 0;">Wake-word trigger for 6-second voice command</td>
             </tr>
             <tr>
-                <td style="padding:6px 0; color:#38bdf8; font-weight:bold;">Ctrl + ,</td>
-                <td style="padding:6px 0;">Open this preferences dialog</td>
+                <td style="padding:6px 0; color:#f59e0b; font-weight:bold;">Escape (in HUD)</td>
+                <td style="padding:6px 0;">Collapse FLUX back to screen edge</td>
             </tr>
         </table>
         """)
@@ -194,12 +211,12 @@ class SettingsDialog(QDialog):
         layout.addLayout(footer)
 
     def _toggle_key_visibility(self):
-        if self.api_key_input.echoMode() == QLineEdit.Password:
-            self.api_key_input.setEchoMode(QLineEdit.Normal)
-            self.show_key_btn.setText("Hide Key")
-        else:
-            self.api_key_input.setEchoMode(QLineEdit.Password)
-            self.show_key_btn.setText("Show Key")
+        show = self.api_key_input.echoMode() == QLineEdit.Password
+        mode = QLineEdit.Normal if show else QLineEdit.Password
+        self.api_key_input.setEchoMode(mode)
+        self.groq_key_input.setEchoMode(mode)
+        self.gemini_key_input.setEchoMode(mode)
+        self.show_key_btn.setText("Hide Keys" if show else "Show Keys")
 
     def _test_ai_connection(self):
         endpoint = self.endpoint_input.text().strip().rstrip("/")
@@ -250,6 +267,10 @@ class SettingsDialog(QDialog):
         settings_map = {
             "AI_ENDPOINT_URL": self.endpoint_input.text().strip().rstrip("/"),
             "FRIDAY_API_KEY": self.api_key_input.text().strip(),
+            "GROQ_ENABLED": "true" if self.groq_enabled.isChecked() else "false",
+            "GROQ_API_KEY": self.groq_key_input.text().strip(),
+            "GROQ_MODEL": self.groq_model_input.text().strip() or "llama-3.3-70b-versatile",
+            "GEMINI_API_KEY": self.gemini_key_input.text().strip(),
             "OPENWEATHER_API_KEY": self.weather_key_input.text().strip(),
             "DEFAULT_CITY": self.city_input.text().strip() or "Nagpur",
             "TELEGRAM_BOT_TOKEN": token,
@@ -278,42 +299,48 @@ class SettingsDialog(QDialog):
         finally:
             if temporary and temporary.exists():
                 temporary.unlink()
+        bool_keys = {"TELEGRAM_ENABLED", "GROQ_ENABLED"}
         for key, value in settings_map.items():
-            setattr(config, key, value == "true" if key == "TELEGRAM_ENABLED" else value)
+            setattr(config, key, value == "true" if key in bool_keys else value)
         self.accept()
 
     def _apply_dialog_styles(self):
         self.setStyleSheet("""
             QDialog {
-                background-color: #0b101c;
-                color: #f8fafc;
+                background-color: #0d0c0f;
+                color: #faf7f2;
                 font-family: 'Segoe UI', sans-serif;
             }
             QLabel {
-                color: #cbd5e1;
+                color: #d6d3d1;
                 font-size: 12px;
                 font-weight: 500;
             }
+            QCheckBox {
+                color: #e7e5e4;
+                font-size: 12px;
+                spacing: 8px;
+            }
             QLineEdit {
-                background-color: #121a2c;
-                color: #ffffff;
-                border: 1px solid #1e2c45;
+                background-color: #17151a;
+                color: #faf7f2;
+                border: 1px solid #2e2932;
                 border-radius: 8px;
                 padding: 8px 12px;
                 font-size: 13px;
             }
             QLineEdit:focus {
-                border-color: #00d2b4;
+                border-color: #f59e0b;
             }
             QTabWidget::pane {
-                border: 1px solid #1e293b;
-                background: #0f172a;
+                border: 1px solid #292524;
+                background: #141217;
                 border-radius: 10px;
                 top: -1px;
             }
             QTabBar::tab {
-                background: #111a2d;
-                color: #94a3b8;
+                background: #17151a;
+                color: #a8a29e;
                 padding: 8px 16px;
                 border-top-left-radius: 8px;
                 border-top-right-radius: 8px;
@@ -321,39 +348,39 @@ class SettingsDialog(QDialog):
                 font-weight: 600;
             }
             QTabBar::tab:selected {
-                background: #0f172a;
-                color: #00d2b4;
-                border-bottom: 2px solid #00d2b4;
+                background: #141217;
+                color: #f59e0b;
+                border-bottom: 2px solid #f59e0b;
             }
             QPushButton {
-                background: #16243d;
-                color: #e2e8f0;
-                border: 1px solid #233658;
+                background: #1f1c24;
+                color: #f5f5f4;
+                border: 1px solid #332e38;
                 border-radius: 8px;
                 padding: 8px 14px;
                 font-size: 12px;
                 font-weight: 600;
             }
             QPushButton:hover {
-                background: #1e3357;
+                background: #2b2730;
                 color: #ffffff;
             }
             QPushButton#dialogPrimaryBtn {
-                background: #00d2b4;
-                color: #090d16;
+                background: #f59e0b;
+                color: #0d0c0f;
                 font-weight: 800;
                 border: none;
             }
             QPushButton#dialogPrimaryBtn:hover {
-                background: #23e5cb;
+                background: #fbbf24;
             }
             QPushButton#dialogSecondaryBtn {
                 background: transparent;
-                border: 1px solid #24324d;
-                color: #94a3b8;
+                border: 1px solid #332e38;
+                color: #a8a29e;
             }
             QPushButton#dialogSecondaryBtn:hover {
-                background: #141f33;
-                color: #ffffff;
+                background: #1f1c24;
+                color: #faf7f2;
             }
         """)

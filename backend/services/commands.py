@@ -41,7 +41,7 @@ class CommandRouter:
         if not query:
             return "Please type or say a command."
         normalized = query.lower().rstrip(".!?")
-        normalized = re.sub(r"^(?:(?:hey|hi)\s+(?:neo|friday|jarvis)[, ]*|please\s+|(?:mere liye|mereliye)\s+)+", "", normalized).strip()
+        normalized = re.sub(r"^(?:(?:hey|hi)\s+(?:flux|neo|friday|jarvis)[, ]*|please\s+|(?:mere liye|mereliye)\s+)+", "", normalized).strip()
 
         if re.search(r"\b(?:don't|do not|dont|never|mat|nahi|nahin)\b", normalized):
             return "I won't run that action. Tell me what you would like me to do instead."

@@ -1,0 +1,33 @@
+import { contextBridge, ipcRenderer } from "electron";
+import type { FluxBridgeApi, FluxSettings, FluxSnapshot } from "../src/shared/types";
+
+const api: FluxBridgeApi = {
+  getSnapshot: () => ipcRenderer.invoke("flux:get-snapshot"),
+  sendChat: (text: string) => ipcRenderer.invoke("flux:send-chat", text),
+  triggerAction: (action) => ipcRenderer.invoke("flux:action", action),
+  setPaused: (paused: boolean) => ipcRenderer.invoke("flux:set-paused", paused),
+  emergencyStop: () => ipcRenderer.invoke("flux:emergency-stop"),
+  terminateApp: () => ipcRenderer.invoke("flux:terminate"),
+  setExpanded: (expanded: boolean) => ipcRenderer.invoke("flux:set-expanded", expanded),
+  setAuraPreview: (active: boolean) => ipcRenderer.invoke("flux:set-aura-preview", active),
+  updateSettings: (patch: Partial<FluxSettings>) => ipcRenderer.invoke("flux:update-settings", patch),
+  nudgeVertical: (deltaPx: number) => ipcRenderer.invoke("flux:nudge-vertical", deltaPx),
+  clearMessages: () => ipcRenderer.invoke("flux:clear-messages"),
+  onSnapshot: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, snapshot: FluxSnapshot) => listener(snapshot);
+    ipcRenderer.on("flux:snapshot", wrapped);
+    return () => ipcRenderer.removeListener("flux:snapshot", wrapped);
+  },
+  onFocusComposer: (listener) => {
+    const wrapped = () => listener();
+    ipcRenderer.on("flux:focus-composer", wrapped);
+    return () => ipcRenderer.removeListener("flux:focus-composer", wrapped);
+  },
+  onSpeechReply: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, text: string) => listener(text);
+    ipcRenderer.on("flux:speech-reply", wrapped);
+    return () => ipcRenderer.removeListener("flux:speech-reply", wrapped);
+  },
+};
+
+contextBridge.exposeInMainWorld("fluxApi", api);

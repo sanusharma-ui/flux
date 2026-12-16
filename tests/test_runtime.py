@@ -26,7 +26,7 @@ raise SystemExit(main())
         events = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(events[0], {"type": "ready"})
         self.assertIn({"type": "state", "status": "thinking"}, events)
-        self.assertIn({"type": "message", "role": "sunday", "text": "Bridge reply: नमस्ते"}, events)
+        self.assertIn({"type": "message", "role": "flux", "text": "Bridge reply: नमस्ते"}, events)
         self.assertEqual(events[-1], {"type": "state", "status": "idle"})
 
     def test_busy_gate_rejects_second_request(self):
@@ -50,9 +50,38 @@ raise SystemExit(main())
             capture_output=True, text=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         events = [json.loads(line) for line in result.stdout.splitlines()]
-        replies = [e['text'] for e in events if e.get('role') == 'sunday']
+        replies = [e['text'] for e in events if e.get('role') == 'flux']
         self.assertEqual(replies, ['Handled first'])
         self.assertTrue(any('busy' in e.get('text', '') for e in events))
+
+    def test_pause_resume_and_abort_controls(self):
+        script = '''
+from backend import config
+config.TELEGRAM_ENABLED = False
+from backend.services.agent import DesktopAgent
+DesktopAgent.handle = lambda self, text: "Handled " + text
+from backend.runtime import main
+raise SystemExit(main())
+'''
+        requests = [
+            {"type": "pause"},
+            {"type": "chat", "text": "blocked while paused"},
+            {"type": "resume"},
+            {"type": "chat", "text": "after resume"},
+            {"type": "abort"},
+        ]
+        result = subprocess.run([sys.executable, "-u", "-c", script],
+            input='\n'.join(json.dumps(r) for r in requests) + '\n',
+            cwd=Path(__file__).resolve().parents[1],
+            env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+            capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertIn({"type": "state", "status": "paused"}, events)
+        self.assertTrue(any("paused" in e.get("text", "").lower() for e in events))
+        self.assertTrue(any("emergency stop" in e.get("text", "").lower() for e in events))
+        replies = [e["text"] for e in events if e.get("role") == "flux"]
+        self.assertNotIn("Handled blocked while paused", replies)
 
 
 if __name__ == "__main__":

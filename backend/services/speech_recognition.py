@@ -11,7 +11,7 @@ import numpy as np
 
 
 _WORKER = Path(__file__).with_name("whisper_worker.py")
-WAKE_WORD = "hey sunday"
+WAKE_WORD = "hey flux"
 WAKE_CHECK_DURATION = 2
 
 

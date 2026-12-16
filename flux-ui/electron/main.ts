@@ -1,0 +1,266 @@
+import { app, globalShortcut, ipcMain } from "electron";
+import { randomUUID } from "node:crypto";
+import type { ChatMessage, FluxSettings, FluxSnapshot, FluxStatus, MessageRole } from "../src/shared/types";
+import { PythonBridge } from "./pythonBridge";
+import { SettingsStore } from "./settingsStore";
+import { FluxTray } from "./tray";
+import { WindowManager } from "./windowManager";
+
+const singleInstance = app.requestSingleInstanceLock();
+if (!singleInstance) {
+  app.quit();
+}
+
+let status: FluxStatus = "connecting";
+let connected = false;
+let paused = false;
+let telegramConnected = false;
+let auraPreview = false;
+let quitting = false;
+let messages: ChatMessage[] = [];
+
+let store: SettingsStore;
+let windows: WindowManager;
+let backend: PythonBridge;
+let tray: FluxTray;
+
+function isAuraActive(): boolean {
+  const settings = store.get();
+  if (!settings.screenAuraEnabled) return false;
+  if (auraPreview) return true;
+  return status === "listening" || status === "thinking" || status === "working";
+}
+
+function buildSnapshot(): FluxSnapshot {
+  return {
+    status,
+    connected,
+    paused,
+    telegramConnected,
+    expanded: windows ? windows.isExpanded() : false,
+    auraActive: isAuraActive(),
+    auraPreview,
+    settings: store.get(),
+    messages,
+  };
+}
+
+function syncAll(): void {
+  const snap = buildSnapshot();
+  windows?.setAuraVisible(snap.auraActive);
+  windows?.broadcast("flux:snapshot", snap);
+  tray?.refresh(paused, snap.settings.dockEdge);
+}
+
+function pushMessage(role: MessageRole, text: string): void {
+  const clean = text.trim();
+  if (!clean) return;
+  messages = [
+    ...messages.slice(-119),
+    { id: randomUUID(), role, text: clean, timestamp: Date.now() },
+  ];
+  syncAll();
+  if (role === "flux" && windows?.hud && !windows.hud.isDestroyed()) {
+    windows.hud.webContents.send("flux:speech-reply", clean);
+  }
+}
+
+async function terminateFlux(): Promise<void> {
+  if (quitting) return;
+  quitting = true;
+  globalShortcut.unregisterAll();
+  windows?.setAuraVisible(false);
+  tray?.destroy();
+  await backend?.stop();
+  windows?.closeAll();
+  app.quit();
+}
+
+function emergencyStop(): void {
+  paused = true;
+  auraPreview = false;
+  status = "paused";
+  if (connected) {
+    backend.send({ type: "abort" });
+  } else {
+    pushMessage("system", "Emergency stop engaged. FLUX is paused.");
+  }
+  syncAll();
+}
+
+function setPausedState(nextPaused: boolean): void {
+  paused = nextPaused;
+  if (nextPaused) {
+    auraPreview = false;
+    status = "paused";
+    backend.send({ type: "pause" });
+  } else {
+    status = connected ? "idle" : "offline";
+    backend.send({ type: "resume" });
+  }
+  syncAll();
+}
+
+function registerIpc(): void {
+  ipcMain.handle("flux:get-snapshot", () => buildSnapshot());
+
+  ipcMain.handle("flux:send-chat", (_event, rawText: unknown) => {
+    if (typeof rawText !== "string") return false;
+    const text = rawText.trim();
+    if (!text || text.length > 4000) return false;
+    pushMessage("user", text);
+    if (!connected) {
+      pushMessage("system", "Backend is offline. Restart FLUX with `python main.py`.");
+      return false;
+    }
+    return backend.send({ type: "chat", text });
+  });
+
+  ipcMain.handle("flux:action", (_event, action: unknown) => {
+    if (action !== "listen" && action !== "weather" && action !== "telegram" && action !== "settings") {
+      return false;
+    }
+    if (!connected) {
+      pushMessage("system", "Backend is offline.");
+      return false;
+    }
+    return backend.send({ type: action });
+  });
+
+  ipcMain.handle("flux:set-paused", (_event, nextPaused: unknown) => {
+    setPausedState(Boolean(nextPaused));
+  });
+
+  ipcMain.handle("flux:emergency-stop", () => {
+    emergencyStop();
+  });
+
+  ipcMain.handle("flux:terminate", async () => {
+    await terminateFlux();
+  });
+
+  ipcMain.handle("flux:set-expanded", (_event, nextExpanded: unknown) => {
+    windows.setExpanded(Boolean(nextExpanded), Boolean(nextExpanded));
+    syncAll();
+  });
+
+  ipcMain.handle("flux:set-aura-preview", (_event, nextPreview: unknown) => {
+    auraPreview = Boolean(nextPreview);
+    if (auraPreview && !store.get().screenAuraEnabled) {
+      const updated = store.update({ screenAuraEnabled: true });
+      windows.updateSettings(updated);
+    }
+    syncAll();
+  });
+
+  ipcMain.handle("flux:update-settings", (_event, patch: unknown) => {
+    const safePatch = (patch && typeof patch === "object" ? patch : {}) as Partial<FluxSettings>;
+    const updated = store.update(safePatch);
+    if (!updated.screenAuraEnabled) {
+      auraPreview = false;
+    }
+    windows.updateSettings(updated);
+    syncAll();
+    return updated;
+  });
+
+  ipcMain.handle("flux:nudge-vertical", (_event, deltaPx: unknown) => {
+    if (typeof deltaPx !== "number" || !Number.isFinite(deltaPx)) return;
+    const ratio = windows.nudgeVertical(deltaPx);
+    store.update({ verticalRatio: ratio });
+    syncAll();
+  });
+
+  ipcMain.handle("flux:clear-messages", () => {
+    messages = [];
+    syncAll();
+  });
+}
+
+function registerShortcuts(): void {
+  globalShortcut.register("CommandOrControl+Space", () => {
+    const next = !windows.isExpanded();
+    windows.setExpanded(next, next);
+    syncAll();
+  });
+
+  globalShortcut.register("CommandOrControl+Shift+X", () => {
+    emergencyStop();
+  });
+}
+
+app.whenReady().then(() => {
+  store = new SettingsStore();
+  windows = new WindowManager(store.get());
+
+  backend = new PythonBridge({
+    onReady: () => {
+      connected = true;
+      status = paused ? "paused" : "idle";
+      pushMessage("system", "FLUX core online. Say 'Hey Flux', press Ctrl+Space, or type a command.");
+    },
+    onMessage: (role, text) => {
+      pushMessage(role, text);
+    },
+    onState: (nextStatus) => {
+      status = nextStatus;
+      if (nextStatus === "paused") paused = true;
+      if (nextStatus === "idle") paused = false;
+      syncAll();
+    },
+    onTelegramState: (isConnected) => {
+      telegramConnected = isConnected;
+      syncAll();
+    },
+    onDisconnect: (reason) => {
+      connected = false;
+      telegramConnected = false;
+      status = "offline";
+      pushMessage("system", reason);
+    },
+  });
+
+  tray = new FluxTray({
+    onToggleExpand: () => {
+      const next = !windows.isExpanded();
+      windows.setExpanded(next, next);
+      syncAll();
+    },
+    onSetEdge: (edge) => {
+      const updated = store.update({ dockEdge: edge });
+      windows.updateSettings(updated);
+      syncAll();
+    },
+    onTogglePause: () => setPausedState(!paused),
+    onEmergencyStop: () => emergencyStop(),
+    onBackendSettings: () => {
+      if (connected) backend.send({ type: "settings" });
+    },
+    onTerminate: () => {
+      void terminateFlux();
+    },
+  });
+
+  registerIpc();
+  windows.createAll();
+  registerShortcuts();
+  backend.start();
+
+  app.on("second-instance", () => {
+    windows.setExpanded(true, true);
+    syncAll();
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (!quitting) {
+    // Keep alive in tray unless terminated explicitly.
+  }
+});
+
+app.on("before-quit", (event) => {
+  if (!quitting) {
+    event.preventDefault();
+    void terminateFlux();
+  }
+});

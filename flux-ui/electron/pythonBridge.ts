@@ -1,0 +1,141 @@
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import type { FluxStatus, MessageRole } from "../src/shared/types";
+
+export interface PythonBridgeCallbacks {
+  onReady: () => void;
+  onMessage: (role: MessageRole, text: string) => void;
+  onState: (status: FluxStatus) => void;
+  onTelegramState: (connected: boolean) => void;
+  onDisconnect: (reason: string) => void;
+}
+
+/** Private stdio JSON-lines bridge between Electron and backend/runtime.py. */
+export class PythonBridge {
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private ready = false;
+  private stopping = false;
+  private stopped: Promise<void> = Promise.resolve();
+
+  constructor(private callbacks: PythonBridgeCallbacks) {}
+
+  start(): void {
+    const root = process.env.FLUX_BACKEND_ROOT || path.resolve(__dirname, "../..");
+    if (!existsSync(path.join(root, "backend", "runtime.py"))) {
+      this.callbacks.onDisconnect("Python backend not found. Launch FLUX using `python main.py` from the project root.");
+      return;
+    }
+
+    const pythonBin = process.env.FLUX_PYTHON || "python";
+    const child = spawn(pythonBin, ["-u", "-m", "backend.runtime"], {
+      cwd: root,
+      windowsHide: true,
+      stdio: "pipe",
+      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+    });
+
+    this.child = child;
+    this.stopped = new Promise((resolve) => {
+      child.once("close", () => resolve());
+    });
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      try {
+        const event = JSON.parse(line) as Record<string, unknown>;
+        if (event.type === "ready" && !this.stopping && !this.ready) {
+          this.ready = true;
+          this.callbacks.onReady();
+        } else if (event.type === "message" && typeof event.text === "string") {
+          const rawRole = event.role;
+          const role: MessageRole =
+            rawRole === "user" ? "user" : rawRole === "flux" || rawRole === "sunday" ? "flux" : "system";
+          const text = event.text;
+          for (let i = 0; i < text.length; i += 4000) {
+            this.callbacks.onMessage(role, text.slice(i, i + 4000));
+          }
+        } else if (event.type === "state" && typeof event.status === "string") {
+          const status = this.normalizeStatus(event.status);
+          this.callbacks.onState(status);
+        } else if (event.type === "telegram_state" && typeof event.connected === "boolean") {
+          this.callbacks.onTelegramState(event.connected);
+        }
+      } catch {
+        // Ignore malformed stdout lines from child process.
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      process.stderr.write(chunk);
+    });
+
+    child.stdin.on("error", () => {
+      this.ready = false;
+    });
+
+    child.once("error", () => {
+      this.ready = false;
+      this.callbacks.onDisconnect("Could not start Python runtime. Run `python main.py` from the project root.");
+    });
+
+    child.once("close", () => {
+      rl.close();
+      this.ready = false;
+      if (!this.stopping) {
+        this.callbacks.onDisconnect("Python backend stopped unexpectedly. Check the terminal and restart `python main.py`.");
+      }
+    });
+  }
+
+  private normalizeStatus(raw: string): FluxStatus {
+    switch (raw) {
+      case "idle":
+      case "listening":
+      case "thinking":
+      case "working":
+      case "paused":
+      case "error":
+        return raw;
+      default:
+        return "idle";
+    }
+  }
+
+  send(payload: Record<string, unknown>): boolean {
+    if (!this.child || this.child.stdin.destroyed || !this.ready || this.stopping) {
+      return false;
+    }
+    this.child.stdin.write(JSON.stringify(payload) + "\n");
+    return true;
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopping) return this.stopped;
+    this.stopping = true;
+    this.ready = false;
+    const child = this.child;
+    if (child && !child.stdin.destroyed) {
+      try {
+        child.stdin.end(JSON.stringify({ type: "shutdown" }) + "\n");
+      } catch {
+        // Ignore pipe write errors on shutdown.
+      }
+    }
+    const timeout = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        if (child && !child.killed) {
+          try {
+            child.kill();
+          } catch {
+            // Ignore kill errors.
+          }
+        }
+        resolve();
+      }, 2600);
+    });
+    await Promise.race([this.stopped, timeout]);
+  }
+}

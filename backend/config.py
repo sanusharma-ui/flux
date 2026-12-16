@@ -6,13 +6,15 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
-APP_NAME = os.getenv("ASSISTANT_NAME", "NEO")
+APP_NAME = os.getenv("ASSISTANT_NAME", "FLUX")
 OPENWEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY", "")
 DEFAULT_CITY = os.getenv("DEFAULT_CITY", "Nagpur")
 AI_ENDPOINT_URL = os.getenv(
     "AI_ENDPOINT_URL", "https://preconceptional-roland-nondisposable.ngrok-free.dev"
 ).rstrip("/")
 FRIDAY_API_KEY = os.getenv("FRIDAY_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 GROQ_ENABLED = os.getenv("GROQ_ENABLED", "false").strip().lower() in {
     "1", "true", "yes", "on"
 }

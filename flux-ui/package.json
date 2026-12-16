@@ -1,0 +1,31 @@
+{
+  "name": "flux-desktop-hud",
+  "productName": "FLUX",
+  "version": "1.0.0",
+  "description": "FLUX — Obsidian Edge-Docked AI Command HUD for Windows (Electron + React + TypeScript).",
+  "private": true,
+  "main": "dist-electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "build:renderer": "vite build",
+    "build:electron": "node scripts/build-electron.mjs",
+    "build": "npm run typecheck && npm run build:renderer && npm run build:electron",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "dev:renderer": "vite",
+    "start": "electron ."
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "^35.2.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.0"
+  }
+}

@@ -1,6 +1,6 @@
-# SUNDAY desktop assistant
+# FLUX Desktop Command HUD
 
-SUNDAY is the Electron/React desktop pet in `sunday/`, connected to the existing Python agent in `backend/`. It supports typed commands, offline push-to-talk, desktop/browser actions, Friday AI (with the existing optional Groq fallback), weather, and opt-in Telegram access.
+FLUX is an Obsidian + Warm Amber Electron/React **edge-docked AI desktop HUD** in `flux-ui/`, connected to the Python agent runtime in `backend/`. It snaps flush to the left or right edge of your screen, provides one-click master controls (Pause/Resume, Screen Aura overlay, Emergency Stop, and full Terminate), and supports typed commands, offline voice (**"Hey Flux"**), desktop/browser actions, Gmail, weather, and Telegram remote control.
 
 ## Setup (Windows PowerShell)
 
@@ -156,33 +156,31 @@ Send `/screenshot`, `take a screenshot`, or `screenshot bhejo` to your bot, or u
 
 The screenshot stays in memory during upload; no screenshot file is saved on the laptop. Images are resized to a maximum 2560-pixel edge and sent as JPEG through Telegram's [sendPhoto API](https://core.telegram.org/bots/api#sendphoto). Keep Windows signed in and unlocked; a disconnected/locked display may fail to capture. Paused, unauthorized, forwarded and stale requests do not capture or send images. If upload fails, request a new screenshot; the app does not silently retry an old image.
 
-## Starting and using SUNDAY
+## Starting and using FLUX
 
-Install Node.js 22.12+ (or Node.js 24 LTS), Python, and the Python requirements above. Run `python main.py` from this checkout. On the first run the launcher installs npm dependencies and builds the pet; internet is needed for that setup. Later launches reuse the build unless frontend source files change. `python app.py` is an alias for the same launcher.
+Install Node.js 22.12+ (or Node.js 24 LTS), Python, and the Python requirements above. Run `python main.py` from this checkout. On the first run the launcher installs npm dependencies and builds `flux-ui/`; internet is needed for that setup. Later launches reuse the build unless frontend source files change. `python app.py` is an alias for the same launcher.
 
-The pet and chat panel open together. Double-click the pet to reopen chat; right-click it or use the tray for appearance, animation studio, and pet settings. Closing chat leaves the pet running. Use **Quit SUNDAY / Exit** to close everything; running backend work finishes before exit.
+FLUX docks flush against the right (or left) edge of your display as a compact **Edge Rail**. Click the FLUX Core or press **`Ctrl+Space`** to slide open the Command & Control Drawer. Drag the top grip handle vertically to slide FLUX anywhere along the screen edge.
 
-- **Enter** sends chat; **Shift+Enter** adds a line.
-- **Listen (6s)** records one offline voice request and routes the transcript through the same agent.
-- **Weather** uses the city saved in **Backend settings**, where API keys, endpoint, default city, and Telegram preferences remain editable.
-- **Toggle Telegram** connects/disconnects the existing allowlisted Telegram service. Connection details appear in chat.
-- SUNDAY pet settings control its appearance, roaming, sounds and speech. Secrets stay in Python and the root `.env`.
+- **Enter** sends a command; **Shift+Enter** adds a line; **Esc** docks FLUX back to the edge.
+- **Ctrl+Shift+X** or the red **Stop** button immediately triggers Emergency Stop and pauses FLUX.
+- **Pause / Resume** suspends or restores wake-word (`"Hey Flux"`), chat, and remote Telegram execution.
+- **Screen Aura** previews the full-screen click-through amber perimeter overlay (Phase 2 Live Vision ready).
+- **Settings (gear icon)** lets you snap Left/Right, toggle Always on Top, Screen Aura, Voice Replies, Sound Cues, open **Backend API Settings** (Friday, Groq, Gemini, Weather, Telegram), or **Terminate FLUX Completely**.
 
 ## How the connection works
 
-`main.py` starts Electron using the current Python interpreter. Electron starts `python -u -m backend.runtime` as a hidden child process. A private UTF-8 JSON-lines pipe carries chat/control requests and replies/status events. No local HTTP server or additional ngrok tunnel is opened. The renderer only receives a validated Electron preload API.
-
-The Python runtime owns one agent/router/browser session. Slow tasks run off the Qt event thread; settings and screenshots stay on that thread. Overlapping desktop/voice/Telegram work is rejected with a busy message rather than executed twice. Voice transcripts are displayed without being resubmitted. EOF or Exit stops Telegram, finishes current work and closes the managed browser. An unexpected backend failure is shown in chat; requests are never silently replayed.
+`main.py` starts Electron from `flux-ui/` using the current Python interpreter. Electron starts `python -u -m backend.runtime` as a hidden child process. A private UTF-8 JSON-lines pipe carries chat/control requests (`chat`, `listen`, `pause`, `resume`, `abort`, `settings`, `telegram`, `weather`, `shutdown`) and replies/status events. No local HTTP server or additional ngrok tunnel is opened. The renderer only receives a validated Electron preload API (`window.fluxApi`).
 
 ```
 main.py                 # one-command launcher
 app.py                  # compatibility launcher
 backend/
   config.py             # loads root .env
-  runtime.py            # process bridge and task lifecycle
-  settings_dialog.py    # existing backend preferences
+  runtime.py            # process bridge, pause/abort/task lifecycle
+  settings_dialog.py    # Obsidian-Amber backend credentials & preferences dialog
   services/             # agent, browser, AI, voice, Telegram, weather
-sunday/                 # pet, chat, Electron bridge and frontend assets
+flux-ui/                # Original FLUX Obsidian-Amber Edge HUD (Electron + React + TS)
 tests/                  # backend regression and bridge tests
 ```
 
@@ -192,12 +190,8 @@ Whisper weights are cached by Hugging Face outside the repository on first use.
 
 ```powershell
 python -m unittest discover -s tests -v
-cd sunday
+cd flux-ui
 npm.cmd run build
-npm.cmd test
-npx.cmd playwright test tests/e2e/backend.spec.ts
 ```
 
-If Python dependencies are missing, use the same interpreter as the launcher: `python -m pip install -r requirements.txt`. The roughly 75 MB Whisper model downloads from Hugging Face the first time you press Listen; later voice recognition runs locally. If the frontend install/build fails, the launcher stops and prints the error. If chat says disconnected, inspect the launch terminal and restart `python main.py`. An active Friday/ngrok endpoint and valid key are still required for online AI. Optional Telegram voice dependencies remain in `requirements-telegram.txt`.
-
-The standalone Electron packaging commands in `sunday/` package the pet only; a self-contained installer bundling Python and the model is not part of this source launcher.
+If Python dependencies are missing, use the same interpreter as the launcher: `python -m pip install -r requirements.txt`. The roughly 75 MB Whisper model downloads from Hugging Face the first time you press Listen; later voice recognition runs locally. If the frontend install/build fails, the launcher stops and prints the error. If chat says offline, inspect the launch terminal and restart `python main.py`.

@@ -1,4 +1,4 @@
-"""Compatibility launcher for SUNDAY."""
+"""Compatibility launcher for FLUX."""
 from main import main
 
 if __name__ == "__main__":

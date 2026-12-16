@@ -6,8 +6,8 @@ __pycache__/
 /models/
 
 node_modules/
-sunday/dist/
-sunday/dist-electron/
-sunday/release/
-sunday/test-results/
-sunday/playwright-report/
+flux-ui/dist/
+flux-ui/dist-electron/
+flux-ui/release/
+flux-ui/test-results/
+flux-ui/playwright-report/

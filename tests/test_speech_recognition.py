@@ -60,14 +60,14 @@ class SpeechRecognitionTests(unittest.TestCase):
             speech.listen_command(100)
 
     def test_wake_word_matches_punctuation_and_case(self):
-        self.assertTrue(speech.wake_word_matches("Hey, Sunday!"))
-        self.assertTrue(speech.wake_word_matches("HEY SUNDAY"))
-        self.assertFalse(speech.wake_word_matches("Sunday, tell me the weather"))
+        self.assertTrue(speech.wake_word_matches("Hey, Flux!"))
+        self.assertTrue(speech.wake_word_matches("HEY FLUX"))
+        self.assertFalse(speech.wake_word_matches("Flux, tell me the weather"))
 
     def test_wake_word_loop_pauses_after_detection(self):
         stop = threading.Event()
         paused = threading.Event()
-        with patch.object(speech, "listen_command", return_value="Hey Sunday"):
+        with patch.object(speech, "listen_command", return_value="Hey Flux"):
             speech.wake_word_loop(stop, paused, lambda _: stop.set(), lambda _: self.fail("unexpected microphone error"))
         self.assertTrue(paused.is_set())
 

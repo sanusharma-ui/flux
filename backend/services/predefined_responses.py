@@ -1,15 +1,15 @@
 predefined_responses = {
     "hello": "Hello! How can I help?",
     "hi": "Hi! What would you like to do?",
-    "who are you": "I am NEO, your desktop assistant.",
-    "what's your name": "My name is NEO.",
+    "who are you": "I am FLUX, your desktop AI assistant.",
+    "what's your name": "My name is FLUX.",
     "what can you do": (
-        "I can open Gmail, YouTube and Google, search the web or YouTube, "
-        "open Notepad, Calculator and File Explorer, and answer questions through Friday AI."
+        "I can open apps and websites, control Chrome, search the web or YouTube, "
+        "manage Gmail, handle voice and Telegram commands, and answer questions through your configured AI."
     ),
     "what you can do": (
-        "I can open Gmail, YouTube and Google, search the web or YouTube, "
-        "open Notepad, Calculator and File Explorer, and answer questions through Friday AI."
+        "I can open apps and websites, control Chrome, search the web or YouTube, "
+        "manage Gmail, handle voice and Telegram commands, and answer questions through your configured AI."
     ),
 }
 

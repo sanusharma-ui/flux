@@ -81,7 +81,7 @@ class DesktopAgent:
 
         # Common direct requests remain usable even when Colab is offline.
         simple = re.fullmatch(
-            r"\s*(?:(?:hey|hi)\s+(?:neo|friday|jarvis)[, ]+)?"
+            r"\s*(?:(?:hey|hi)\s+(?:flux|neo|friday|jarvis)[, ]+)?"
             r"(?:(?:please|can you|could you|would you|will you)\s+)*"
             r"(open|launch)\s+([\w.-]+)(?:\s+(?:for me|please))?[.!?]*\s*",
             request, re.IGNORECASE,
