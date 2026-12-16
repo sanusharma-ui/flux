@@ -1,12 +1,15 @@
 import { app } from "electron";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { FluxSettings } from "../src/shared/types";
+import type { AuraTheme, FluxSettings } from "../src/shared/types";
+
+const VALID_AURA_THEMES = new Set<AuraTheme>(["amber", "electric", "neon", "aurora", "prism", "crimson"]);
 
 export const DEFAULT_SETTINGS: FluxSettings = {
   dockEdge: "right",
   alwaysOnTop: true,
   screenAuraEnabled: true,
+  auraTheme: "amber",
   voiceReplies: false,
   soundCues: true,
   verticalRatio: 0.5,
@@ -42,10 +45,15 @@ export class SettingsStore {
     const windowY = typeof raw.windowY === "number" && Number.isFinite(raw.windowY)
       ? Math.round(raw.windowY)
       : undefined;
+    const auraTheme =
+      typeof raw.auraTheme === "string" && VALID_AURA_THEMES.has(raw.auraTheme as AuraTheme)
+        ? (raw.auraTheme as AuraTheme)
+        : DEFAULT_SETTINGS.auraTheme;
     return {
       dockEdge: raw.dockEdge === "left" ? "left" : "right",
       alwaysOnTop: typeof raw.alwaysOnTop === "boolean" ? raw.alwaysOnTop : DEFAULT_SETTINGS.alwaysOnTop,
       screenAuraEnabled: typeof raw.screenAuraEnabled === "boolean" ? raw.screenAuraEnabled : DEFAULT_SETTINGS.screenAuraEnabled,
+      auraTheme,
       voiceReplies: typeof raw.voiceReplies === "boolean" ? raw.voiceReplies : DEFAULT_SETTINGS.voiceReplies,
       soundCues: typeof raw.soundCues === "boolean" ? raw.soundCues : DEFAULT_SETTINGS.soundCues,
       verticalRatio: ratio,

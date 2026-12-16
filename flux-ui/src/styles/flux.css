@@ -419,6 +419,33 @@
     background: var(--border-hairline);
   }
 
+  .aura-picker {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 9px 7px;
+  }
+
+  .aura-swatch {
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    border: 2px solid transparent;
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.14);
+    transition: scale 150ms ease, box-shadow 160ms ease, border-color 160ms ease;
+  }
+
+  .aura-swatch:hover:not(:disabled) {
+    scale: 1.12;
+  }
+
+  .aura-swatch.is-selected {
+    border-color: #0B0B0D;
+    box-shadow: 0 0 0 2px var(--text-primary);
+    scale: 1.08;
+  }
+
   /* Scrollable Chat Log */
   .chat-log {
     flex: 1;
@@ -670,21 +697,131 @@
   }
 
   /* =========================================================
-     FULL-SCREEN CLICK-THROUGH AURA OVERLAY (#aura)
+     FULL-SCREEN CLICK-THROUGH AURORA OVERLAY (#aura)
      ========================================================= */
   .aura-overlay {
     position: fixed;
     inset: 0;
     pointer-events: none;
     overflow: hidden;
+    --aura-pill-accent: #FFB020;
+    --aura-glow-1: rgba(255, 176, 32, 0.30);
+    --aura-glow-2: rgba(255, 107, 43, 0.16);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #FFB020 0%,
+      #FF6B2B 25%,
+      #FFD166 50%,
+      #FF6B2B 75%,
+      #FFB020 100%
+    );
   }
 
-  .aura-frame {
+  .aura-overlay--amber {
+    --aura-pill-accent: #FFB020;
+    --aura-glow-1: rgba(255, 176, 32, 0.30);
+    --aura-glow-2: rgba(255, 107, 43, 0.16);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #FFB020 0%,
+      #FF6B2B 25%,
+      #FFD166 50%,
+      #FF6B2B 75%,
+      #FFB020 100%
+    );
+  }
+
+  .aura-overlay--electric {
+    --aura-pill-accent: #38BDF8;
+    --aura-glow-1: rgba(56, 189, 248, 0.32);
+    --aura-glow-2: rgba(37, 99, 235, 0.18);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #38BDF8 0%,
+      #2563EB 28%,
+      #7DD3FC 55%,
+      #1D4ED8 80%,
+      #38BDF8 100%
+    );
+  }
+
+  .aura-overlay--neon {
+    --aura-pill-accent: #00F5D4;
+    --aura-glow-1: rgba(0, 245, 212, 0.28);
+    --aura-glow-2: rgba(255, 46, 147, 0.22);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #FF2E93 0%,
+      #8B5CF6 28%,
+      #00F5D4 55%,
+      #F72585 82%,
+      #FF2E93 100%
+    );
+  }
+
+  .aura-overlay--aurora {
+    --aura-pill-accent: #10B981;
+    --aura-glow-1: rgba(16, 185, 129, 0.28);
+    --aura-glow-2: rgba(168, 85, 247, 0.20);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #10B981 0%,
+      #06B6D4 30%,
+      #A855F7 62%,
+      #34D399 85%,
+      #10B981 100%
+    );
+  }
+
+  .aura-overlay--prism {
+    --aura-pill-accent: #F472B6;
+    --aura-glow-1: rgba(139, 92, 246, 0.26);
+    --aura-glow-2: rgba(56, 189, 248, 0.20);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #FFB020 0%,
+      #FF2E93 20%,
+      #8B5CF6 40%,
+      #38BDF8 60%,
+      #10B981 80%,
+      #FFB020 100%
+    );
+  }
+
+  .aura-overlay--crimson {
+    --aura-pill-accent: #FF4D4D;
+    --aura-glow-1: rgba(255, 77, 77, 0.30);
+    --aura-glow-2: rgba(236, 72, 153, 0.18);
+    --aura-gradient: conic-gradient(
+      from var(--aura-angle),
+      #FF4D4D 0%,
+      #F97316 30%,
+      #EC4899 65%,
+      #DC2626 85%,
+      #FF4D4D 100%
+    );
+  }
+
+  /* Slim 2px hairline aurora border */
+  .aura-ribbon {
+    position: absolute;
+    inset: 0;
+    padding: 2px;
+    background: var(--aura-gradient);
+    -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    opacity: 0.85;
+  }
+
+  /* Whisper-soft inner aurora glow (no thick band) */
+  .aura-glow {
     position: absolute;
     inset: 0;
     box-shadow:
-      inset 0 0 0 2px rgba(255, 176, 32, 0.7),
-      inset 0 0 24px rgba(255, 176, 32, 0.22);
+      inset 0 0 14px var(--aura-glow-1),
+      inset 0 0 28px var(--aura-glow-2);
   }
 
   .aura-pill {
@@ -698,8 +835,8 @@
     padding: 5px 12px;
     border-radius: 999px;
     background: rgba(11, 11, 13, 0.9);
-    border: 1px solid rgba(255, 176, 32, 0.45);
-    color: var(--accent-amber);
+    border: 1px solid color-mix(in srgb, var(--aura-pill-accent) 48%, transparent);
+    color: var(--aura-pill-accent);
     font-family: var(--font-mono);
     font-size: 10.5px;
     font-weight: 600;
@@ -711,13 +848,45 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--accent-amber);
+    background: var(--aura-pill-accent);
+    box-shadow: 0 0 8px var(--aura-pill-accent);
   }
 
   @media (prefers-reduced-motion: no-preference) {
-    .aura-frame {
-      animation: aura-pulse 2.2s ease-in-out infinite;
+    .aura-overlay {
+      animation: aura-rotate 6s linear infinite;
     }
+
+    .aura-ribbon,
+    .aura-glow {
+      animation: aura-blink 2.1s ease-in-out infinite;
+    }
+
+    .aura-pill-dot {
+      animation: aura-blink 1.6s ease-in-out infinite;
+    }
+  }
+}
+
+@property --aura-angle {
+  syntax: "<angle>";
+  inherits: true;
+  initial-value: 0deg;
+}
+
+@keyframes aura-rotate {
+  to {
+    --aura-angle: 360deg;
+  }
+}
+
+@keyframes aura-blink {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
   }
 }
 

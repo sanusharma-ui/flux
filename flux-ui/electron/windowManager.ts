@@ -27,6 +27,7 @@ export class WindowManager {
   private anchorPos: { x: number; y: number } | null = null;
   private resizeTimer: ReturnType<typeof setInterval> | null = null;
   private isAnimatingBounds = false;
+  private auraVisible = false;
   private onPositionSaved?: (x: number, y: number) => void;
 
   constructor(initialSettings: FluxSettings, onPositionSaved?: (x: number, y: number) => void) {
@@ -156,6 +157,7 @@ export class WindowManager {
     }
 
     this.isAnimatingBounds = true;
+    this.hud.setResizable(true);
     const startTime = Date.now();
 
     this.resizeTimer = setInterval(() => {
@@ -182,7 +184,11 @@ export class WindowManager {
         if (this.resizeTimer) clearInterval(this.resizeTimer);
         this.resizeTimer = null;
         this.hud.setBounds(clampedTarget, false);
+        this.hud.setResizable(false);
         this.isAnimatingBounds = false;
+        if (!this.hud.isVisible()) {
+          this.hud.showInactive();
+        }
         onComplete?.();
       }
     }, 16);
@@ -222,13 +228,16 @@ export class WindowManager {
     });
 
     if (this.settings.alwaysOnTop) {
-      this.hud.setAlwaysOnTop(true, "floating");
+      this.hud.setAlwaysOnTop(true, "pop-up-menu");
     }
 
     this.hud.once("ready-to-show", () => {
       if (!this.hud || this.hud.isDestroyed()) return;
       this.hud.setBounds(this.defaultCollapsedBounds(), false);
       this.hud.show();
+      if (this.settings.alwaysOnTop) {
+        this.hud.moveTop();
+      }
     });
 
     // Remember user's dragged position in expanded mode so collapse returns near where they moved it.
@@ -275,7 +284,7 @@ export class WindowManager {
       },
     });
 
-    this.aura.setAlwaysOnTop(true, "screen-saver");
+    this.aura.setAlwaysOnTop(true, "floating");
     this.aura.setIgnoreMouseEvents(true, { forward: true });
     this.loadPage(this.aura, "aura");
 
@@ -286,18 +295,64 @@ export class WindowManager {
   }
 
   updateSettings(settings: FluxSettings): void {
+    const alwaysOnTopChanged = this.settings.alwaysOnTop !== settings.alwaysOnTop;
     this.settings = settings;
-    if (this.hud && !this.hud.isDestroyed()) {
-      this.hud.setAlwaysOnTop(settings.alwaysOnTop, settings.alwaysOnTop ? "floating" : "normal");
+    if (alwaysOnTopChanged && this.hud && !this.hud.isDestroyed()) {
+      this.hud.setAlwaysOnTop(settings.alwaysOnTop, settings.alwaysOnTop ? "pop-up-menu" : "normal");
+      if (!this.hud.isVisible()) {
+        this.hud.showInactive();
+      }
+      if (settings.alwaysOnTop) {
+        this.hud.moveTop();
+      }
     }
+  }
+
+  ensureVisible(focus = false): void {
+    if (!this.hud || this.hud.isDestroyed()) return;
+    if (this.hud.isMinimized()) {
+      this.hud.restore();
+    }
+    this.repositionHud();
+    if (focus) {
+      this.hud.show();
+      this.hud.focus();
+    } else if (!this.hud.isVisible()) {
+      this.hud.showInactive();
+    }
+    if (this.settings.alwaysOnTop) {
+      this.hud.moveTop();
+    }
+  }
+
+  resetPositionAndShow(): void {
+    if (!this.hud || this.hud.isDestroyed()) return;
+    if (this.resizeTimer) {
+      clearInterval(this.resizeTimer);
+      this.resizeTimer = null;
+      this.isAnimatingBounds = false;
+    }
+    const work = screen.getPrimaryDisplay().workArea;
+    const width = this.expanded ? Math.min(EXPANDED_W, work.width) : COLLAPSED_W;
+    const height = this.expanded ? Math.min(EXPANDED_H, work.height) : COLLAPSED_H;
+    const x = work.x + work.width - width - 12;
+    const y = work.y + Math.round((work.height - height) * 0.5);
+    const bounds = this.clampBounds({ x, y, width, height });
+    this.hud.setResizable(true);
+    this.hud.setBounds(bounds, false);
+    this.hud.setResizable(false);
+    const orbX = this.expanded ? bounds.x + bounds.width - COLLAPSED_W : bounds.x;
+    this.saveAnchor(orbX, bounds.y);
+    if (this.hud.isMinimized()) this.hud.restore();
+    this.hud.show();
+    this.hud.moveTop();
   }
 
   setExpanded(expanded: boolean, focus = false): void {
     if (!this.hud || this.hud.isDestroyed()) return;
     if (this.expanded === expanded) {
+      this.ensureVisible(expanded && focus);
       if (expanded && focus) {
-        this.hud.show();
-        this.hud.focus();
         this.hud.webContents.send("flux:focus-composer");
       }
       return;
@@ -312,10 +367,13 @@ export class WindowManager {
     const target = expanded ? this.computeExpandedBounds() : this.computeCollapsedBoundsFromCurrent();
 
     this.animateBounds(target, () => {
-      if (expanded && focus && this.hud && !this.hud.isDestroyed()) {
+      if (!this.hud || this.hud.isDestroyed()) return;
+      if (expanded && focus) {
         this.hud.show();
         this.hud.focus();
         this.hud.webContents.send("flux:focus-composer");
+      } else {
+        this.ensureVisible(false);
       }
     });
   }
@@ -358,10 +416,15 @@ export class WindowManager {
 
   setAuraVisible(visible: boolean): void {
     if (!this.aura || this.aura.isDestroyed()) return;
+    if (this.auraVisible === visible) return;
+    this.auraVisible = visible;
     if (visible) {
       this.repositionAura();
       this.aura.showInactive();
       this.aura.setIgnoreMouseEvents(true, { forward: true });
+      if (this.hud && !this.hud.isDestroyed() && this.hud.isVisible()) {
+        this.hud.moveTop();
+      }
     } else {
       this.aura.hide();
     }

@@ -17,6 +17,7 @@ const INITIAL_SNAPSHOT: FluxSnapshot = {
     dockEdge: "right",
     alwaysOnTop: true,
     screenAuraEnabled: true,
+    auraTheme: "amber",
     voiceReplies: false,
     soundCues: true,
     verticalRatio: 0.5,
@@ -62,7 +63,13 @@ export function App() {
   }, []);
 
   if (isAuraRoute) {
-    return <ScreenAuraOverlay status={snapshot.status} auraPreview={snapshot.auraPreview} />;
+    return (
+      <ScreenAuraOverlay
+        status={snapshot.status}
+        auraPreview={snapshot.auraPreview}
+        theme={snapshot.settings.auraTheme}
+      />
+    );
   }
 
   const handleExpand = () => {

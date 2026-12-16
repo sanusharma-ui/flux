@@ -49,7 +49,7 @@ function syncAll(): void {
   const snap = buildSnapshot();
   windows?.setAuraVisible(snap.auraActive);
   windows?.broadcast("flux:snapshot", snap);
-  tray?.refresh(paused, snap.settings.dockEdge);
+  tray?.refresh(paused);
 }
 
 function pushMessage(role: MessageRole, text: string): void {
@@ -158,6 +158,8 @@ function registerIpc(): void {
     const updated = store.update(safePatch);
     if (!updated.screenAuraEnabled) {
       auraPreview = false;
+    } else if (safePatch.auraTheme !== undefined) {
+      auraPreview = true;
     }
     windows.updateSettings(updated);
     syncAll();
@@ -182,6 +184,7 @@ function registerIpc(): void {
 
 function registerShortcuts(): void {
   globalShortcut.register("CommandOrControl+Space", () => {
+    windows.ensureVisible(true);
     const next = !windows.isExpanded();
     windows.setExpanded(next, next);
     syncAll();
@@ -227,13 +230,13 @@ app.whenReady().then(() => {
 
   tray = new FluxTray({
     onToggleExpand: () => {
+      windows.ensureVisible(true);
       const next = !windows.isExpanded();
       windows.setExpanded(next, next);
       syncAll();
     },
-    onSetEdge: (edge) => {
-      const updated = store.update({ dockEdge: edge });
-      windows.updateSettings(updated);
+    onResetPosition: () => {
+      windows.resetPositionAndShow();
       syncAll();
     },
     onTogglePause: () => setPausedState(!paused),

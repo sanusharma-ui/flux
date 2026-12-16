@@ -1,9 +1,8 @@
 import { Menu, Tray, nativeImage } from "electron";
-import type { DockEdge } from "../src/shared/types";
 
 export interface TrayHandlers {
   onToggleExpand: () => void;
-  onSetEdge: (edge: DockEdge) => void;
+  onResetPosition: () => void;
   onTogglePause: () => void;
   onEmergencyStop: () => void;
   onBackendSettings: () => void;
@@ -71,20 +70,17 @@ export class FluxTray {
 
   constructor(private handlers: TrayHandlers) {
     this.tray = new Tray(createFluxTrayIcon());
-    this.tray.setToolTip("FLUX — Edge AI Command HUD");
+    this.tray.setToolTip("FLUX — Floating AI Assistant");
     this.tray.on("click", () => this.handlers.onToggleExpand());
-    this.refresh(false, "right");
+    this.refresh(false);
   }
 
-  refresh(paused: boolean, dockEdge: DockEdge): void {
+  refresh(paused: boolean): void {
     const menu = Menu.buildFromTemplate([
-      { label: "FLUX Command HUD", enabled: false },
+      { label: "FLUX", enabled: false },
       { type: "separator" },
-      { label: "Toggle HUD (Ctrl+Space)", click: () => this.handlers.onToggleExpand() },
-      {
-        label: dockEdge === "right" ? "Dock to Left Edge" : "Dock to Right Edge",
-        click: () => this.handlers.onSetEdge(dockEdge === "right" ? "left" : "right"),
-      },
+      { label: "Toggle FLUX (Ctrl+Space)", click: () => this.handlers.onToggleExpand() },
+      { label: "Bring Orb to Front / Reset Position", click: () => this.handlers.onResetPosition() },
       { type: "separator" },
       {
         label: paused ? "Resume FLUX" : "Pause FLUX",
@@ -96,7 +92,7 @@ export class FluxTray {
       },
       { label: "Backend API Settings...", click: () => this.handlers.onBackendSettings() },
       { type: "separator" },
-      { label: "Terminate FLUX", click: () => this.handlers.onTerminate() },
+      { label: "Quit FLUX", click: () => this.handlers.onTerminate() },
     ]);
     this.tray.setContextMenu(menu);
   }

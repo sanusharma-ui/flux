@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import type { FluxSettings } from "../shared/types";
+import type { AuraTheme, FluxSettings } from "../shared/types";
+
+const AURA_SWATCHES: { id: AuraTheme; label: string; bg: string }[] = [
+  { id: "amber", label: "Amber Ember", bg: "linear-gradient(135deg, #FFB020, #FF6B2B)" },
+  { id: "electric", label: "Electric Blue", bg: "linear-gradient(135deg, #38BDF8, #2563EB)" },
+  { id: "neon", label: "Neon Cyber", bg: "linear-gradient(135deg, #FF2E93, #00F5D4)" },
+  { id: "aurora", label: "Northern Aurora", bg: "linear-gradient(135deg, #10B981, #06B6D4, #A855F7)" },
+  { id: "prism", label: "Rainbow Prism", bg: "conic-gradient(#FFB020, #FF2E93, #8B5CF6, #38BDF8, #10B981, #FFB020)" },
+  { id: "crimson", label: "Crimson Pulse", bg: "linear-gradient(135deg, #FF4D4D, #EC4899)" },
+];
 
 interface SettingsMenuProps {
   settings: FluxSettings;
@@ -72,6 +81,24 @@ export function SettingsMenu({
           {auraPreview ? "ON" : "OFF"}
         </span>
       </button>
+
+      <div className="aura-picker" role="group" aria-label="Screen Aura style">
+        {AURA_SWATCHES.map((swatch) => {
+          const selected = settings.auraTheme === swatch.id;
+          return (
+            <button
+              key={swatch.id}
+              type="button"
+              className={`aura-swatch ${selected ? "is-selected" : ""}`}
+              style={{ background: swatch.bg }}
+              title={`Aura: ${swatch.label}`}
+              aria-label={`Select ${swatch.label} screen aura`}
+              aria-pressed={selected}
+              onClick={() => onUpdateSettings({ auraTheme: swatch.id, screenAuraEnabled: true })}
+            />
+          );
+        })}
+      </div>
 
       <button
         type="button"

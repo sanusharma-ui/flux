@@ -1,5 +1,7 @@
 export type DockEdge = "right" | "left";
 
+export type AuraTheme = "amber" | "electric" | "neon" | "aurora" | "prism" | "crimson";
+
 export type FluxStatus =
   | "connecting"
   | "idle"
@@ -23,6 +25,7 @@ export interface FluxSettings {
   dockEdge: DockEdge;
   alwaysOnTop: boolean;
   screenAuraEnabled: boolean;
+  auraTheme: AuraTheme;
   voiceReplies: boolean;
   soundCues: boolean;
   verticalRatio: number;
