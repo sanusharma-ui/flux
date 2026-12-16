@@ -166,9 +166,12 @@ function registerIpc(): void {
 
   ipcMain.handle("flux:nudge-vertical", (_event, deltaPx: unknown) => {
     if (typeof deltaPx !== "number" || !Number.isFinite(deltaPx)) return;
-    const ratio = windows.nudgeVertical(deltaPx);
-    store.update({ verticalRatio: ratio });
-    syncAll();
+    windows.nudgeVertical(deltaPx);
+  });
+
+  ipcMain.handle("flux:move-window", (_event, dx: unknown, dy: unknown) => {
+    if (typeof dx !== "number" || typeof dy !== "number" || !Number.isFinite(dx) || !Number.isFinite(dy)) return;
+    windows.moveWindowBy(dx, dy);
   });
 
   ipcMain.handle("flux:clear-messages", () => {
@@ -191,7 +194,9 @@ function registerShortcuts(): void {
 
 app.whenReady().then(() => {
   store = new SettingsStore();
-  windows = new WindowManager(store.get());
+  windows = new WindowManager(store.get(), (x, y) => {
+    store.update({ windowX: x, windowY: y });
+  });
 
   backend = new PythonBridge({
     onReady: () => {

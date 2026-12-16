@@ -12,6 +12,7 @@ const api: FluxBridgeApi = {
   setAuraPreview: (active: boolean) => ipcRenderer.invoke("flux:set-aura-preview", active),
   updateSettings: (patch: Partial<FluxSettings>) => ipcRenderer.invoke("flux:update-settings", patch),
   nudgeVertical: (deltaPx: number) => ipcRenderer.invoke("flux:nudge-vertical", deltaPx),
+  moveWindow: (dx: number, dy: number) => ipcRenderer.invoke("flux:move-window", dx, dy),
   clearMessages: () => ipcRenderer.invoke("flux:clear-messages"),
   onSnapshot: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, snapshot: FluxSnapshot) => listener(snapshot);

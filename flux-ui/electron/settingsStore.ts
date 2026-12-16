@@ -36,6 +36,12 @@ export class SettingsStore {
     const ratio = typeof raw.verticalRatio === "number" && Number.isFinite(raw.verticalRatio)
       ? Math.min(0.9, Math.max(0.1, raw.verticalRatio))
       : DEFAULT_SETTINGS.verticalRatio;
+    const windowX = typeof raw.windowX === "number" && Number.isFinite(raw.windowX)
+      ? Math.round(raw.windowX)
+      : undefined;
+    const windowY = typeof raw.windowY === "number" && Number.isFinite(raw.windowY)
+      ? Math.round(raw.windowY)
+      : undefined;
     return {
       dockEdge: raw.dockEdge === "left" ? "left" : "right",
       alwaysOnTop: typeof raw.alwaysOnTop === "boolean" ? raw.alwaysOnTop : DEFAULT_SETTINGS.alwaysOnTop,
@@ -43,6 +49,8 @@ export class SettingsStore {
       voiceReplies: typeof raw.voiceReplies === "boolean" ? raw.voiceReplies : DEFAULT_SETTINGS.voiceReplies,
       soundCues: typeof raw.soundCues === "boolean" ? raw.soundCues : DEFAULT_SETTINGS.soundCues,
       verticalRatio: ratio,
+      windowX,
+      windowY,
     };
   }
 

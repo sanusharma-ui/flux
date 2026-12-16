@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ControlDrawer } from "./components/ControlDrawer";
-import { EdgeRail } from "./components/EdgeRail";
+import { ExpandedPanel } from "./components/ExpandedPanel";
+import { FluxOrb } from "./components/FluxOrb";
 import { ScreenAuraOverlay } from "./components/ScreenAuraOverlay";
 import { playCue, speakReply, stopSpeaking } from "./services/audio";
 import type { FluxSettings, FluxSnapshot } from "./shared/types";
@@ -46,7 +46,7 @@ export function App() {
     });
 
     const offFocus = window.fluxApi.onFocusComposer(() => {
-      window.setTimeout(() => composerRef.current?.focus(), 40);
+      window.setTimeout(() => composerRef.current?.focus(), 60);
     });
 
     const offSpeech = window.fluxApi.onSpeechReply((text) => {
@@ -65,10 +65,14 @@ export function App() {
     return <ScreenAuraOverlay status={snapshot.status} auraPreview={snapshot.auraPreview} />;
   }
 
-  const toggleExpand = () => {
-    const next = !snapshot.expanded;
-    if (snapshot.settings.soundCues) playCue(next ? "expand" : "collapse");
-    void window.fluxApi?.setExpanded(next);
+  const handleExpand = () => {
+    if (snapshot.settings.soundCues) playCue("expand");
+    void window.fluxApi?.setExpanded(true);
+  };
+
+  const handleCollapse = () => {
+    if (snapshot.settings.soundCues) playCue("collapse");
+    void window.fluxApi?.setExpanded(false);
   };
 
   const handleEmergencyStop = () => {
@@ -83,26 +87,10 @@ export function App() {
     void window.fluxApi?.setPaused(nextPaused);
   };
 
-  const dockEdge = snapshot.settings.dockEdge;
-
   return (
-    <div className={`hud-shell hud-shell--${dockEdge} ${snapshot.expanded ? "is-expanded" : "is-collapsed"}`}>
-      {dockEdge === "left" && (
-        <EdgeRail
-          status={snapshot.status}
-          paused={snapshot.paused}
-          expanded={snapshot.expanded}
-          dockEdge={dockEdge}
-          onToggleExpand={toggleExpand}
-          onListen={() => void window.fluxApi?.triggerAction("listen")}
-          onTogglePause={handleTogglePause}
-          onEmergencyStop={handleEmergencyStop}
-          onNudgeVertical={(delta) => void window.fluxApi?.nudgeVertical(delta)}
-        />
-      )}
-
-      {snapshot.expanded && (
-        <ControlDrawer
+    <div className="stage">
+      {snapshot.expanded ? (
+        <ExpandedPanel
           snapshot={snapshot}
           composerRef={composerRef}
           onSendChat={(text) => void window.fluxApi?.sendChat(text)}
@@ -111,26 +99,15 @@ export function App() {
           onEmergencyStop={handleEmergencyStop}
           onToggleAuraPreview={() => void window.fluxApi?.setAuraPreview(!snapshot.auraPreview)}
           onUpdateSettings={(patch) => void window.fluxApi?.updateSettings(patch)}
-          onCollapse={() => {
-            if (snapshot.settings.soundCues) playCue("collapse");
-            void window.fluxApi?.setExpanded(false);
-          }}
+          onCollapse={handleCollapse}
           onClearMessages={() => void window.fluxApi?.clearMessages()}
           onTerminate={() => void window.fluxApi?.terminateApp()}
         />
-      )}
-
-      {dockEdge === "right" && (
-        <EdgeRail
+      ) : (
+        <FluxOrb
           status={snapshot.status}
-          paused={snapshot.paused}
-          expanded={snapshot.expanded}
-          dockEdge={dockEdge}
-          onToggleExpand={toggleExpand}
-          onListen={() => void window.fluxApi?.triggerAction("listen")}
-          onTogglePause={handleTogglePause}
-          onEmergencyStop={handleEmergencyStop}
-          onNudgeVertical={(delta) => void window.fluxApi?.nudgeVertical(delta)}
+          onExpand={handleExpand}
+          onMoveBy={(dx, dy) => void window.fluxApi?.moveWindow(dx, dy)}
         />
       )}
     </div>

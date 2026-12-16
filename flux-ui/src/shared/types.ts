@@ -25,7 +25,9 @@ export interface FluxSettings {
   screenAuraEnabled: boolean;
   voiceReplies: boolean;
   soundCues: boolean;
-  verticalRatio: number; // 0.1 to 0.9
+  verticalRatio: number;
+  windowX?: number;
+  windowY?: number;
 }
 
 export interface FluxSnapshot {
@@ -51,6 +53,7 @@ export interface FluxBridgeApi {
   setAuraPreview: (active: boolean) => Promise<void>;
   updateSettings: (patch: Partial<FluxSettings>) => Promise<FluxSettings>;
   nudgeVertical: (deltaPx: number) => Promise<void>;
+  moveWindow: (dx: number, dy: number) => Promise<void>;
   clearMessages: () => Promise<void>;
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
   onFocusComposer: (listener: () => void) => () => void;

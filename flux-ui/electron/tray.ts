@@ -37,12 +37,11 @@ function createFluxTrayIcon() {
         b = 17;
         a = 255;
 
-        // Warm amber outer ring
+        // Warm amber (#FFB020) outer ring
         if (dist >= 11.4 && dist <= 13.8) {
-          const t = (y / size);
-          r = Math.round(245 + t * 10);
-          g = Math.round(158 - t * 51);
-          b = Math.round(11 + t * 42);
+          r = 255;
+          g = 176;
+          b = 32;
         }
 
         // Geometric "F" / Flux spark inside center
