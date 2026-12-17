@@ -17,6 +17,7 @@ interface SettingsMenuProps {
   hasMessages: boolean;
   onToggleAura: () => void;
   onUpdateSettings: (patch: Partial<FluxSettings>) => void;
+  onOpenApiKeys: () => void;
   onOpenBackendSettings: () => void;
   onClearMessages: () => void;
   onQuit: () => void;
@@ -30,6 +31,7 @@ export function SettingsMenu({
   hasMessages,
   onToggleAura,
   onUpdateSettings,
+  onOpenApiKeys,
   onOpenBackendSettings,
   onClearMessages,
   onQuit,
@@ -145,13 +147,26 @@ export function SettingsMenu({
         type="button"
         role="menuitem"
         className="menu-row"
+        onClick={() => {
+          onOpenApiKeys();
+          onClose();
+        }}
+      >
+        <span className="menu-row-label">API Keys &amp; Safety</span>
+        <span className="menu-pill is-on">SETUP</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-row"
         disabled={!connected}
         onClick={() => {
           onOpenBackendSettings();
           onClose();
         }}
       >
-        <span className="menu-row-label">Backend API Settings...</span>
+        <span className="menu-row-label">Telegram Settings...</span>
       </button>
 
       <button

@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import type { FluxStatus, MessageRole } from "../src/shared/types";
+import type { BackendConfig, FluxStatus, KeysTestResult, MessageRole, SaveConfigResult } from "../src/shared/types";
 
 export interface PythonBridgeCallbacks {
   onReady: () => void;
@@ -10,6 +10,9 @@ export interface PythonBridgeCallbacks {
   onState: (status: FluxStatus) => void;
   onTelegramState: (connected: boolean) => void;
   onActionPoint: (x: number, y: number, tool: string) => void;
+  onConfigData: (config: BackendConfig) => void;
+  onConfigSaved: (result: SaveConfigResult) => void;
+  onKeysTestResult: (result: KeysTestResult) => void;
   onDisconnect: (reason: string) => void;
 }
 
@@ -70,6 +73,20 @@ export class PythonBridge {
           typeof event.tool === "string"
         ) {
           this.callbacks.onActionPoint(event.x, event.y, event.tool);
+        } else if (event.type === "config_data" && event.config && typeof event.config === "object") {
+          this.callbacks.onConfigData(event.config as BackendConfig);
+        } else if (event.type === "config_saved") {
+          this.callbacks.onConfigSaved({
+            ok: Boolean(event.ok),
+            message: typeof event.message === "string" ? event.message : "",
+          });
+        } else if (event.type === "keys_test_result") {
+          this.callbacks.onKeysTestResult({
+            ok: Boolean(event.ok),
+            gemini: typeof event.gemini === "string" ? event.gemini : undefined,
+            groq: typeof event.groq === "string" ? event.groq : undefined,
+            detail: typeof event.detail === "string" ? event.detail : "",
+          });
         }
       } catch {
         // Ignore malformed stdout lines from child process.

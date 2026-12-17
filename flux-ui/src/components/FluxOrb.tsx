@@ -104,7 +104,6 @@ export function FluxOrb({ status, onExpand, onMoveBy }: FluxOrbProps) {
     <button
       type="button"
       className={`orb-panel orb-panel--${orbState}`}
-      title={TOOLTIP_BY_STATUS[status]}
       aria-label={TOOLTIP_BY_STATUS[status]}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}

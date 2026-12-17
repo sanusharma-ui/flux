@@ -1,8 +1,12 @@
 """Private JSON-lines bridge between Electron FLUX HUD and Python backend runtime."""
 import json
+import os
+from pathlib import Path
 import sys
+import tempfile
 import threading
 
+from dotenv import set_key
 from PyQt5.QtCore import QObject, QThread, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
@@ -210,6 +214,22 @@ class Runtime(QObject):
         if kind == "status":
             self.emit({"type": "status", "paused": self.paused, "busy": self.busy, "telegram": bool(self.telegram)})
             return
+        if kind == "get_config":
+            self.emit({"type": "config_data", "config": self._current_config_payload()})
+            return
+        if kind == "save_config":
+            values = request.get("values")
+            if isinstance(values, dict):
+                self._save_config_values(values)
+            return
+        if kind == "test_keys":
+            if self.closing or self.busy:
+                self.emit({"type": "keys_test_result", "ok": False, "detail": "FLUX is busy; wait for current task."})
+                return
+            self.busy = True
+            self.state("thinking")
+            self.job(self._run_keys_test, self._finish_keys_test)
+            return
         if self.closing or self.busy:
             self.message("FLUX is busy. Please wait for the current task or press Stop.")
             return
@@ -287,6 +307,129 @@ class Runtime(QObject):
         else:
             self.message(f"Telegram: {task.text}", "user")
             self.command(task.text, task)
+
+    def _current_config_payload(self):
+        return {
+            "geminiApiKey": config.GEMINI_API_KEY,
+            "geminiModel": config.GEMINI_MODEL,
+            "geminiLiveModel": config.GEMINI_LIVE_MODEL,
+            "groqApiKey": config.GROQ_API_KEY,
+            "groqModel": config.GROQ_MODEL,
+            "openweatherApiKey": config.OPENWEATHER_API_KEY,
+            "defaultCity": config.DEFAULT_CITY,
+            "mouseTakeoverGuard": bool(config.FLUX_MOUSE_TAKEOVER_GUARD),
+            "confirmSensitive": bool(config.FLUX_CONFIRM_SENSITIVE),
+            "geminiConfigured": bool(config.GEMINI_API_KEY),
+            "groqConfigured": bool(config.GROQ_API_KEY),
+        }
+
+    def _save_config_values(self, values):
+        key_map = {
+            "geminiApiKey": "GEMINI_API_KEY",
+            "geminiModel": "GEMINI_MODEL",
+            "geminiLiveModel": "GEMINI_LIVE_MODEL",
+            "groqApiKey": "GROQ_API_KEY",
+            "groqModel": "GROQ_MODEL",
+            "openweatherApiKey": "OPENWEATHER_API_KEY",
+            "defaultCity": "DEFAULT_CITY",
+            "mouseTakeoverGuard": "FLUX_MOUSE_TAKEOVER_GUARD",
+            "confirmSensitive": "FLUX_CONFIRM_SENSITIVE",
+        }
+        bool_env_keys = {"FLUX_MOUSE_TAKEOVER_GUARD", "FLUX_CONFIRM_SENSITIVE"}
+        updates = {}
+        for field, env_key in key_map.items():
+            if field not in values:
+                continue
+            raw = values[field]
+            if env_key in bool_env_keys:
+                updates[env_key] = "true" if bool(raw) else "false"
+            else:
+                val = str(raw).strip()
+                if env_key == "GEMINI_MODEL" and not val:
+                    val = "gemini-3.8-flash"
+                elif env_key == "GEMINI_LIVE_MODEL" and not val:
+                    val = "gemini-3.8-live"
+                elif env_key == "GROQ_MODEL" and not val:
+                    val = "llama-3.3-70b-versatile"
+                elif env_key == "DEFAULT_CITY" and not val:
+                    val = "Nagpur"
+                updates[env_key] = val
+
+        if not updates:
+            self.emit({"type": "config_saved", "ok": False, "message": "No settings provided."})
+            return
+
+        env_path = Path(__file__).resolve().parents[1] / ".env"
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", prefix=".env.", suffix=".tmp",
+                dir=env_path.parent, delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                if env_path.is_file():
+                    handle.write(env_path.read_text(encoding="utf-8"))
+            for env_key, val in updates.items():
+                set_key(str(temporary), env_key, val, quote_mode="always")
+            os.replace(temporary, env_path)
+        except Exception as exc:
+            self.emit({"type": "config_saved", "ok": False, "message": f"Failed to write .env: {exc}"})
+            return
+        finally:
+            if temporary and temporary.exists():
+                temporary.unlink()
+
+        for env_key, val in updates.items():
+            setattr(config, env_key, val == "true" if env_key in bool_env_keys else val)
+        self.reload()
+        self.emit({"type": "config_data", "config": self._current_config_payload()})
+        self.emit({"type": "config_saved", "ok": True, "message": "API keys saved and activated."})
+        self.message("API keys saved and activated.", "system")
+
+    def _run_keys_test(self):
+        results = {}
+        # Test Groq
+        if config.GROQ_API_KEY:
+            reply = GroqService(api_key=config.GROQ_API_KEY, model=config.GROQ_MODEL).ask(
+                "Reply with OK", system_prompt="Reply only OK."
+            )
+            results["groq"] = "OK" if not is_ai_error(reply) else reply
+        else:
+            results["groq"] = "Not set"
+
+        # Test Gemini
+        if config.GEMINI_API_KEY:
+            try:
+                from google import genai
+                client = genai.Client(api_key=config.GEMINI_API_KEY)
+                resp = client.models.generate_content(
+                    model=config.GEMINI_MODEL,
+                    contents="Reply with OK",
+                )
+                txt = (getattr(resp, "text", None) or "").strip()
+                results["gemini"] = "OK" if txt else "Empty response"
+            except Exception as exc:
+                results["gemini"] = str(exc)[:140]
+        else:
+            results["gemini"] = "Not set"
+        return results
+
+    def _finish_keys_test(self, result, error):
+        self.busy = False
+        self.state("paused" if self.paused else "idle")
+        if error or not isinstance(result, dict):
+            self.emit({"type": "keys_test_result", "ok": False, "detail": str(error or "Test failed")})
+            return
+        g_ok = result.get("gemini") == "OK"
+        q_ok = result.get("groq") == "OK"
+        summary = f"Gemini: {result.get('gemini')} | Groq: {result.get('groq')}"
+        self.emit({
+            "type": "keys_test_result",
+            "ok": g_ok or q_ok,
+            "gemini": result.get("gemini", ""),
+            "groq": result.get("groq", ""),
+            "detail": summary,
+        })
 
     def shutdown(self):
         self.wake_listener.stop()

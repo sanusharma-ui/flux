@@ -157,7 +157,6 @@ export class WindowManager {
     }
 
     this.isAnimatingBounds = true;
-    this.hud.setResizable(true);
     const startTime = Date.now();
 
     this.resizeTimer = setInterval(() => {
@@ -184,7 +183,6 @@ export class WindowManager {
         if (this.resizeTimer) clearInterval(this.resizeTimer);
         this.resizeTimer = null;
         this.hud.setBounds(clampedTarget, false);
-        this.hud.setResizable(false);
         this.isAnimatingBounds = false;
         if (!this.hud.isVisible()) {
           this.hud.showInactive();
@@ -208,13 +206,18 @@ export class WindowManager {
       y: initial.y,
       width: initial.width,
       height: initial.height,
+      minWidth: 1,
+      minHeight: 1,
+      title: "",
       frame: false,
+      thickFrame: false,
       transparent: true,
       resizable: false,
       maximizable: false,
       minimizable: false,
       fullscreenable: false,
       hasShadow: false,
+      roundedCorners: false,
       skipTaskbar: true,
       alwaysOnTop: this.settings.alwaysOnTop,
       backgroundColor: "#00000000",
@@ -226,6 +229,9 @@ export class WindowManager {
         sandbox: false,
       },
     });
+
+    this.hud.setMenuBarVisibility(false);
+    this.hud.setMenu(null);
 
     if (this.settings.alwaysOnTop) {
       this.hud.setAlwaysOnTop(true, "pop-up-menu");
@@ -266,13 +272,16 @@ export class WindowManager {
       y: primary.y,
       width: primary.width,
       height: primary.height,
+      title: "",
       frame: false,
+      thickFrame: false,
       transparent: true,
       resizable: false,
       movable: false,
       focusable: false,
       skipTaskbar: true,
       hasShadow: false,
+      roundedCorners: false,
       alwaysOnTop: true,
       backgroundColor: "#00000000",
       show: false,
@@ -283,6 +292,9 @@ export class WindowManager {
         sandbox: false,
       },
     });
+
+    this.aura.setMenuBarVisibility(false);
+    this.aura.setMenu(null);
 
     this.aura.setAlwaysOnTop(true, "floating");
     this.aura.setIgnoreMouseEvents(true, { forward: true });
@@ -338,9 +350,7 @@ export class WindowManager {
     const x = work.x + work.width - width - 12;
     const y = work.y + Math.round((work.height - height) * 0.5);
     const bounds = this.clampBounds({ x, y, width, height });
-    this.hud.setResizable(true);
     this.hud.setBounds(bounds, false);
-    this.hud.setResizable(false);
     const orbX = this.expanded ? bounds.x + bounds.width - COLLAPSED_W : bounds.x;
     this.saveAnchor(orbX, bounds.y);
     if (this.hud.isMinimized()) this.hud.restore();

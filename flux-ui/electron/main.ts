@@ -1,6 +1,15 @@
 import { app, globalShortcut, ipcMain } from "electron";
 import { randomUUID } from "node:crypto";
-import type { ChatMessage, FluxSettings, FluxSnapshot, FluxStatus, MessageRole } from "../src/shared/types";
+import type {
+  BackendConfig,
+  ChatMessage,
+  FluxSettings,
+  FluxSnapshot,
+  FluxStatus,
+  KeysTestResult,
+  MessageRole,
+  SaveConfigResult,
+} from "../src/shared/types";
 import { PythonBridge } from "./pythonBridge";
 import { SettingsStore } from "./settingsStore";
 import { FluxTray } from "./tray";
@@ -18,6 +27,10 @@ let telegramConnected = false;
 let auraPreview = false;
 let quitting = false;
 let messages: ChatMessage[] = [];
+let cachedBackendConfig: BackendConfig | null = null;
+let pendingConfigResolvers: Array<(cfg: BackendConfig | null) => void> = [];
+let pendingSaveResolvers: Array<(res: SaveConfigResult) => void> = [];
+let pendingTestResolvers: Array<(res: KeysTestResult) => void> = [];
 
 let store: SettingsStore;
 let windows: WindowManager;
@@ -180,6 +193,55 @@ function registerIpc(): void {
     messages = [];
     syncAll();
   });
+
+  ipcMain.handle("flux:get-backend-config", () => {
+    if (!connected) return cachedBackendConfig;
+    return new Promise<BackendConfig | null>((resolve) => {
+      const timer = setTimeout(() => resolve(cachedBackendConfig), 3000);
+      pendingConfigResolvers.push((cfg) => {
+        clearTimeout(timer);
+        resolve(cfg);
+      });
+      if (!backend.send({ type: "get_config" })) {
+        clearTimeout(timer);
+        resolve(cachedBackendConfig);
+      }
+    });
+  });
+
+  ipcMain.handle("flux:save-backend-config", (_event, values: unknown) => {
+    if (!connected || !values || typeof values !== "object") {
+      return { ok: false, message: "Backend is offline. Restart FLUX with `python main.py`." };
+    }
+    return new Promise<SaveConfigResult>((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, message: "Timed out saving settings." }), 5000);
+      pendingSaveResolvers.push((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      if (!backend.send({ type: "save_config", values })) {
+        clearTimeout(timer);
+        resolve({ ok: false, message: "Could not reach Python backend." });
+      }
+    });
+  });
+
+  ipcMain.handle("flux:test-backend-keys", () => {
+    if (!connected) {
+      return { ok: false, detail: "Backend is offline." };
+    }
+    return new Promise<KeysTestResult>((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, detail: "Key test timed out." }), 20000);
+      pendingTestResolvers.push((res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      if (!backend.send({ type: "test_keys" })) {
+        clearTimeout(timer);
+        resolve({ ok: false, detail: "Could not reach Python backend." });
+      }
+    });
+  });
 }
 
 function registerShortcuts(): void {
@@ -228,6 +290,19 @@ app.whenReady().then(() => {
         tool,
         timestamp: Date.now(),
       });
+    },
+    onConfigData: (cfg) => {
+      cachedBackendConfig = cfg;
+      const resolvers = pendingConfigResolvers.splice(0);
+      for (const resolve of resolvers) resolve(cfg);
+    },
+    onConfigSaved: (res) => {
+      const resolvers = pendingSaveResolvers.splice(0);
+      for (const resolve of resolvers) resolve(res);
+    },
+    onKeysTestResult: (res) => {
+      const resolvers = pendingTestResolvers.splice(0);
+      for (const resolve of resolvers) resolve(res);
     },
     onDisconnect: (reason) => {
       connected = false;

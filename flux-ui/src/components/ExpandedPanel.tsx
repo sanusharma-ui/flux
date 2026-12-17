@@ -1,6 +1,7 @@
 import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import type { FluxSettings, FluxSnapshot, FluxStatus } from "../shared/types";
+import { ApiKeysView } from "./ApiKeysView";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface ExpandedPanelProps {
@@ -51,6 +52,7 @@ export function ExpandedPanel({
 }: ExpandedPanelProps) {
   const [input, setInput] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [keysOpen, setKeysOpen] = useState(false);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -160,6 +162,7 @@ export function ExpandedPanel({
           hasMessages={snapshot.messages.length > 0}
           onToggleAura={onToggleAuraPreview}
           onUpdateSettings={onUpdateSettings}
+          onOpenApiKeys={() => setKeysOpen(true)}
           onOpenBackendSettings={() => onAction("settings")}
           onClearMessages={onClearMessages}
           onQuit={onTerminate}
@@ -167,109 +170,128 @@ export function ExpandedPanel({
         />
       )}
 
-      {/* Scrollable Chat Log */}
-      <div className="chat-log" role="log" aria-live="polite" aria-label="FLUX chat log">
-        {snapshot.messages.length === 0 ? (
-          <div className="chat-empty">
-            <span className="chat-empty-title">Ready</span>
-            <span className="chat-empty-hint">Type a command or say &ldquo;Hey Flux&rdquo;</span>
-          </div>
-        ) : (
-          snapshot.messages.map((msg) =>
-            msg.role === "system" ? (
-              <div key={msg.id} className="sys-line" title={msg.text}>
-                {formatTime(msg.timestamp)} &middot; {msg.text}
+      {keysOpen ? (
+        <ApiKeysView
+          connected={snapshot.connected}
+          onClose={() => setKeysOpen(false)}
+          onOpenAdvancedTelegram={() => onAction("settings")}
+        />
+      ) : (
+        <>
+          {/* Scrollable Chat Log */}
+          <div className="chat-log" role="log" aria-live="polite" aria-label="FLUX chat log">
+            {snapshot.messages.length === 0 ? (
+              <div className="chat-empty">
+                <span className="chat-empty-title">Ready</span>
+                <span className="chat-empty-hint">Type a command or say &ldquo;Hey Flux&rdquo;</span>
               </div>
             ) : (
-              <div key={msg.id} className={`bubble-row bubble-row--${msg.role}`}>
-                <div className={`bubble bubble--${msg.role}`}>
-                  <p className="bubble-text">{msg.text}</p>
-                  <time className="bubble-time">{formatTime(msg.timestamp)}</time>
-                </div>
-              </div>
-            )
-          )
-        )}
-        <div ref={feedEndRef} />
-      </div>
+              snapshot.messages.map((msg) =>
+                msg.role === "system" ? (
+                  <div key={msg.id} className="sys-line" title={msg.text}>
+                    {formatTime(msg.timestamp)} &middot; {msg.text}
+                  </div>
+                ) : (
+                  <div key={msg.id} className={`bubble-row bubble-row--${msg.role}`}>
+                    <div className={`bubble bubble--${msg.role}`}>
+                      <p className="bubble-text">{msg.text}</p>
+                      <time className="bubble-time">{formatTime(msg.timestamp)}</time>
+                    </div>
+                  </div>
+                )
+              )
+            )}
+            <div ref={feedEndRef} />
+          </div>
 
-      {/* Bottom Controls: Single Chip Row + Unified Input Row */}
-      <footer className="panel-footer">
-        <div className="chip-strip" role="toolbar" aria-label="Quick actions">
-          <button
-            type="button"
-            className={`quick-chip ${isListening ? "is-amber" : ""}`}
-            onClick={() => onAction("listen")}
-            disabled={snapshot.paused || !snapshot.connected}
-            title="Record a 6-second voice command"
-          >
-            Listen (6s)
-          </button>
+          {/* Bottom Controls: Single Chip Row + Unified Input Row */}
+          <footer className="panel-footer">
+            <div className="chip-strip" role="toolbar" aria-label="Quick actions">
+              <button
+                type="button"
+                className={`quick-chip ${isListening ? "is-amber" : ""}`}
+                onClick={() => onAction("listen")}
+                disabled={snapshot.paused || !snapshot.connected}
+                title="Record a 6-second voice command"
+              >
+                Listen (6s)
+              </button>
 
-          <button
-            type="button"
-            className="quick-chip"
-            onClick={() => onAction("weather")}
-            disabled={snapshot.paused || !snapshot.connected}
-            title="Get weather for your default city"
-          >
-            Weather
-          </button>
+              <button
+                type="button"
+                className="quick-chip"
+                onClick={() => onAction("weather")}
+                disabled={snapshot.paused || !snapshot.connected}
+                title="Get weather for your default city"
+              >
+                Weather
+              </button>
 
-          <button
-            type="button"
-            className={`quick-chip ${snapshot.telegramConnected ? "is-amber" : ""}`}
-            onClick={() => onAction("telegram")}
-            disabled={!snapshot.connected}
-            title="Connect or disconnect Telegram remote control"
-          >
-            <span className={`chip-dot ${snapshot.telegramConnected ? "is-on" : ""}`} />
-            Telegram
-          </button>
-        </div>
+              <button
+                type="button"
+                className={`quick-chip ${snapshot.telegramConnected ? "is-amber" : ""}`}
+                onClick={() => onAction("telegram")}
+                disabled={!snapshot.connected}
+                title="Connect or disconnect Telegram remote control"
+              >
+                <span className={`chip-dot ${snapshot.telegramConnected ? "is-on" : ""}`} />
+                Telegram
+              </button>
 
-        <div className="input-shell">
-          <button
-            type="button"
-            className={`input-icon-btn ${isListening ? "is-listening" : ""}`}
-            onClick={() => onAction("listen")}
-            disabled={snapshot.paused || !snapshot.connected}
-            title="Voice input (Listen 6s)"
-            aria-label="Start 6-second voice input"
-          >
-            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <rect x="6.5" y="2.2" width="5" height="8.4" rx="2.5" />
-              <path d="M4.2 8.8a4.8 4.8 0 0 0 9.6 0" />
-              <path d="M9 13.6v2.2M6.8 15.8h4.4" />
-            </svg>
-          </button>
+              <button
+                type="button"
+                className="quick-chip"
+                onClick={() => setKeysOpen(true)}
+                title="Setup Gemini & Groq API keys"
+              >
+                API Keys
+              </button>
+            </div>
 
-          <textarea
-            ref={composerRef}
-            className="input-field"
-            rows={1}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder={snapshot.paused ? "Paused — click Resume..." : "Ask FLUX..."}
-            disabled={snapshot.paused}
-            aria-label="Message FLUX"
-          />
+            <div className="input-shell">
+              <button
+                type="button"
+                className={`input-icon-btn ${isListening ? "is-listening" : ""}`}
+                onClick={() => onAction("listen")}
+                disabled={snapshot.paused || !snapshot.connected}
+                title="Voice input (Listen 6s)"
+                aria-label="Start 6-second voice input"
+              >
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="6.5" y="2.2" width="5" height="8.4" rx="2.5" />
+                  <path d="M4.2 8.8a4.8 4.8 0 0 0 9.6 0" />
+                  <path d="M9 13.6v2.2M6.8 15.8h4.4" />
+                </svg>
+              </button>
 
-          <button
-            type="button"
-            className="input-icon-btn input-icon-btn--send"
-            onClick={submit}
-            disabled={snapshot.paused || !input.trim()}
-            title="Send (Enter)"
-            aria-label="Send message"
-          >
-            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M3.5 9h10.8M9.8 4.5L14.5 9l-4.7 4.5" />
-            </svg>
-          </button>
-        </div>
-      </footer>
+              <textarea
+                ref={composerRef}
+                className="input-field"
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={snapshot.paused ? "Paused — click Resume..." : "Ask FLUX..."}
+                disabled={snapshot.paused}
+                aria-label="Message FLUX"
+              />
+
+              <button
+                type="button"
+                className="input-icon-btn input-icon-btn--send"
+                onClick={submit}
+                disabled={snapshot.paused || !input.trim()}
+                title="Send (Enter)"
+                aria-label="Send message"
+              >
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3.5 9h10.8M9.8 4.5L14.5 9l-4.7 4.5" />
+                </svg>
+              </button>
+            </div>
+          </footer>
+        </>
+      )}
     </section>
   );
 }

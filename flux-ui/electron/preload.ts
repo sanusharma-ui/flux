@@ -14,6 +14,9 @@ const api: FluxBridgeApi = {
   nudgeVertical: (deltaPx: number) => ipcRenderer.invoke("flux:nudge-vertical", deltaPx),
   moveWindow: (dx: number, dy: number) => ipcRenderer.invoke("flux:move-window", dx, dy),
   clearMessages: () => ipcRenderer.invoke("flux:clear-messages"),
+  getBackendConfig: () => ipcRenderer.invoke("flux:get-backend-config"),
+  saveBackendConfig: (values) => ipcRenderer.invoke("flux:save-backend-config", values),
+  testBackendKeys: () => ipcRenderer.invoke("flux:test-backend-keys"),
   onSnapshot: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, snapshot: FluxSnapshot) => listener(snapshot);
     ipcRenderer.on("flux:snapshot", wrapped);

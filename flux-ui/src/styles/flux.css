@@ -697,6 +697,253 @@
   }
 
   /* =========================================================
+     IN-PANEL API KEYS & SAFETY SETUP VIEW
+     ========================================================= */
+  .keys-view {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .keys-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px 8px;
+    border-bottom: 1px solid var(--border-hairline);
+    flex-shrink: 0;
+  }
+
+  .keys-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .keys-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .keys-link-btn {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    padding: 3px 8px;
+    border-radius: 7px;
+  }
+
+  .keys-link-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .keys-link-btn.is-amber {
+    color: var(--accent-amber);
+    background: var(--accent-amber-soft);
+  }
+
+  .keys-loading {
+    margin: auto;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .keys-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    user-select: text;
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+
+  @supports not (scrollbar-color: auto) {
+    .keys-scroll {
+      scrollbar-width: auto;
+    }
+
+    .keys-scroll::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .keys-scroll::-webkit-scrollbar-thumb {
+      background: var(--scrollbar-thumb);
+      border-radius: 999px;
+    }
+
+    .keys-scroll::-webkit-scrollbar-track {
+      background: var(--scrollbar-track);
+    }
+  }
+
+  .keys-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .keys-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .keys-badge {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .keys-badge.is-ok {
+    color: var(--accent-amber);
+    background: var(--accent-amber-soft);
+  }
+
+  .keys-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-hairline);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-family: var(--font-mono);
+  }
+
+  .keys-input::placeholder {
+    color: var(--text-muted);
+    font-family: var(--font-ui);
+  }
+
+  .keys-input:focus {
+    border-color: var(--accent-amber);
+  }
+
+  .keys-preset-row {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .keys-preset {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .keys-preset:hover:not(:disabled),
+  .keys-preset.is-active {
+    color: var(--accent-amber);
+    background: var(--accent-amber-soft);
+  }
+
+  .keys-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-top: 2px;
+  }
+
+  .keys-check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+
+  .keys-check-row input[type="checkbox"] {
+    accent-color: var(--accent-amber);
+    width: 14px;
+    height: 14px;
+    margin: 0;
+  }
+
+  .keys-status {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.4;
+    padding: 7px 9px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+
+  .keys-status--ok {
+    background: var(--accent-amber-soft);
+    color: var(--accent-amber);
+  }
+
+  .keys-status--err {
+    background: var(--accent-red-soft);
+    color: var(--accent-red);
+  }
+
+  .keys-btn-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .keys-btn {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .keys-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .keys-btn--primary {
+    background: var(--accent-amber);
+    color: #0B0B0D;
+  }
+
+  .keys-btn--primary:hover:not(:disabled) {
+    background: #FFC04D;
+    color: #0B0B0D;
+  }
+
+  .keys-advanced-btn {
+    padding: 6px;
+    border-radius: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  .keys-advanced-btn:hover:not(:disabled) {
+    color: var(--text-secondary);
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  /* =========================================================
      FULL-SCREEN CLICK-THROUGH AURORA OVERLAY (#aura)
      ========================================================= */
   .aura-overlay {

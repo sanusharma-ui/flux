@@ -53,6 +53,32 @@ export interface ActionPoint {
   timestamp: number;
 }
 
+export interface BackendConfig {
+  geminiApiKey: string;
+  geminiModel: string;
+  geminiLiveModel: string;
+  groqApiKey: string;
+  groqModel: string;
+  openweatherApiKey: string;
+  defaultCity: string;
+  mouseTakeoverGuard: boolean;
+  confirmSensitive: boolean;
+  geminiConfigured: boolean;
+  groqConfigured: boolean;
+}
+
+export interface SaveConfigResult {
+  ok: boolean;
+  message: string;
+}
+
+export interface KeysTestResult {
+  ok: boolean;
+  gemini?: string;
+  groq?: string;
+  detail: string;
+}
+
 export interface FluxBridgeApi {
   getSnapshot: () => Promise<FluxSnapshot>;
   sendChat: (text: string) => Promise<boolean>;
@@ -66,6 +92,9 @@ export interface FluxBridgeApi {
   nudgeVertical: (deltaPx: number) => Promise<void>;
   moveWindow: (dx: number, dy: number) => Promise<void>;
   clearMessages: () => Promise<void>;
+  getBackendConfig: () => Promise<BackendConfig | null>;
+  saveBackendConfig: (values: Partial<BackendConfig>) => Promise<SaveConfigResult>;
+  testBackendKeys: () => Promise<KeysTestResult>;
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
   onFocusComposer: (listener: () => void) => () => void;
   onSpeechReply: (listener: (text: string) => void) => () => void;
