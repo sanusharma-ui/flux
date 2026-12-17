@@ -5,6 +5,7 @@ export interface TrayHandlers {
   onResetPosition: () => void;
   onTogglePause: () => void;
   onEmergencyStop: () => void;
+  onOpenMonitor: () => void;
   onBackendSettings: () => void;
   onTerminate: () => void;
 }
@@ -90,6 +91,7 @@ export class FluxTray {
         label: "Emergency Stop (Ctrl+Shift+X)",
         click: () => this.handlers.onEmergencyStop(),
       },
+      { label: "Activity Monitor (Debug)", click: () => this.handlers.onOpenMonitor() },
       { label: "Backend API Settings...", click: () => this.handlers.onBackendSettings() },
       { type: "separator" },
       { label: "Quit FLUX", click: () => this.handlers.onTerminate() },

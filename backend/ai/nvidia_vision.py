@@ -3,12 +3,14 @@
 import base64
 import json
 import re
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import requests
 
 from backend import config
 from backend.ai.gemini_vision import ASK_USER_TOOL, VISION_SYSTEM_PROMPT_TEMPLATE, VisionOutcome
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS
+from backend.telemetry import trace
 
 
 VISION_MODEL_HINTS = ("vl", "vision", "vlm", "multimodal", "maverick", "scout", "gemma-3", "gemma-4", "kimi", "phi-4-multimodal", "deepseek-v4")
@@ -325,6 +327,13 @@ class NvidiaVisionAgent:
         max_steps: Optional[int] = None,
     ) -> VisionOutcome:
         if not self.api_key:
+            trace(
+                "AI",
+                "vision_error",
+                "NVIDIA API key is not configured.",
+                level="error",
+                meta={"provider": "NVIDIA NIM", "model": self.model},
+            )
             return VisionOutcome(
                 reply="NVIDIA API key is not configured. Open API Keys and enter NVIDIA_API_KEY."
             )
@@ -338,6 +347,21 @@ class NvidiaVisionAgent:
             frame = self.screen.capture()
             active_win = self.os_executor.controller.get_active_window().get("title", "") or "(none)"
             open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
+            frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
+            trace(
+                "AI",
+                "vision_step",
+                f"Step {step} via NVIDIA NIM/{self.model} ({frame_kb} KB, active: {active_win})",
+                level="info",
+                meta={
+                    "provider": "NVIDIA NIM",
+                    "model": self.model,
+                    "step": step,
+                    "max_steps": limit,
+                    "frame_kb": frame_kb,
+                    "active_window": active_win,
+                },
+            )
 
             lines = [
                 f"User goal: {user_goal}",
@@ -354,12 +378,27 @@ class NvidiaVisionAgent:
             lines.append("Look at the screenshot and either call the next tool(s) or reply directly if finished.")
             prompt_text = "\n".join(lines)
 
+            t0 = time.perf_counter()
             try:
                 data = self._call_model(frame.jpeg_bytes, prompt_text)
             except AbortRequested:
                 raise
             except Exception as exc:
+                latency_ms = int(round((time.perf_counter() - t0) * 1000))
                 err_msg, is_transient = self._format_api_error(exc)
+                trace(
+                    "AI",
+                    "vision_error",
+                    f"Step {step} NVIDIA NIM/{self.model} failed ({latency_ms}ms): {exc}",
+                    level="warn" if is_transient else "error",
+                    meta={
+                        "provider": "NVIDIA NIM",
+                        "model": self.model,
+                        "step": step,
+                        "latency_ms": latency_ms,
+                        "rate_limited": is_transient,
+                    },
+                )
                 return VisionOutcome(
                     reply=err_msg,
                     steps_taken=step - 1,
@@ -367,15 +406,45 @@ class NvidiaVisionAgent:
                     rate_limited=is_transient,
                 )
 
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             self.safety.check()
             calls, text = self._extract_calls_and_text(data)
 
             if not calls:
+                final_reply = text or "Done."
+                trace(
+                    "AI",
+                    "vision_step",
+                    f"Step {step} NVIDIA NIM/{self.model} done ({latency_ms}ms): {final_reply[:140]}",
+                    level="ok",
+                    meta={
+                        "provider": "NVIDIA NIM",
+                        "model": self.model,
+                        "step": step,
+                        "latency_ms": latency_ms,
+                        "tools": [],
+                    },
+                )
                 return VisionOutcome(
-                    reply=text or "Done.",
+                    reply=final_reply,
                     steps_taken=step - 1,
                     history_summary="\n".join(action_history[-6:]),
                 )
+
+            chosen_tools = [tool_name for tool_name, _ in calls[: self.MAX_CALLS_PER_STEP]]
+            trace(
+                "AI",
+                "vision_step",
+                f"Step {step} NVIDIA NIM/{self.model} ({latency_ms}ms) -> {', '.join(chosen_tools)}",
+                level="ok",
+                meta={
+                    "provider": "NVIDIA NIM",
+                    "model": self.model,
+                    "step": step,
+                    "latency_ms": latency_ms,
+                    "tools": chosen_tools,
+                },
+            )
 
             for tool_name, args in calls[: self.MAX_CALLS_PER_STEP]:
                 self.safety.check()

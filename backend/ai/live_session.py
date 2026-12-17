@@ -16,6 +16,7 @@ from backend.os_control import (
     ScreenCapture,
     TOOL_DECLARATIONS,
 )
+from backend.telemetry import trace
 
 
 LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
@@ -132,6 +133,9 @@ class GeminiLiveSession:
         self._cancelled_tool_ids: Set[str] = set()
         self._tool_tasks: Set[asyncio.Task] = set()
         self._interruption_count = 0
+        self._video_frames_sent = 0
+        self._audio_chunks_in = 0
+        self._audio_chunks_out = 0
 
     @property
     def is_active(self) -> bool:
@@ -251,6 +255,9 @@ class GeminiLiveSession:
                 self._output_transcript_buf.clear()
                 self._cancelled_tool_ids.clear()
                 self._interruption_count = 0
+                self._video_frames_sent = 0
+                self._audio_chunks_in = 0
+                self._audio_chunks_out = 0
                 with self._playback_lock:
                     self._playback_buffer.clear()
                 self._thread = threading.Thread(
@@ -261,6 +268,13 @@ class GeminiLiveSession:
                 thread = self._thread
 
         if missing_key:
+            trace(
+                "LIVE",
+                "disconnected",
+                "Cannot start Live Mode: GEMINI_API_KEY is not configured.",
+                level="error",
+                meta={"model": self.model},
+            )
             self._emit_error("Gemini API key is not configured. Open API Keys and enter GEMINI_API_KEY.")
             self._emit_state(False, False)
             return False
@@ -328,6 +342,14 @@ class GeminiLiveSession:
             except RuntimeError:
                 pass
 
+        if active and prev != target:
+            trace(
+                "LIVE",
+                "muted" if target else "unmuted",
+                f"Live microphone {'muted' if target else 'unmuted'}",
+                level="info",
+                meta={"muted": target},
+            )
         self._emit_state(active, target if active else False)
 
     def send_text(self, text: str) -> bool:
@@ -397,6 +419,15 @@ class GeminiLiveSession:
             return
         if chunk:
             _put_drop_oldest(self._speaker_queue, chunk)
+            self._audio_chunks_out += 1
+            if self._audio_chunks_out == 1 or self._audio_chunks_out % 15 == 0:
+                trace(
+                    "LIVE",
+                    "audio_out",
+                    f"Speaker audio chunk #{self._audio_chunks_out} queued ({len(chunk)} B)",
+                    level="info",
+                    meta={"chunks_out": self._audio_chunks_out, "bytes": len(chunk)},
+                )
 
     def _flush_input_transcript(self) -> None:
         if not self._input_transcript_buf:
@@ -404,6 +435,13 @@ class GeminiLiveSession:
         text = "".join(self._input_transcript_buf).strip()
         self._input_transcript_buf.clear()
         if text:
+            trace(
+                "LIVE",
+                "transcript_user",
+                f'User: "{text}"',
+                level="ok",
+                meta={"transcript": text},
+            )
             self._emit_transcript("user", text)
 
     def _flush_output_transcript(self) -> None:
@@ -412,6 +450,13 @@ class GeminiLiveSession:
         text = "".join(self._output_transcript_buf).strip()
         self._output_transcript_buf.clear()
         if text:
+            trace(
+                "LIVE",
+                "transcript_flux",
+                f'FLUX: "{text}"',
+                level="ok",
+                meta={"transcript": text},
+            )
             self._emit_transcript("flux", text)
 
     async def _send_realtime(self, session: Any, **kwargs: Any) -> None:
@@ -476,6 +521,20 @@ class GeminiLiveSession:
                         video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
                     )
                     last_sent_at = now
+                    self._video_frames_sent += 1
+                    kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
+                    if self._video_frames_sent == 1 or self._video_frames_sent % 5 == 0:
+                        trace(
+                            "LIVE",
+                            "video_sent",
+                            f"Screen frame #{self._video_frames_sent} sent ({kb} KB)",
+                            level="info",
+                            meta={
+                                "frames_sent": self._video_frames_sent,
+                                "kb": kb,
+                                "changed": bool(frame.changed),
+                            },
+                        )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -500,6 +559,7 @@ class GeminiLiveSession:
         try:
             import sounddevice as sd
         except ImportError:
+            trace("LIVE", "mic_error", "Live microphone requires sounddevice.", level="error")
             self._emit_error("Live microphone requires sounddevice.")
             return
 
@@ -515,9 +575,11 @@ class GeminiLiveSession:
             info = sd.query_devices(device, "input")
             if int(info.get("max_input_channels", 0)) < 1:
                 raise RuntimeError("Default audio device has no microphone input.")
+            device_name = str(info.get("name") or f"device #{device}")
             native_rate = int(info.get("default_samplerate") or self.INPUT_SAMPLE_RATE)
             blocksize = max(160, int(round(native_rate * 0.1)))
         except Exception as exc:
+            trace("LIVE", "mic_error", f"Live microphone unavailable: {exc}", level="error")
             self._emit_error(f"Live microphone unavailable (text + vision still active): {exc}")
             return
 
@@ -542,7 +604,15 @@ class GeminiLiveSession:
                 callback=_audio_callback,
             )
             stream.start()
+            trace(
+                "LIVE",
+                "mic_started",
+                f"Live mic started: '{device_name}' @ {native_rate}Hz -> {self.INPUT_SAMPLE_RATE}Hz PCM",
+                level="ok",
+                meta={"device": device_name, "native_rate": native_rate, "rate": self.INPUT_SAMPLE_RATE},
+            )
         except Exception as exc:
+            trace("LIVE", "mic_error", f"Could not open microphone stream ({device_name}): {exc}", level="error")
             self._emit_error(f"Could not open microphone stream: {exc}")
             return
 
@@ -582,6 +652,22 @@ class GeminiLiveSession:
                     audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
                 )
                 was_streaming = True
+                self._audio_chunks_in += 1
+                if self._audio_chunks_in == 1 or self._audio_chunks_in % 20 == 0:
+                    samples = np.frombuffer(chunk, dtype="<i2").astype(np.float32) / 32768.0
+                    rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0.0
+                    peak = float(np.max(np.abs(samples))) if samples.size else 0.0
+                    trace(
+                        "LIVE",
+                        "audio_in",
+                        f"Mic chunk #{self._audio_chunks_in} sent (rms={rms:.4f}, peak={peak:.4f})",
+                        level="info",
+                        meta={
+                            "chunks_in": self._audio_chunks_in,
+                            "rms": round(rms, 4),
+                            "peak": round(peak, 4),
+                        },
+                    )
         except asyncio.CancelledError:
             raise
         finally:
@@ -600,6 +686,7 @@ class GeminiLiveSession:
         try:
             import sounddevice as sd
         except ImportError:
+            trace("LIVE", "speaker_error", "Live speaker output requires sounddevice.", level="error")
             self._emit_error("Live speaker output requires sounddevice.")
             return
 
@@ -631,7 +718,15 @@ class GeminiLiveSession:
                 callback=_output_callback,
             )
             stream.start()
+            trace(
+                "LIVE",
+                "speaker_started",
+                f"Live speaker started @ {self.OUTPUT_SAMPLE_RATE}Hz PCM",
+                level="ok",
+                meta={"rate": self.OUTPUT_SAMPLE_RATE},
+            )
         except Exception as exc:
+            trace("LIVE", "speaker_error", f"Could not open speaker output stream: {exc}", level="error")
             self._emit_error(f"Could not open speaker output stream: {exc}")
             return
 
@@ -693,6 +788,14 @@ class GeminiLiveSession:
                 if not name:
                     continue
 
+                args_preview = str(args)[:160]
+                trace(
+                    "LIVE",
+                    "tool_call",
+                    f"Tool call: {name}({args_preview})",
+                    level="info",
+                    meta={"tool": name, "call_id": str(call_id or "")},
+                )
                 try:
                     result = await asyncio.to_thread(self.os_executor.execute, name, args)
                 except AbortRequested as exc:
@@ -708,11 +811,33 @@ class GeminiLiveSession:
                         summary = str(result.get("detail") or f"{name} succeeded")
                         if name == "list_windows":
                             summary = f"Listed {len(result.get('windows', []))} windows"
+                        trace(
+                            "LIVE",
+                            "tool_result",
+                            f"{name}: {summary}",
+                            level="ok",
+                            meta={"tool": name, "ok": True},
+                        )
                         self._emit_step(summary)
                     else:
-                        self._emit_step(f"{name} failed: {result.get('error', 'unknown error')}")
+                        err_txt = str(result.get("error", "unknown error"))
+                        trace(
+                            "LIVE",
+                            "tool_result",
+                            f"{name} failed: {err_txt}",
+                            level="error",
+                            meta={"tool": name, "ok": False},
+                        )
+                        self._emit_step(f"{name} failed: {err_txt}")
                 else:
                     result = {"ok": True, "result": str(result)}
+                    trace(
+                        "LIVE",
+                        "tool_result",
+                        f"{name}: {result['result'][:140]}",
+                        level="ok",
+                        meta={"tool": name, "ok": True},
+                    )
 
                 if call_id is not None and str(call_id) in self._cancelled_tool_ids:
                     self._cancelled_tool_ids.discard(str(call_id))
@@ -755,6 +880,13 @@ class GeminiLiveSession:
                     if content is not None:
                         if getattr(content, "interrupted", None) is True:
                             self._interruption_count += 1
+                            trace(
+                                "LIVE",
+                                "interrupted",
+                                f"Barge-in interruption #{self._interruption_count} — speaker audio flushed",
+                                level="warn",
+                                meta={"count": self._interruption_count},
+                            )
                             self._clear_speaker_queue()
                             self._flush_output_transcript()
 
@@ -827,12 +959,30 @@ class GeminiLiveSession:
         live_config = self._build_live_config()
         client = self._get_client()
 
+        trace(
+            "LIVE",
+            "connecting",
+            f"Connecting to Gemini Live ({self.model})...",
+            level="info",
+            meta={"model": self.model},
+        )
         async with client.aio.live.connect(model=self.model, config=live_config) as session:
             with self._lock:
                 self._session = session
                 queued_texts = list(self._pending_texts)
                 self._pending_texts.clear()
             self._ready_event.set()
+            trace(
+                "LIVE",
+                "connected",
+                f"Connected to Gemini Live ({self.model})",
+                level="ok",
+                meta={
+                    "model": self.model,
+                    "audio": self.audio_enabled,
+                    "video": self.video_enabled,
+                },
+            )
 
             for text in queued_texts:
                 if self._async_stop.is_set():
@@ -872,12 +1022,39 @@ class GeminiLiveSession:
         asyncio.set_event_loop(loop)
         with self._lock:
             self._loop = loop
+        disconnect_error: Optional[str] = None
         try:
             loop.run_until_complete(self._run_session())
         except Exception as exc:
+            disconnect_error = str(exc)
+            trace(
+                "LIVE",
+                "disconnected",
+                f"Live session error ({self.model}): {exc}",
+                level="error",
+                meta={
+                    "model": self.model,
+                    "frames_sent": self._video_frames_sent,
+                    "chunks_in": self._audio_chunks_in,
+                    "chunks_out": self._audio_chunks_out,
+                },
+            )
             if not self._stop_event.is_set():
                 self._emit_error(f"Gemini Live session ended: {exc}")
         finally:
+            if disconnect_error is None:
+                trace(
+                    "LIVE",
+                    "disconnected",
+                    f"Live session disconnected ({self.model})",
+                    level="info",
+                    meta={
+                        "model": self.model,
+                        "frames_sent": self._video_frames_sent,
+                        "chunks_in": self._audio_chunks_in,
+                        "chunks_out": self._audio_chunks_out,
+                    },
+                )
             try:
                 pending = asyncio.all_tasks(loop)
                 for task in pending:

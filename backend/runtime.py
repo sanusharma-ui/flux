@@ -20,6 +20,7 @@ from backend.services.speech_recognition import listen_command, wake_word_loop
 from backend.services.telegram_access import TelegramWorker
 from backend.services.weather import WeatherService
 from backend.settings_dialog import SettingsDialog
+from backend.telemetry import set_trace_sink, trace
 
 
 class Job(QThread):
@@ -80,6 +81,7 @@ class Runtime(QObject):
         self.live_active = False
         self.live_muted = False
         self._live_lock = threading.Lock()
+        self._ready_emitted = False
         self.reload()
         self.wake_detected_signal.connect(self.wake_detected)
         self.wake_error_signal.connect(self.wake_error)
@@ -88,6 +90,9 @@ class Runtime(QObject):
         if config.TELEGRAM_ENABLED:
             self.toggle_telegram()
         self.emit({"type": "ready"})
+        self._ready_emitted = True
+        set_trace_sink(self.emit)
+        self._trace_runtime_config()
         if config.WAKE_WORD_ENABLED:
             self.wake_listener.start()
 
@@ -119,6 +124,80 @@ class Runtime(QObject):
             os_executor=self.os_executor,
             on_step=self._emit_step,
         )
+        if self._ready_emitted:
+            self._trace_runtime_config()
+
+    def _trace_runtime_config(self):
+        gemini_state = "SET" if config.GEMINI_API_KEY else "MISSING"
+        nvidia_state = "SET" if config.NVIDIA_API_KEY else "MISSING"
+        groq_state = "SET" if config.GROQ_API_KEY else "MISSING"
+        weather_state = "SET" if config.OPENWEATHER_API_KEY else "MISSING"
+        trace(
+            "IPC",
+            "reload",
+            (
+                f"Providers loaded | vision={config.VISION_PROVIDER} | "
+                f"Gemini={gemini_state} ({config.GEMINI_MODEL}, live={config.GEMINI_LIVE_MODEL}) | "
+                f"NVIDIA={nvidia_state} ({config.NVIDIA_MODEL}) | "
+                f"Groq={groq_state} ({config.GROQ_MODEL}, whisper={config.WHISPER_MODEL})"
+            ),
+            level="ok",
+            meta={
+                "vision_provider": config.VISION_PROVIDER,
+                "gemini": gemini_state,
+                "gemini_model": config.GEMINI_MODEL,
+                "gemini_live_model": config.GEMINI_LIVE_MODEL,
+                "nvidia": nvidia_state,
+                "nvidia_model": config.NVIDIA_MODEL,
+                "groq": groq_state,
+                "groq_model": config.GROQ_MODEL,
+                "whisper_model": config.WHISPER_MODEL,
+                "openweather": weather_state,
+            },
+        )
+
+    def _trace_request(self, kind, request):
+        stage = f"req:{kind or 'unknown'}"
+        if kind == "save_config":
+            values = request.get("values")
+            if isinstance(values, dict):
+                secret_fields = {"nvidiaApiKey", "geminiApiKey", "groqApiKey", "openweatherApiKey"}
+                safe_summary = []
+                updated_fields = []
+                for field in sorted(values.keys()):
+                    updated_fields.append(field)
+                    raw = values.get(field)
+                    if field in secret_fields or any(tok in field.lower() for tok in ("key", "token", "secret", "password")):
+                        safe_summary.append(f"{field}={'[REDACTED]' if str(raw or '').strip() else 'CLEARED'}")
+                    else:
+                        safe_summary.append(f"{field}={raw}")
+                trace(
+                    "IPC",
+                    stage,
+                    f"Saving config ({len(updated_fields)} fields): {', '.join(safe_summary)}",
+                    level="info",
+                    meta={"fields": updated_fields},
+                )
+            else:
+                trace("IPC", stage, "save_config received (empty payload)", level="warn")
+        elif kind == "list_nvidia_models":
+            has_key = bool(str(request.get("apiKey") or config.NVIDIA_API_KEY).strip())
+            trace(
+                "IPC",
+                stage,
+                f"Listing live NVIDIA NIM vision models (key={'SET' if has_key else 'MISSING'})",
+                level="info",
+                meta={"key_set": has_key},
+            )
+        elif kind == "chat":
+            text = str(request.get("text") or "").strip()
+            preview = text[:120] + ("..." if len(text) > 120 else "")
+            trace("IPC", stage, f'Chat request: "{preview}"', level="info", meta={"chars": len(text)})
+        elif kind == "live_mute":
+            muted = bool(request.get("muted", False))
+            trace("IPC", stage, f"Live mute -> {muted}", level="info", meta={"muted": muted})
+        else:
+            trace("IPC", stage, f"Incoming IPC command: {kind}", level="info")
 
     def _emit_action_point(self, nx, ny, tool):
         if not self.closing and not self.safety.is_aborted:
@@ -184,6 +263,8 @@ class Runtime(QObject):
         self.busy = False
         if not error and is_ai_error(result):
             error = result
+        if error:
+            trace("ERROR", "reply_error", str(error), level="error")
         self.message(error or result, "system" if error else "flux")
         self.state("paused" if self.paused else ("error" if error else "idle"))
         if not self.paused:
@@ -210,6 +291,7 @@ class Runtime(QObject):
             if not self.paused and not self.live_active:
                 self.wake_listener.resume()
             return
+        trace("VOICE", "wake_word", f'Wake word detected: "{transcript}"', level="ok", meta={"transcript": transcript})
         self.message(f"Wake word detected: {transcript}", "system")
         self.busy = True
         self.state("listening")
@@ -217,6 +299,7 @@ class Runtime(QObject):
 
     def wake_error(self, error):
         if not self.closing:
+            trace("VOICE", "wake_error", f"Wake-word microphone error: {error}", level="error")
             self.message(f"Wake-word microphone: {error}")
 
     def _create_live_session(self):
@@ -356,6 +439,7 @@ class Runtime(QObject):
             self.stop_live(emit_message=False)
             self.shutdown()
             return
+        self._trace_request(kind, request)
         if kind == "abort":
             self.active_job_id += 1
             self.safety.abort("FLUX halted by emergency stop.")
@@ -668,14 +752,23 @@ class Runtime(QObject):
 
     def _finish_keys_test(self, result, error):
         self.busy = False
-        self.state("paused" if self.paused else "idle")
         if error or not isinstance(result, dict):
+            trace("AI", "keys_test", f"API keys test failed: {error or 'Test failed'}", level="error")
+            self.state("paused" if self.paused else "idle")
             self.emit({"type": "keys_test_result", "ok": False, "detail": str(error or "Test failed")})
             return
         n_ok = result.get("nvidia") == "OK"
         g_ok = result.get("gemini") == "OK"
         q_ok = result.get("groq") == "OK"
         summary = f"NVIDIA: {result.get('nvidia')}\nGemini: {result.get('gemini')}\nGroq: {result.get('groq')}"
+        trace(
+            "AI",
+            "keys_test",
+            f"API keys test | NVIDIA={result.get('nvidia')} | Gemini={result.get('gemini')} | Groq={result.get('groq')}",
+            level="ok" if (n_ok or g_ok or q_ok) else "warn",
+            meta={"nvidia_ok": n_ok, "gemini_ok": g_ok, "groq_ok": q_ok},
+        )
+        self.state("paused" if self.paused else "idle")
         self.emit({
             "type": "keys_test_result",
             "ok": n_ok or g_ok or q_ok,

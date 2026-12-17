@@ -9,6 +9,9 @@ import type {
   KeysTestResult,
   MessageRole,
   SaveConfigResult,
+  TraceCategory,
+  TraceEvent,
+  TraceLevel,
 } from "../src/shared/types";
 import { PythonBridge } from "./pythonBridge";
 import { SettingsStore } from "./settingsStore";
@@ -20,6 +23,9 @@ if (!singleInstance) {
   app.quit();
 }
 
+const MAX_TRACE_HISTORY = 500;
+const TRACE_SECRET_RE = /(AIza[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z\-_]{16,}|nvapi-[0-9A-Za-z\-_]{16,})/g;
+
 let status: FluxStatus = "connecting";
 let connected = false;
 let paused = false;
@@ -29,6 +35,7 @@ let liveMuted = false;
 let auraPreview = false;
 let quitting = false;
 let messages: ChatMessage[] = [];
+let traceHistory: TraceEvent[] = [];
 let cachedBackendConfig: BackendConfig | null = null;
 let pendingConfigResolvers: Array<(cfg: BackendConfig | null) => void> = [];
 let pendingSaveResolvers: Array<(res: SaveConfigResult) => void> = [];
@@ -64,10 +71,39 @@ function buildSnapshot(): FluxSnapshot {
   };
 }
 
+function redactSecretText(text: string): string {
+  return text.replace(TRACE_SECRET_RE, "[REDACTED]");
+}
+
+function pushTrace(input: {
+  category: TraceCategory;
+  level: TraceLevel;
+  stage: string;
+  detail: string;
+  meta?: Record<string, unknown>;
+  ts?: number;
+}): void {
+  const entry: TraceEvent = {
+    type: "trace",
+    category: input.category,
+    level: input.level,
+    stage: input.stage,
+    detail: redactSecretText(input.detail),
+    ...(input.meta ? { meta: input.meta } : {}),
+    ts: typeof input.ts === "number" && Number.isFinite(input.ts) ? input.ts : Date.now(),
+  };
+  traceHistory.push(entry);
+  if (traceHistory.length > MAX_TRACE_HISTORY) {
+    traceHistory = traceHistory.slice(-MAX_TRACE_HISTORY);
+  }
+  windows?.sendToMonitor("flux:trace", entry);
+}
+
 function syncAll(): void {
   const snap = buildSnapshot();
   windows?.setAuraVisible(snap.auraActive);
   windows?.broadcast("flux:snapshot", snap);
+  windows?.sendToMonitor("flux:snapshot", snap);
   tray?.refresh(paused);
 }
 
@@ -106,6 +142,12 @@ function emergencyStop(): void {
   status = "paused";
   windows?.broadcast("flux:guidance-clear", undefined);
   if (connected) {
+    pushTrace({
+      category: "IPC",
+      level: "warn",
+      stage: "ipc:abort",
+      detail: "Sending emergency stop / abort to Python backend",
+    });
     backend.send({ type: "abort" });
   } else {
     pushMessage("system", "Emergency stop engaged. FLUX is paused.");
@@ -121,9 +163,21 @@ function setPausedState(nextPaused: boolean): void {
     auraPreview = false;
     status = "paused";
     windows?.broadcast("flux:guidance-clear", undefined);
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:pause",
+      detail: "Sending pause to Python backend",
+    });
     backend.send({ type: "pause" });
   } else {
     status = connected ? "idle" : "offline";
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:resume",
+      detail: "Sending resume to Python backend",
+    });
     backend.send({ type: "resume" });
   }
   syncAll();
@@ -131,6 +185,16 @@ function setPausedState(nextPaused: boolean): void {
 
 function registerIpc(): void {
   ipcMain.handle("flux:get-snapshot", () => buildSnapshot());
+
+  ipcMain.handle("flux:open-monitor", () => {
+    windows.openMonitorWindow();
+  });
+
+  ipcMain.handle("flux:monitor-get-history", () => traceHistory.slice());
+
+  ipcMain.handle("flux:monitor-clear-history", () => {
+    traceHistory = [];
+  });
 
   ipcMain.handle("flux:send-chat", (_event, rawText: unknown) => {
     if (typeof rawText !== "string") return false;
@@ -141,6 +205,13 @@ function registerIpc(): void {
       pushMessage("system", "Backend is offline. Restart FLUX with `python main.py`.");
       return false;
     }
+    const preview = text.length > 120 ? `${text.slice(0, 120)}...` : text;
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:chat",
+      detail: `Sent chat (${text.length} chars): ${preview}`,
+    });
     return backend.send({ type: "chat", text });
   });
 
@@ -152,6 +223,15 @@ function registerIpc(): void {
       pushMessage("system", "Backend is offline.");
       return false;
     }
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: `ipc:${action}`,
+      detail:
+        action === "listen"
+          ? "Triggered 6-second voice listen"
+          : `Sent action "${action}" to Python backend`,
+    });
     return backend.send({ type: action });
   });
 
@@ -160,6 +240,12 @@ function registerIpc(): void {
       pushMessage("system", "Backend is offline.");
       return;
     }
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:live_toggle",
+      detail: liveActive ? "Requesting Live Mode STOP" : "Requesting Live Mode START",
+    });
     backend.send({ type: "live_toggle" });
   });
 
@@ -167,6 +253,13 @@ function registerIpc(): void {
     if (!connected) return;
     const nextMuted = Boolean(muted);
     liveMuted = nextMuted;
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:live_mute",
+      detail: nextMuted ? "Muting Live microphone" : "Unmuting Live microphone",
+      meta: { muted: nextMuted },
+    });
     backend.send({ type: "live_mute", muted: nextMuted });
     syncAll();
   });
@@ -244,6 +337,14 @@ function registerIpc(): void {
     if (!connected || !values || typeof values !== "object") {
       return { ok: false, message: "Backend is offline. Restart FLUX with `python main.py`." };
     }
+    const safeFields = Object.keys(values as Record<string, unknown>);
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:save_config",
+      detail: `Saving backend config (${safeFields.length} fields; secrets omitted)`,
+      meta: { fields: safeFields },
+    });
     return new Promise<SaveConfigResult>((resolve) => {
       const timer = setTimeout(() => resolve({ ok: false, message: "Timed out saving settings." }), 5000);
       pendingSaveResolvers.push((res) => {
@@ -261,6 +362,12 @@ function registerIpc(): void {
     if (!connected) {
       return { ok: false, detail: "Backend is offline." };
     }
+    pushTrace({
+      category: "IPC",
+      level: "info",
+      stage: "ipc:test_keys",
+      detail: "Testing configured provider API keys",
+    });
     return new Promise<KeysTestResult>((resolve) => {
       const timer = setTimeout(() => resolve({ ok: false, detail: "Key test timed out." }), 20000);
       pendingTestResolvers.push((res) => {
@@ -313,6 +420,12 @@ app.whenReady().then(() => {
     onReady: () => {
       connected = true;
       status = paused ? "paused" : "idle";
+      pushTrace({
+        category: "IPC",
+        level: "ok",
+        stage: "backend_ready",
+        detail: "Python backend connected and ready",
+      });
       pushMessage("system", "FLUX core online. Say 'Hey Flux', press Ctrl+Space, or type a command.");
     },
     onMessage: (role, text) => {
@@ -363,6 +476,23 @@ app.whenReady().then(() => {
     },
     onConfigData: (cfg) => {
       cachedBackendConfig = cfg;
+      pushTrace({
+        category: "IPC",
+        level: "info",
+        stage: "config_sync",
+        detail: `Providers: vision=${cfg.visionProvider}, gemini=${cfg.geminiConfigured ? "SET" : "MISSING"}, groq=${cfg.groqConfigured ? "SET" : "MISSING"}, nvidia=${cfg.nvidiaConfigured ? "SET" : "MISSING"}`,
+        meta: {
+          visionProvider: cfg.visionProvider,
+          geminiModel: cfg.geminiModel,
+          geminiLiveModel: cfg.geminiLiveModel,
+          groqModel: cfg.groqModel,
+          nvidiaModel: cfg.nvidiaModel,
+          whisperModel: cfg.whisperModel,
+          geminiConfigured: cfg.geminiConfigured,
+          groqConfigured: cfg.groqConfigured,
+          nvidiaConfigured: cfg.nvidiaConfigured,
+        },
+      });
       const resolvers = pendingConfigResolvers.splice(0);
       for (const resolve of resolvers) resolve(cfg);
     },
@@ -371,6 +501,12 @@ app.whenReady().then(() => {
       for (const resolve of resolvers) resolve(res);
     },
     onKeysTestResult: (res) => {
+      pushTrace({
+        category: "AI",
+        level: res.ok ? "ok" : "warn",
+        stage: "keys_test",
+        detail: res.detail || (res.ok ? "API keys verified" : "API key test returned errors"),
+      });
       const resolvers = pendingTestResolvers.splice(0);
       for (const resolve of resolvers) resolve(res);
     },
@@ -378,12 +514,21 @@ app.whenReady().then(() => {
       const resolvers = pendingNvidiaModelResolvers.splice(0);
       for (const resolve of resolvers) resolve(models);
     },
+    onTrace: (trace) => {
+      pushTrace(trace);
+    },
     onDisconnect: (reason) => {
       connected = false;
       telegramConnected = false;
       liveActive = false;
       liveMuted = false;
       status = "offline";
+      pushTrace({
+        category: "ERROR",
+        level: "error",
+        stage: "backend_disconnect",
+        detail: reason,
+      });
       windows?.broadcast("flux:guidance-clear", undefined);
       pushMessage("system", reason);
     },
@@ -402,6 +547,7 @@ app.whenReady().then(() => {
     },
     onTogglePause: () => setPausedState(!paused),
     onEmergencyStop: () => emergencyStop(),
+    onOpenMonitor: () => windows.openMonitorWindow(),
     onBackendSettings: () => {
       if (connected) backend.send({ type: "settings" });
     },

@@ -17,6 +17,7 @@ interface ExpandedPanelProps {
   onUpdateSettings: (patch: Partial<FluxSettings>) => void;
   onCollapse: () => void;
   onClearMessages: () => void;
+  onOpenMonitor: () => void;
   onTerminate: () => void;
 }
 
@@ -52,6 +53,7 @@ export function ExpandedPanel({
   onUpdateSettings,
   onCollapse,
   onClearMessages,
+  onOpenMonitor,
   onTerminate,
 }: ExpandedPanelProps) {
   const [input, setInput] = useState("");
@@ -169,6 +171,7 @@ export function ExpandedPanel({
           onToggleAura={onToggleAuraPreview}
           onUpdateSettings={onUpdateSettings}
           onOpenApiKeys={() => setKeysOpen(true)}
+          onOpenMonitor={onOpenMonitor}
           onOpenBackendSettings={() => onAction("settings")}
           onClearMessages={onClearMessages}
           onQuit={onTerminate}
@@ -263,6 +266,15 @@ export function ExpandedPanel({
                 title="Setup Gemini & Groq API keys"
               >
                 API Keys
+              </button>
+
+              <button
+                type="button"
+                className="quick-chip"
+                onClick={onOpenMonitor}
+                title="Open A-to-Z Activity Monitor"
+              >
+                Log
               </button>
             </div>
 

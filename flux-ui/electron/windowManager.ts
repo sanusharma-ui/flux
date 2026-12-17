@@ -22,6 +22,7 @@ function easeOutCubic(t: number): number {
 export class WindowManager {
   public hud: BrowserWindow | null = null;
   public aura: BrowserWindow | null = null;
+  public monitor: BrowserWindow | null = null;
   private expanded = false;
   private settings: FluxSettings;
   private anchorPos: { x: number; y: number } | null = null;
@@ -440,6 +441,60 @@ export class WindowManager {
     }
   }
 
+  openMonitorWindow(): void {
+    if (this.monitor && !this.monitor.isDestroyed()) {
+      if (this.monitor.isMinimized()) {
+        this.monitor.restore();
+      }
+      this.monitor.show();
+      this.monitor.focus();
+      return;
+    }
+
+    const preload = path.resolve(__dirname, "monitorPreload.cjs");
+    this.monitor = new BrowserWindow({
+      width: 760,
+      height: 580,
+      minWidth: 560,
+      minHeight: 420,
+      title: "FLUX — Live Activity Monitor",
+      backgroundColor: "#0B0B0D",
+      autoHideMenuBar: true,
+      show: false,
+      webPreferences: {
+        preload,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+
+    this.monitor.setMenuBarVisibility(false);
+
+    this.monitor.once("ready-to-show", () => {
+      if (!this.monitor || this.monitor.isDestroyed()) return;
+      this.monitor.show();
+      this.monitor.focus();
+    });
+
+    this.monitor.on("closed", () => {
+      this.monitor = null;
+    });
+
+    const devUrl = process.env.FLUX_DEV_URL;
+    if (devUrl) {
+      void this.monitor.loadURL(`${devUrl.replace(/\/+$/, "")}/monitor.html`);
+    } else {
+      void this.monitor.loadFile(path.resolve(__dirname, "../dist/monitor.html"));
+    }
+  }
+
+  sendToMonitor(channel: string, payload: unknown): void {
+    if (this.monitor && !this.monitor.isDestroyed()) {
+      this.monitor.webContents.send(channel, payload);
+    }
+  }
+
   broadcast(channel: string, payload: unknown): void {
     if (this.hud && !this.hud.isDestroyed()) {
       this.hud.webContents.send(channel, payload);
@@ -453,6 +508,10 @@ export class WindowManager {
     if (this.resizeTimer) {
       clearInterval(this.resizeTimer);
       this.resizeTimer = null;
+    }
+    if (this.monitor && !this.monitor.isDestroyed()) {
+      this.monitor.destroy();
+      this.monitor = null;
     }
     if (this.aura && !this.aura.isDestroyed()) {
       this.aura.destroy();

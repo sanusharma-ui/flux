@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FLUX — Live Activity Monitor</title>
+    <link rel="stylesheet" href="./monitor.css" />
+  </head>
+  <body>
+    <div class="monitor-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="brand-dot" id="brandDot"></span>
+          <span class="brand-wordmark">FLUX</span>
+          <span class="brand-sub">A-TO-Z ACTIVITY MONITOR</span>
+        </div>
+        <div class="topbar-meta">
+          <span class="meta-pill" id="eventCountPill">0 events</span>
+          <span class="meta-pill meta-pill--error is-hidden" id="errorCountPill">0 errors</span>
+        </div>
+      </header>
+
+      <section class="status-grid" aria-label="Live telemetry status">
+        <!-- Card 1: Backend / State -->
+        <article class="card" id="cardBackend">
+          <div class="card-head">
+            <span class="card-title">BACKEND / STATE</span>
+            <span class="badge badge--amber" id="backendConnBadge">CONNECTING</span>
+          </div>
+          <div class="card-primary-row">
+            <span class="card-metric-label">Status</span>
+            <span class="status-value" id="backendStateVal">connecting</span>
+          </div>
+          <div class="card-sub-line" id="backendModelsVal" title="Active providers and models">
+            Providers: awaiting backend sync...
+          </div>
+        </article>
+
+        <!-- Card 2: Voice / Mic -->
+        <article class="card" id="cardVoice">
+          <div class="card-head">
+            <span class="card-title">VOICE / MIC</span>
+            <span class="badge badge--neutral" id="voiceStageBadge">IDLE</span>
+          </div>
+          <div class="meter-block">
+            <div class="meter-track" role="meter" aria-label="Microphone audio level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="micMeterTrack">
+              <div class="meter-fill is-silence" id="micMeterFill"></div>
+            </div>
+            <div class="meter-readout">
+              <span id="micLevelText">Peak — · RMS —</span>
+              <span class="signal-tag" id="micSignalTag">IDLE</span>
+            </div>
+          </div>
+          <div class="card-sub-line" id="voiceTranscriptVal" title="Last transcript heard">
+            Transcript: —
+          </div>
+        </article>
+
+        <!-- Card 3: Live Mode -->
+        <article class="card" id="cardLive">
+          <div class="card-head">
+            <span class="card-title">LIVE MODE</span>
+            <div class="badge-group">
+              <span class="badge badge--neutral" id="liveStateBadge">OFF</span>
+              <span class="badge badge--red is-hidden" id="liveMutedBadge">MUTED</span>
+            </div>
+          </div>
+          <div class="live-counters">
+            <div class="counter-cell">
+              <span class="counter-label">Video</span>
+              <span class="counter-val" id="liveVideoCount">0</span>
+            </div>
+            <div class="counter-cell">
+              <span class="counter-label">Mic</span>
+              <span class="counter-val" id="liveMicCount">0</span>
+            </div>
+            <div class="counter-cell">
+              <span class="counter-label">Spkr</span>
+              <span class="counter-val" id="liveSpeakerCount">0</span>
+            </div>
+          </div>
+          <div class="card-sub-line" id="liveModelVal" title="Active Live API model">
+            Model: —
+          </div>
+        </article>
+
+        <!-- Card 4: AI & OS -->
+        <article class="card" id="cardAiOs">
+          <div class="card-head">
+            <span class="card-title">AI &amp; OS</span>
+            <span class="latency-pill" id="aiLatencyVal">— ms</span>
+          </div>
+          <div class="card-primary-row">
+            <span class="card-metric-label">AI</span>
+            <span class="card-inline-val" id="aiModelVal">—</span>
+          </div>
+          <div class="card-sub-line" id="osActionVal" title="Last OS action executed">
+            OS: —
+          </div>
+        </article>
+      </section>
+
+      <section class="toolbar" aria-label="Trace feed controls">
+        <div class="filter-group" id="filterGroup" role="tablist" aria-label="Category filter">
+          <button type="button" class="filter-pill is-active" data-cat="ALL" role="tab" aria-selected="true">
+            ALL <span class="pill-count" data-count="ALL">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--VOICE" data-cat="VOICE" role="tab" aria-selected="false">
+            VOICE <span class="pill-count" data-count="VOICE">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--AI" data-cat="AI" role="tab" aria-selected="false">
+            AI <span class="pill-count" data-count="AI">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--LIVE" data-cat="LIVE" role="tab" aria-selected="false">
+            LIVE <span class="pill-count" data-count="LIVE">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--OS" data-cat="OS" role="tab" aria-selected="false">
+            OS <span class="pill-count" data-count="OS">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--IPC" data-cat="IPC" role="tab" aria-selected="false">
+            IPC <span class="pill-count" data-count="IPC">0</span>
+          </button>
+          <button type="button" class="filter-pill filter-pill--ERROR" data-cat="ERROR" role="tab" aria-selected="false">
+            ERROR <span class="pill-count" data-count="ERROR">0</span>
+          </button>
+        </div>
+
+        <div class="action-group">
+          <button type="button" class="tool-btn" id="btnAutoScroll" aria-pressed="false" title="Pause or resume automatic scrolling">
+            Auto-Scroll: ON
+          </button>
+          <button type="button" class="tool-btn" id="btnCopyLog" title="Copy full timestamped log to clipboard">
+            Copy Log
+          </button>
+          <button type="button" class="tool-btn tool-btn--danger" id="btnClearLog" title="Clear monitor ring buffer and feed">
+            Clear
+          </button>
+        </div>
+      </section>
+
+      <main class="feed-wrap" aria-label="Live A-to-Z activity feed">
+        <div class="feed-list" id="feedList" role="log" aria-live="polite"></div>
+        <div class="feed-empty" id="feedEmpty">
+          Waiting for FLUX telemetry events... Speak, type a command, or toggle Live Mode.
+        </div>
+      </main>
+    </div>
+
+    <script src="./monitor.js"></script>
+  </body>
+</html>

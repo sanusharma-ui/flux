@@ -8,6 +8,7 @@ from backend import config
 from backend.ai import GeminiVisionAgent, HybridRouter, NvidiaChatService, NvidiaVisionAgent, VisionOutcome
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, WindowsController
 from backend.services.groq_service import GroqService, is_ai_error
+from backend.telemetry import trace
 
 
 CANCEL_RE = re.compile(
@@ -103,22 +104,92 @@ class FluxAgent:
             return self.nvidia_chat.ask(prompt, system_prompt=system_prompt, max_tokens=256)
         return ""
 
+    @staticmethod
+    def _model_label(obj: object, fallback: str) -> str:
+        val = getattr(obj, "model", None)
+        return val if isinstance(val, str) and val.strip() else fallback
+
     def _handle_pure_chat(self, request: str) -> str:
         """Pure text chat (ZERO mouse/keyboard tools, ZERO screenshots)."""
         if self.groq.api_key:
+            groq_model = self._model_label(self.groq, config.GROQ_MODEL)
+            t0 = time.perf_counter()
             reply = self.groq.ask(request)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             if not is_ai_error(reply):
+                trace(
+                    "AI",
+                    "chat",
+                    f"Groq/{groq_model} replied in {latency_ms}ms",
+                    level="ok",
+                    meta={"provider": "Groq", "model": groq_model, "latency_ms": latency_ms},
+                )
                 return reply
+            trace(
+                "AI",
+                "chat_failover",
+                f"Groq/{groq_model} error ({latency_ms}ms): {reply}",
+                level="warn",
+                meta={"provider": "Groq", "model": groq_model, "latency_ms": latency_ms},
+            )
         if self.vision_provider == "nvidia" and self.nvidia_chat.api_key:
+            nv_model = self._model_label(self.nvidia_chat, config.NVIDIA_MODEL)
+            t0 = time.perf_counter()
             reply = self.nvidia_chat.ask(request, max_tokens=768)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             if not is_ai_error(reply):
+                trace(
+                    "AI",
+                    "chat",
+                    f"NVIDIA NIM/{nv_model} replied in {latency_ms}ms",
+                    level="ok",
+                    meta={"provider": "NVIDIA NIM", "model": nv_model, "latency_ms": latency_ms},
+                )
                 return reply
+            trace(
+                "AI",
+                "chat_failover",
+                f"NVIDIA NIM/{nv_model} error ({latency_ms}ms): {reply}",
+                level="warn",
+                meta={"provider": "NVIDIA NIM", "model": nv_model, "latency_ms": latency_ms},
+            )
         if self.vision.api_key:
+            gem_model = self._model_label(self.vision, config.GEMINI_MODEL)
+            t0 = time.perf_counter()
             reply = self._ask_gemini_text(request)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             if not is_ai_error(reply):
+                trace(
+                    "AI",
+                    "chat",
+                    f"Gemini/{gem_model} replied in {latency_ms}ms",
+                    level="ok",
+                    meta={"provider": "Gemini", "model": gem_model, "latency_ms": latency_ms},
+                )
                 return reply
+            trace(
+                "AI",
+                "chat_failover",
+                f"Gemini/{gem_model} error ({latency_ms}ms): {reply}",
+                level="warn",
+                meta={"provider": "Gemini", "model": gem_model, "latency_ms": latency_ms},
+            )
         if self.nvidia_chat.api_key:
-            return self.nvidia_chat.ask(request, max_tokens=768)
+            nv_model = self._model_label(self.nvidia_chat, config.NVIDIA_MODEL)
+            t0 = time.perf_counter()
+            reply = self.nvidia_chat.ask(request, max_tokens=768)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            ok = not is_ai_error(reply)
+            trace(
+                "AI",
+                "chat" if ok else "chat_error",
+                f"NVIDIA NIM/{nv_model} {'replied' if ok else 'error'} ({latency_ms}ms)"
+                + ("" if ok else f": {reply}"),
+                level="ok" if ok else "error",
+                meta={"provider": "NVIDIA NIM", "model": nv_model, "latency_ms": latency_ms},
+            )
+            return reply
+        trace("AI", "chat_error", "No working AI provider available for chat. Check API Keys.", level="error")
         return "No working AI provider available for chat. Check API Keys."
 
     def abort(self, reason: str = "Stopped by user.") -> None:
@@ -159,6 +230,7 @@ class FluxAgent:
     def _run_vision_with_failover(self, goal: str, prior_context: str) -> VisionOutcome:
         providers = self._ordered_vision_providers()
         if not providers:
+            trace("AI", "vision_error", "No Vision API key configured.", level="error")
             return VisionOutcome(
                 reply="No Vision API key configured. Open API Keys and enter a NVIDIA NIM or Gemini key."
             )
@@ -172,6 +244,13 @@ class FluxAgent:
                 return outcome
             if idx + 1 < len(providers):
                 next_label = providers[idx + 1][0]
+                trace(
+                    "AI",
+                    "failover",
+                    f"{label} busy/unavailable — switching to {next_label} ({outcome.reply[:160]})",
+                    level="warn",
+                    meta={"from": label, "to": next_label},
+                )
                 self._emit_step(f"{label} busy — switching to {next_label}...")
         return last_outcome or VisionOutcome(reply="Vision providers are temporarily unavailable.")
 
@@ -200,6 +279,13 @@ class FluxAgent:
                 has_vision=has_vision,
                 has_groq=has_groq,
                 has_pending_task=bool(pending),
+            )
+            trace(
+                "AI",
+                "router",
+                f"mode={mode} | context={context}",
+                level="info",
+                meta={"mode": mode, "context": context, "has_pending": bool(pending)},
             )
 
             if mode == "chat":
@@ -230,4 +316,5 @@ class FluxAgent:
 
         except AbortRequested as exc:
             self._pending.pop(context, None)
+            trace("ERROR", "abort", f"Agent stopped: {exc}", level="error")
             return str(exc)

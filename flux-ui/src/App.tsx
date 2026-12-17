@@ -114,6 +114,7 @@ export function App() {
           onUpdateSettings={(patch) => void window.fluxApi?.updateSettings(patch)}
           onCollapse={handleCollapse}
           onClearMessages={() => void window.fluxApi?.clearMessages()}
+          onOpenMonitor={() => void window.fluxApi?.openMonitor()}
           onTerminate={() => void window.fluxApi?.terminateApp()}
         />
       ) : (

@@ -18,6 +18,7 @@ interface SettingsMenuProps {
   onToggleAura: () => void;
   onUpdateSettings: (patch: Partial<FluxSettings>) => void;
   onOpenApiKeys: () => void;
+  onOpenMonitor: () => void;
   onOpenBackendSettings: () => void;
   onClearMessages: () => void;
   onQuit: () => void;
@@ -32,6 +33,7 @@ export function SettingsMenu({
   onToggleAura,
   onUpdateSettings,
   onOpenApiKeys,
+  onOpenMonitor,
   onOpenBackendSettings,
   onClearMessages,
   onQuit,
@@ -154,6 +156,19 @@ export function SettingsMenu({
       >
         <span className="menu-row-label">API Keys &amp; Safety</span>
         <span className="menu-pill is-on">SETUP</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-row"
+        onClick={() => {
+          onOpenMonitor();
+          onClose();
+        }}
+      >
+        <span className="menu-row-label">Activity Monitor</span>
+        <span className="menu-pill">LOG</span>
       </button>
 
       <button

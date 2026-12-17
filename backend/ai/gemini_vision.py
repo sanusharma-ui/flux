@@ -1,10 +1,12 @@
 """Gemini Vision autonomous Windows PC-control loop (Observe -> Think -> Act -> Verify)."""
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable, Dict, List, Optional
 
 from backend import config
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS
+from backend.telemetry import trace
 
 ASK_USER_TOOL: Dict[str, Any] = {
     "name": "ask_user",
@@ -202,6 +204,13 @@ class GeminiVisionAgent:
         max_steps: Optional[int] = None,
     ) -> VisionOutcome:
         if not self.api_key:
+            trace(
+                "AI",
+                "vision_error",
+                "Gemini API key is not configured.",
+                level="error",
+                meta={"provider": "Gemini", "model": self.model},
+            )
             return VisionOutcome(
                 reply="Gemini API key is not configured. Open Settings -> Backend API Settings and enter GEMINI_API_KEY."
             )
@@ -216,6 +225,21 @@ class GeminiVisionAgent:
             frame = self.screen.capture()
             active_win = self.os_executor.controller.get_active_window().get("title", "") or "(none)"
             open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
+            frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
+            trace(
+                "AI",
+                "vision_step",
+                f"Step {step} via Gemini/{self.model} ({frame_kb} KB, active: {active_win})",
+                level="info",
+                meta={
+                    "provider": "Gemini",
+                    "model": self.model,
+                    "step": step,
+                    "max_steps": limit,
+                    "frame_kb": frame_kb,
+                    "active_window": active_win,
+                },
+            )
 
             lines = [
                 f"User goal: {user_goal}",
@@ -233,12 +257,27 @@ class GeminiVisionAgent:
             prompt_text = "\n".join(lines)
 
             # 2. Think via Gemini Vision
+            t0 = time.perf_counter()
             try:
                 response = self._call_model(frame.jpeg_bytes, prompt_text)
             except AbortRequested:
                 raise
             except Exception as exc:
+                latency_ms = int(round((time.perf_counter() - t0) * 1000))
                 err_msg, is_rate_limited = self._format_api_error(exc, self.model)
+                trace(
+                    "AI",
+                    "vision_error",
+                    f"Step {step} Gemini/{self.model} failed ({latency_ms}ms): {exc}",
+                    level="warn" if is_rate_limited else "error",
+                    meta={
+                        "provider": "Gemini",
+                        "model": self.model,
+                        "step": step,
+                        "latency_ms": latency_ms,
+                        "rate_limited": is_rate_limited,
+                    },
+                )
                 return VisionOutcome(
                     reply=err_msg,
                     steps_taken=step - 1,
@@ -246,17 +285,46 @@ class GeminiVisionAgent:
                     rate_limited=is_rate_limited,
                 )
 
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
             self.safety.check()
             calls, text = self._extract_calls_and_text(response)
 
             # 3. No tool calls -> done!
             if not calls:
                 final_reply = text or "Done."
+                trace(
+                    "AI",
+                    "vision_step",
+                    f"Step {step} Gemini/{self.model} done ({latency_ms}ms): {final_reply[:140]}",
+                    level="ok",
+                    meta={
+                        "provider": "Gemini",
+                        "model": self.model,
+                        "step": step,
+                        "latency_ms": latency_ms,
+                        "tools": [],
+                    },
+                )
                 return VisionOutcome(
                     reply=final_reply,
                     steps_taken=step - 1,
                     history_summary="\n".join(action_history[-6:]),
                 )
+
+            chosen_tools = [tool_name for tool_name, _ in calls[: self.MAX_CALLS_PER_STEP]]
+            trace(
+                "AI",
+                "vision_step",
+                f"Step {step} Gemini/{self.model} ({latency_ms}ms) -> {', '.join(chosen_tools)}",
+                level="ok",
+                meta={
+                    "provider": "Gemini",
+                    "model": self.model,
+                    "step": step,
+                    "latency_ms": latency_ms,
+                    "tools": chosen_tools,
+                },
+            )
 
             # 4. Act via validated OSExecutor
             for tool_name, args in calls[: self.MAX_CALLS_PER_STEP]:

@@ -7,12 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import wave
 
 import numpy as np
 import requests
 
 from backend import config
+from backend.telemetry import trace
 
 
 _WORKER = Path(__file__).with_name("whisper_worker.py")
@@ -85,16 +87,65 @@ def _transcribe_audio(audio):
         "large-v3",
         "large-v3-turbo",
     }:
+        groq_model = config.WHISPER_MODEL or "whisper-large-v3"
+        if groq_model.lower() == "large-v3":
+            groq_model = "whisper-large-v3"
+        elif groq_model.lower() == "large-v3-turbo":
+            groq_model = "whisper-large-v3-turbo"
+        trace(
+            "VOICE",
+            "transcribing",
+            f"Transcribing via Groq {groq_model}...",
+            level="info",
+            meta={"engine": "groq", "model": groq_model},
+        )
+        t0 = time.perf_counter()
         try:
-            return _transcribe_via_groq(audio)
-        except Exception:
-            # Fall back to isolated local Whisper worker if Groq audio is unavailable.
-            pass
+            text = _transcribe_via_groq(audio)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            heard = f'"{text}"' if text else "empty / silence"
+            trace(
+                "VOICE",
+                "transcribed",
+                f"Groq {groq_model} ({latency_ms}ms): {heard}",
+                level="ok" if text else "warn",
+                meta={
+                    "engine": "groq",
+                    "model": groq_model,
+                    "latency_ms": latency_ms,
+                    "transcript": text,
+                    "empty": not bool(text),
+                },
+            )
+            return text
+        except Exception as exc:
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            trace(
+                "VOICE",
+                "transcribe_fallback",
+                f"Groq {groq_model} failed ({latency_ms}ms): {exc} — falling back to local faster-whisper",
+                level="warn",
+                meta={
+                    "engine": "groq",
+                    "model": groq_model,
+                    "latency_ms": latency_ms,
+                    "error": str(exc),
+                },
+            )
 
     root = _WORKER.parents[2]
+    local_model = config.WHISPER_MODEL or "whisper-large-v3"
     env = os.environ.copy()
-    env["FLUX_WHISPER_MODEL"] = config.WHISPER_MODEL or "whisper-large-v3"
+    env["FLUX_WHISPER_MODEL"] = local_model
     env["FLUX_WHISPER_LANGUAGE"] = config.WHISPER_LANGUAGE or ""
+    trace(
+        "VOICE",
+        "transcribing",
+        f"Transcribing via Local faster-whisper ({local_model})...",
+        level="info",
+        meta={"engine": "local_faster_whisper", "model": local_model},
+    )
+    t0 = time.perf_counter()
     try:
         result = subprocess.run(
             [sys.executable, str(_WORKER)],
@@ -107,38 +158,97 @@ def _transcribe_audio(audio):
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        trace(
+            "VOICE",
+            "transcribe_error",
+            f"Local faster-whisper ({local_model}) timed out after {latency_ms}ms",
+            level="error",
+            meta={"engine": "local_faster_whisper", "model": local_model, "latency_ms": latency_ms},
+        )
         raise RuntimeError("Whisper took too long to transcribe this recording. Please try again.") from exc
     except OSError as exc:
+        latency_ms = int(round((time.perf_counter() - t0) * 1000))
+        trace(
+            "VOICE",
+            "transcribe_error",
+            f"Local faster-whisper ({local_model}) failed to start: {exc}",
+            level="error",
+            meta={"engine": "local_faster_whisper", "model": local_model, "latency_ms": latency_ms},
+        )
         raise RuntimeError(f"Could not start the isolated Whisper worker: {exc}") from exc
 
+    latency_ms = int(round((time.perf_counter() - t0) * 1000))
     try:
         response = json.loads(result.stdout.decode("utf-8").strip().splitlines()[-1])
     except (UnicodeDecodeError, json.JSONDecodeError, IndexError) as exc:
         detail = result.stderr.decode("utf-8", errors="replace")[-1200:].strip()
-        raise RuntimeError(
+        msg = (
             "Whisper worker stopped unexpectedly"
             + (f" (exit {result.returncode})" if result.returncode else "")
             + (f": {detail}" if detail else ".")
-        ) from exc
+        )
+        trace(
+            "VOICE",
+            "transcribe_error",
+            f"Local faster-whisper ({local_model}) error ({latency_ms}ms): {msg}",
+            level="error",
+            meta={"engine": "local_faster_whisper", "model": local_model, "latency_ms": latency_ms},
+        )
+        raise RuntimeError(msg) from exc
     if result.returncode or "error" in response:
-        raise RuntimeError(response.get("error") or "Whisper worker exited unexpectedly.")
-    return response.get("text", "")
+        err_msg = response.get("error") or "Whisper worker exited unexpectedly."
+        trace(
+            "VOICE",
+            "transcribe_error",
+            f"Local faster-whisper ({local_model}) error ({latency_ms}ms): {err_msg}",
+            level="error",
+            meta={"engine": "local_faster_whisper", "model": local_model, "latency_ms": latency_ms},
+        )
+        raise RuntimeError(err_msg)
+    text = response.get("text", "")
+    heard = f'"{text}"' if text else "empty / silence"
+    trace(
+        "VOICE",
+        "transcribed",
+        f"Local faster-whisper ({local_model}) ({latency_ms}ms): {heard}",
+        level="ok" if text else "warn",
+        meta={
+            "engine": "local_faster_whisper",
+            "model": local_model,
+            "latency_ms": latency_ms,
+            "transcript": text,
+            "empty": not bool(text),
+        },
+    )
+    return text
 
 
 def _record_audio(duration):
     try:
         import sounddevice as sd
     except ImportError as exc:
+        trace("VOICE", "mic_error", f"Microphone dependency missing: {exc}", level="error")
         raise RuntimeError("Voice input needs sounddevice. Run: python -m pip install -r requirements.txt") from exc
 
+    device_name = "default"
+    native_rate = 16000
     try:
         device = sd.default.device[0]
         if device is None or device < 0:
             raise RuntimeError("Windows has no default microphone selected.")
         info = sd.query_devices(device, "input")
+        device_name = str(info.get("name") or f"device #{device}")
         native_rate = int(info["default_samplerate"])
         if info["max_input_channels"] < 1:
             raise RuntimeError("The selected default audio device has no microphone input.")
+        trace(
+            "VOICE",
+            "mic_recording",
+            f"Recording {duration}s from '{device_name}' @ {native_rate}Hz",
+            level="info",
+            meta={"device": device_name, "native_rate": native_rate, "duration": duration},
+        )
         audio = sd.rec(
             int(duration * native_rate),
             samplerate=native_rate,
@@ -148,6 +258,13 @@ def _record_audio(duration):
         )
         sd.wait()
     except Exception as exc:
+        trace(
+            "VOICE",
+            "mic_error",
+            f"Microphone recording failed ({device_name}): {exc}",
+            level="error",
+            meta={"device": device_name, "native_rate": native_rate, "duration": duration},
+        )
         raise RuntimeError(
             f"Microphone unavailable: {exc}. Check Windows Settings > Privacy & security > Microphone, "
             "allow desktop apps to access the microphone, and select a working input in Sound settings."
@@ -162,6 +279,28 @@ def _record_audio(duration):
     else:
         mono = mono.astype(np.float32)
     mono /= 32768.0
+    peak = float(np.max(np.abs(mono))) if mono.size else 0.0
+    rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64)))) if mono.size else 0.0
+    is_silence = (not mono.size) or (peak < 0.003)
+    trace(
+        "VOICE",
+        "mic_recorded",
+        (
+            f"Recorded {duration}s from '{device_name}' | peak={peak:.4f} rms={rms:.4f}"
+            + (" (silence)" if is_silence else " (speech detected)")
+        ),
+        level="warn" if is_silence else "ok",
+        meta={
+            "device": device_name,
+            "native_rate": native_rate,
+            "duration": duration,
+            "peak": round(peak, 4),
+            "peak_level": round(peak, 4),
+            "rms": round(rms, 4),
+            "rms_level": round(rms, 4),
+            "is_silence": is_silence,
+        },
+    )
     return mono
 
 
@@ -171,7 +310,15 @@ def listen_command(duration=6):
         raise ValueError("Voice recording duration must be between 0 and 15 seconds.")
 
     audio = _record_audio(duration)
-    if not audio.size or float(np.max(np.abs(audio))) < 0.003:
+    peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+    if not audio.size or peak < 0.003:
+        trace(
+            "VOICE",
+            "silence",
+            f"Recording silent (peak={peak:.4f} < 0.003) — skipping transcription",
+            level="warn",
+            meta={"peak": round(peak, 4), "peak_level": round(peak, 4), "is_silence": True},
+        )
         return ""
 
     return _transcribe_audio(audio)

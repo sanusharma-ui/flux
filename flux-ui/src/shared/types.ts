@@ -101,6 +101,28 @@ export interface KeysTestResult {
   detail: string;
 }
 
+export type TraceCategory = "VOICE" | "AI" | "LIVE" | "OS" | "IPC" | "ERROR";
+
+export type TraceLevel = "info" | "ok" | "warn" | "error";
+
+export interface TraceEvent {
+  type: "trace";
+  category: TraceCategory;
+  level: TraceLevel;
+  stage: string;
+  detail: string;
+  meta?: Record<string, unknown>;
+  ts: number;
+}
+
+export interface FluxMonitorApi {
+  getHistory: () => Promise<TraceEvent[]>;
+  getSnapshot: () => Promise<FluxSnapshot>;
+  clearHistory: () => Promise<void>;
+  onTrace: (listener: (event: TraceEvent) => void) => () => void;
+  onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
+}
+
 export interface FluxBridgeApi {
   getSnapshot: () => Promise<FluxSnapshot>;
   sendChat: (text: string) => Promise<boolean>;
@@ -116,6 +138,7 @@ export interface FluxBridgeApi {
   nudgeVertical: (deltaPx: number) => Promise<void>;
   moveWindow: (dx: number, dy: number) => Promise<void>;
   clearMessages: () => Promise<void>;
+  openMonitor: () => Promise<void>;
   getBackendConfig: () => Promise<BackendConfig | null>;
   saveBackendConfig: (values: Partial<BackendConfig>) => Promise<SaveConfigResult>;
   testBackendKeys: () => Promise<KeysTestResult>;
@@ -131,5 +154,6 @@ export interface FluxBridgeApi {
 declare global {
   interface Window {
     fluxApi: FluxBridgeApi;
+    fluxMonitorApi?: FluxMonitorApi;
   }
 }

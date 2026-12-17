@@ -4,6 +4,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
 from backend.os_control.windows_input import WindowsController
+from backend.telemetry import trace
 
 
 # Structured tool schema ready for Gemini Function Calling / Gemini Live API in Phase 3 & 4.
@@ -229,9 +230,9 @@ class OSExecutor:
         """Validate and execute one OS tool call. Raises AbortRequested if halted."""
         params = args if isinstance(args, dict) else {}
         name = str(tool_name).strip().lower()
-        self.safety.check()
 
         try:
+            self.safety.check()
             if name == "click":
                 nx, ny = params["x"], params["y"]
                 button = str(params.get("button", "left"))
@@ -305,6 +306,7 @@ class OSExecutor:
                 windows = self.controller.list_windows()
                 titles = [str(w["title"]) for w in windows]
                 self.safety.log_action(name, f"{len(titles)} windows", ok=True)
+                trace("OS", name, f"Listed {len(titles)} windows", level="ok", meta={"tool": name, "count": len(titles)})
                 return {
                     "ok": True,
                     "action": name,
@@ -353,6 +355,7 @@ class OSExecutor:
                 raise SafetyViolation(f"Unknown OS tool: {tool_name!r}")
 
             self.safety.log_action(name, detail, ok=True)
+            trace("OS", name, detail, level="ok", meta={"tool": name})
             return {
                 "ok": True,
                 "action": name,
@@ -360,11 +363,14 @@ class OSExecutor:
                 "active_window": self.controller.get_active_window().get("title", ""),
             }
 
-        except AbortRequested:
+        except AbortRequested as exc:
             self.safety.log_action(name, "Aborted", ok=False)
+            stage = "mouse_takeover" if "mouse takeover" in str(exc).lower() else "safety_abort"
+            trace("ERROR", stage, f"OS '{name}' aborted: {exc}", level="error", meta={"tool": name, "reason": str(exc)})
             raise
         except (KeyError, TypeError, ValueError, SafetyViolation, RuntimeError) as exc:
             self.safety.log_action(name, str(exc), ok=False)
+            trace("OS", name, f"{name} failed: {exc}", level="error", meta={"tool": name, "error": str(exc)})
             return {
                 "ok": False,
                 "action": name,

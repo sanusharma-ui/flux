@@ -7,6 +7,8 @@ import threading
 import time
 from typing import Callable, Optional, Tuple
 
+from backend.telemetry import trace
+
 
 class AbortRequested(RuntimeError):
     """Raised immediately when the user halts FLUX (hotkey, Stop button, or mouse takeover)."""
@@ -82,8 +84,17 @@ class SafetyGuard:
             try:
                 cur_x, cur_y = self._cursor_provider()
                 exp_x, exp_y = self._last_agent_cursor
-                if math.hypot(cur_x - exp_x, cur_y - exp_y) > self.MOUSE_TAKEOVER_PX:
-                    self.abort("Mouse takeover detected — you moved the mouse, so FLUX stepped back.")
+                dist = math.hypot(cur_x - exp_x, cur_y - exp_y)
+                if dist > self.MOUSE_TAKEOVER_PX:
+                    reason = "Mouse takeover detected — you moved the mouse, so FLUX stepped back."
+                    trace(
+                        "ERROR",
+                        "mouse_takeover",
+                        f"{reason} ({int(dist)}px > {self.MOUSE_TAKEOVER_PX}px)",
+                        level="error",
+                        meta={"distance_px": int(dist), "threshold_px": self.MOUSE_TAKEOVER_PX},
+                    )
+                    self.abort(reason)
                     raise AbortRequested(self.abort_reason)
             except AbortRequested:
                 raise

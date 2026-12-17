@@ -8,6 +8,7 @@ await build({
   entryPoints: [
     path.join(root, "electron/main.ts"),
     path.join(root, "electron/preload.ts"),
+    path.join(root, "electron/monitorPreload.ts"),
   ],
   outdir: path.join(root, "dist-electron"),
   bundle: true,

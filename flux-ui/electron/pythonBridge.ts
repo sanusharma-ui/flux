@@ -2,7 +2,26 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import type { BackendConfig, FluxStatus, KeysTestResult, MessageRole, SaveConfigResult } from "../src/shared/types";
+import type {
+  BackendConfig,
+  FluxStatus,
+  KeysTestResult,
+  MessageRole,
+  SaveConfigResult,
+  TraceCategory,
+  TraceEvent,
+  TraceLevel,
+} from "../src/shared/types";
+
+const TRACE_CATEGORIES = new Set<TraceCategory>(["VOICE", "AI", "LIVE", "OS", "IPC", "ERROR"]);
+const TRACE_LEVELS = new Set<TraceLevel>(["info", "ok", "warn", "error"]);
+const SECRET_RE = /(AIza[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z\-_]{16,}|nvapi-[0-9A-Za-z\-_]{16,})/g;
+const NOISY_WARNING_RE =
+  /PydanticDeprecatedSince|Core Pydantic V1 functionality isn't compatible|pkg_resources is deprecated|DeprecationWarning/i;
+
+function redactLine(text: string): string {
+  return text.replace(SECRET_RE, "[REDACTED]");
+}
 
 export interface PythonBridgeCallbacks {
   onReady: () => void;
@@ -24,6 +43,7 @@ export interface PythonBridgeCallbacks {
   onConfigSaved: (result: SaveConfigResult) => void;
   onKeysTestResult: (result: KeysTestResult) => void;
   onNvidiaModels: (models: string[]) => void;
+  onTrace: (trace: TraceEvent) => void;
   onDisconnect: (reason: string) => void;
 }
 
@@ -121,14 +141,58 @@ export class PythonBridge {
             ? event.models.filter((m): m is string => typeof m === "string")
             : [];
           this.callbacks.onNvidiaModels(models);
+        } else if (event.type === "trace") {
+          const rawCat = typeof event.category === "string" ? event.category.toUpperCase() : "IPC";
+          const category: TraceCategory = TRACE_CATEGORIES.has(rawCat as TraceCategory)
+            ? (rawCat as TraceCategory)
+            : "IPC";
+          const rawLvl = typeof event.level === "string" ? event.level.toLowerCase() : "info";
+          const level: TraceLevel = TRACE_LEVELS.has(rawLvl as TraceLevel) ? (rawLvl as TraceLevel) : "info";
+          const stage = typeof event.stage === "string" && event.stage.trim() ? event.stage.trim() : "event";
+          const detail = typeof event.detail === "string" ? redactLine(event.detail) : "";
+          const meta =
+            event.meta && typeof event.meta === "object" && !Array.isArray(event.meta)
+              ? (event.meta as Record<string, unknown>)
+              : undefined;
+          const ts = typeof event.ts === "number" && Number.isFinite(event.ts) ? event.ts : Date.now();
+          this.callbacks.onTrace({
+            type: "trace",
+            category,
+            level,
+            stage,
+            detail,
+            ...(meta ? { meta } : {}),
+            ts,
+          });
         }
       } catch {
         // Ignore malformed stdout lines from child process.
       }
     });
 
+    let stderrBuf = "";
+    const emitStderrLine = (rawLine: string) => {
+      const line = rawLine.trim();
+      if (!line) return;
+      const isNoisy = NOISY_WARNING_RE.test(line);
+      this.callbacks.onTrace({
+        type: "trace",
+        category: "ERROR",
+        level: isNoisy ? "info" : "warn",
+        stage: "python_stderr",
+        detail: redactLine(line),
+        ts: Date.now(),
+      });
+    };
+
     child.stderr.on("data", (chunk: Buffer) => {
       process.stderr.write(chunk);
+      stderrBuf += chunk.toString("utf8");
+      const lines = stderrBuf.split(/\r?\n/);
+      stderrBuf = lines.pop() ?? "";
+      for (const line of lines) {
+        emitStderrLine(line);
+      }
     });
 
     child.stdin.on("error", () => {
@@ -141,6 +205,10 @@ export class PythonBridge {
     });
 
     child.once("close", () => {
+      if (stderrBuf.trim()) {
+        emitStderrLine(stderrBuf);
+        stderrBuf = "";
+      }
       rl.close();
       this.ready = false;
       if (!this.stopping) {
