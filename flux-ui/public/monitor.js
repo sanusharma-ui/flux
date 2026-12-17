@@ -9,6 +9,8 @@
   let activeFilter = "ALL";
   let autoScrollPaused = false;
   let lastSnapshot = null;
+  let isExportingPdf = false;
+  let pdfFeedbackTimer = null;
 
   const state = {
     connected: false,
@@ -61,7 +63,9 @@
     filterGroup: document.getElementById("filterGroup"),
     btnAutoScroll: document.getElementById("btnAutoScroll"),
     btnCopyLog: document.getElementById("btnCopyLog"),
+    btnDownloadPdf: document.getElementById("btnDownloadPdf"),
     btnClearLog: document.getElementById("btnClearLog"),
+    pdfExportStatus: document.getElementById("pdfExportStatus"),
 
     feedWrap: document.querySelector(".feed-wrap"),
     feedList: document.getElementById("feedList"),
@@ -632,6 +636,100 @@
     }, 1500);
   }
 
+  function setPdfStatus(text, tone, titleText) {
+    if (!el.pdfExportStatus) return;
+    el.pdfExportStatus.className = "export-status";
+    if (!text) {
+      el.pdfExportStatus.textContent = "";
+      el.pdfExportStatus.removeAttribute("title");
+      el.pdfExportStatus.classList.add("is-hidden");
+      return;
+    }
+    el.pdfExportStatus.textContent = text;
+    el.pdfExportStatus.title = titleText || text;
+    if (tone === "busy") el.pdfExportStatus.classList.add("is-busy");
+    else if (tone === "ok") el.pdfExportStatus.classList.add("is-ok");
+    else if (tone === "error") el.pdfExportStatus.classList.add("is-error");
+  }
+
+  function resetPdfButtonState() {
+    if (el.btnDownloadPdf) {
+      el.btnDownloadPdf.textContent = "Download PDF";
+      el.btnDownloadPdf.classList.remove("is-busy", "is-copied", "is-error");
+    }
+    setPdfStatus("", "");
+  }
+
+  function schedulePdfReset(delayMs) {
+    if (pdfFeedbackTimer !== null) {
+      window.clearTimeout(pdfFeedbackTimer);
+    }
+    pdfFeedbackTimer = window.setTimeout(() => {
+      pdfFeedbackTimer = null;
+      if (!isExportingPdf) {
+        resetPdfButtonState();
+      }
+    }, delayMs);
+  }
+
+  async function downloadPdfReport() {
+    if (isExportingPdf || !el.btnDownloadPdf) return;
+    if (pdfFeedbackTimer !== null) {
+      window.clearTimeout(pdfFeedbackTimer);
+      pdfFeedbackTimer = null;
+    }
+
+    const api = window.fluxMonitorApi;
+    if (!api || typeof api.exportPdfReport !== "function") {
+      el.btnDownloadPdf.textContent = "Unavailable";
+      el.btnDownloadPdf.classList.add("is-error");
+      setPdfStatus("PDF export requires Electron", "error");
+      schedulePdfReset(3000);
+      return;
+    }
+
+    isExportingPdf = true;
+    el.btnDownloadPdf.disabled = true;
+    el.btnDownloadPdf.textContent = "Generating PDF...";
+    el.btnDownloadPdf.classList.remove("is-copied", "is-error");
+    el.btnDownloadPdf.classList.add("is-busy");
+    setPdfStatus("Generating PDF...", "busy");
+
+    try {
+      const res = await api.exportPdfReport();
+      if (res && res.ok) {
+        const savedPath = typeof res.path === "string" ? res.path : "";
+        const fileName = savedPath ? savedPath.split(/[\\/]/).pop() : "";
+        el.btnDownloadPdf.textContent = "Saved PDF!";
+        el.btnDownloadPdf.classList.add("is-copied");
+        setPdfStatus(fileName ? `Saved: ${fileName}` : "Saved PDF!", "ok", savedPath || "Saved PDF!");
+        schedulePdfReset(3500);
+      } else if (res && res.cancelled) {
+        el.btnDownloadPdf.textContent = "Cancelled";
+        setPdfStatus("Cancelled", "neutral");
+        schedulePdfReset(1800);
+      } else {
+        const errMsg = res && typeof res.error === "string" && res.error.trim()
+          ? res.error.trim()
+          : "PDF export failed";
+        el.btnDownloadPdf.textContent = "PDF Failed";
+        el.btnDownloadPdf.classList.add("is-error");
+        setPdfStatus(`Error: ${errMsg}`, "error", errMsg);
+        schedulePdfReset(4500);
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      el.btnDownloadPdf.textContent = "PDF Failed";
+      el.btnDownloadPdf.classList.add("is-error");
+      setPdfStatus(`Error: ${errMsg}`, "error", errMsg);
+      schedulePdfReset(4500);
+    } finally {
+      isExportingPdf = false;
+      el.btnDownloadPdf.disabled = false;
+      el.btnDownloadPdf.classList.remove("is-busy");
+    }
+  }
+
   function clearAll() {
     entries = [];
     if (window.fluxMonitorApi && typeof window.fluxMonitorApi.clearHistory === "function") {
@@ -670,6 +768,12 @@
   el.btnCopyLog.addEventListener("click", () => {
     void copyFullLog();
   });
+
+  if (el.btnDownloadPdf) {
+    el.btnDownloadPdf.addEventListener("click", () => {
+      void downloadPdfReport();
+    });
+  }
 
   el.btnClearLog.addEventListener("click", () => {
     clearAll();

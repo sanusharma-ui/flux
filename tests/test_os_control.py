@@ -1,14 +1,17 @@
 """Unit tests for the Phase 2 Windows OS control engine, screen capture, and safety guard."""
 
+from io import BytesIO
 import time
 import unittest
 from unittest.mock import MagicMock
 
+import numpy as np
 from PIL import Image
 
 from backend.os_control.executor import OSExecutor, TOOL_DECLARATIONS
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
-from backend.os_control.screen import ScreenCapture, norm_to_pixel, pixel_to_norm
+from backend.os_control.screen import ScreenCapture, draw_coordinate_grid, norm_to_pixel, pixel_to_norm
+from backend.os_control.ui_automation import UIAutomationInspector, _rect_to_norm_box, score_element_match
 from backend.os_control.windows_input import WindowsController, resolve_vk
 
 
@@ -51,6 +54,132 @@ class ScreenCaptureTests(unittest.TestCase):
         self.assertTrue(f3.changed)
         self.assertGreater(f3.diff_score, 50.0)
 
+    def test_draw_coordinate_grid_and_capture_preserves_diff_score(self):
+        base = Image.new("RGB", (800, 450), (30, 30, 30))
+        base_bytes_before = base.tobytes()
+        gridded = draw_coordinate_grid(base)
+        # Non-mutating, preserves size and mode, visibly draws grid lines/pills
+        self.assertEqual(base.tobytes(), base_bytes_before)
+        self.assertEqual(gridded.size, base.size)
+        self.assertEqual(gridded.mode, "RGB")
+        diff = np.mean(np.abs(np.asarray(gridded, dtype=np.float32) - np.asarray(base, dtype=np.float32)))
+        self.assertGreater(diff, 0.2)
+
+        rgba_in = Image.new("RGBA", (640, 360), (20, 20, 20, 255))
+        rgba_out = draw_coordinate_grid(rgba_in)
+        self.assertEqual(rgba_out.mode, "RGBA")
+        self.assertEqual(rgba_out.size, (640, 360))
+
+        # ScreenCapture.capture(draw_grid=True) must compute diff_score BEFORE drawing grid
+        frames = [
+            Image.new("RGB", (1280, 720), (40, 40, 40)),
+            Image.new("RGB", (1280, 720), (40, 40, 40)),
+            Image.new("RGB", (1280, 720), (210, 180, 60)),
+        ]
+        idx = {"i": 0}
+
+        def grabber():
+            img = frames[idx["i"]]
+            idx["i"] += 1
+            return img
+
+        cap = ScreenCapture(max_edge=1024, jpeg_quality=70, diff_threshold=2.0, grabber=grabber)
+        self.assertFalse(cap.draw_grid)
+
+        f1 = cap.capture(draw_grid=True)
+        self.assertTrue(f1.changed)
+        self.assertEqual(f1.diff_score, 255.0)
+        self.assertTrue(f1.jpeg_bytes.startswith(b"\xff\xd8"))
+        decoded = Image.open(BytesIO(f1.jpeg_bytes))
+        self.assertEqual(decoded.size, (f1.encoded_width, f1.encoded_height))
+
+        # Identical raw frame: diff_score stays 0.0 even when draw_grid toggles or stays True
+        f2 = cap.capture(draw_grid=True)
+        self.assertFalse(f2.changed)
+        self.assertEqual(f2.diff_score, 0.0)
+
+        # Changed raw frame detected accurately
+        f3 = cap.capture(draw_grid=True)
+        self.assertTrue(f3.changed)
+        self.assertGreater(f3.diff_score, 50.0)
+
+        # Default draw_grid=False produces distinct bytes from draw_grid=True on same raw frame
+        raw_cap = ScreenCapture(max_edge=640, jpeg_quality=75, grabber=lambda: Image.new("RGB", (640, 360), (45, 45, 45)))
+        no_grid_frame = raw_cap.capture()
+        grid_frame = raw_cap.capture(draw_grid=True)
+        self.assertFalse(grid_frame.changed)
+        self.assertEqual(grid_frame.diff_score, 0.0)
+        self.assertNotEqual(no_grid_frame.jpeg_bytes, grid_frame.jpeg_bytes)
+
+
+class UIAutomationInspectorTests(unittest.TestCase):
+    def _sample_elements(self):
+        return [
+            {"name": "Search YouTube", "control_type": "Edit", "x": 460, "y": 55, "width": 320, "height": 34},
+            {"name": "Search", "control_type": "Button", "x": 640, "y": 55, "width": 44, "height": 34},
+            {"name": "Address and search bar", "control_type": "Edit", "x": 420, "y": 24, "width": 500, "height": 26},
+            {"name": "Subscribe", "control_type": "Button", "x": 310, "y": 720, "width": 92, "height": 32},
+            {"name": "Subscribe to notifications info", "control_type": "Text", "x": 310, "y": 760, "width": 160, "height": 20},
+            {"name": "Play (k)", "control_type": "Button", "x": 120, "y": 640, "width": 36, "height": 36},
+            {"name": "Home", "control_type": "Hyperlink", "x": 60, "y": 140, "width": 80, "height": 28},
+        ]
+
+    def test_rect_to_norm_box_normalizes_and_rejects_offscreen(self):
+        box = _rect_to_norm_box((0, 0, 1920, 1080), 1920, 1080)
+        self.assertIsNotNone(box)
+        nx, ny, nw, nh = box
+        self.assertAlmostEqual(nx, 500, delta=1)
+        self.assertAlmostEqual(ny, 500, delta=1)
+        self.assertEqual((nw, nh), (1000, 1000))
+
+        # Off-screen or degenerate rectangles return None
+        self.assertIsNone(_rect_to_norm_box((-500, -500, -10, -10), 1920, 1080))
+        self.assertIsNone(_rect_to_norm_box((2000, 100, 2200, 150), 1920, 1080))
+        self.assertIsNone(_rect_to_norm_box((100, 100, 100, 140), 1920, 1080))
+
+    def test_scoring_aliases_type_priority_and_resolve(self):
+        elements = self._sample_elements()
+        inspector = UIAutomationInspector(
+            element_provider=lambda _t: elements,
+            focused_provider=lambda _t: {"name": "Search YouTube", "control_type": "Edit", "x": 460, "y": 55},
+        )
+
+        # Exact match beats longer prefix/substring and Button beats Text
+        s_exact = score_element_match(elements[3], "Subscribe")
+        s_prefix_text = score_element_match(elements[4], "Subscribe")
+        self.assertGreater(s_exact, s_prefix_text)
+
+        # Alias + input hint prioritizes Edit search box when asking for "search bar"
+        resolved_search_bar = inspector.resolve_element("search bar")
+        self.assertIsNotNone(resolved_search_bar)
+        self.assertEqual(resolved_search_bar["control_type"], "Edit")
+        self.assertIn("search", resolved_search_bar["name"].lower())
+
+        # Control type filter alias ("input" -> Edit, "btn" -> Button)
+        edits = inspector.find_ui_elements(query="search", control_type="input")
+        self.assertTrue(edits)
+        self.assertTrue(all(e["control_type"] == "Edit" for e in edits))
+
+        btns = inspector.find_ui_elements(query="play", control_type="btn")
+        self.assertEqual(len(btns), 1)
+        self.assertEqual(btns[0]["name"], "Play (k)")
+
+        # Unmatched query returns None from resolve_element
+        self.assertIsNone(inspector.resolve_element("Nonexistent Quantum Widget"))
+
+        # Focused element helper returns compact dict
+        focused = inspector.get_focused_element()
+        self.assertEqual(focused, {"name": "Search YouTube", "control_type": "Edit", "x": 460, "y": 55})
+
+    def test_inspector_never_raises_on_provider_errors(self):
+        def _boom(_t):
+            raise RuntimeError("Access denied")
+
+        inspector = UIAutomationInspector(element_provider=_boom, focused_provider=_boom)
+        self.assertEqual(inspector.find_ui_elements("Search"), [])
+        self.assertIsNone(inspector.resolve_element("Search"))
+        self.assertIsNone(inspector.get_focused_element())
+
 
 class SafetyGuardTests(unittest.TestCase):
     def test_abort_interrupts_check_and_sleep(self):
@@ -88,7 +217,7 @@ class SafetyGuardTests(unittest.TestCase):
 
 
 class OSExecutorTests(unittest.TestCase):
-    def _mock_executor(self):
+    def _mock_executor(self, ui_elements=None, focused_element=None):
         guard = SafetyGuard(mouse_takeover_enabled=False)
         ctrl = MagicMock(spec=WindowsController)
         ctrl.safety = guard
@@ -107,6 +236,15 @@ class OSExecutorTests(unittest.TestCase):
         ctrl.list_windows.return_value = [{"title": "Google Chrome", "hwnd": 1}, {"title": "Notepad", "hwnd": 2}]
         ctrl.get_active_window.return_value = {"title": "Notepad", "hwnd": 2}
         ctrl.wait.return_value = 0.2
+        default_elements = ui_elements if ui_elements is not None else [
+            {"name": "Search YouTube", "control_type": "Edit", "x": 450, "y": 58, "width": 300, "height": 34},
+            {"name": "Subscribe", "control_type": "Button", "x": 320, "y": 710, "width": 90, "height": 32},
+            {"name": "Settings", "control_type": "MenuItem", "x": 920, "y": 48, "width": 60, "height": 28},
+        ]
+        inspector = UIAutomationInspector(
+            element_provider=lambda _t: list(default_elements),
+            focused_provider=lambda _t: focused_element,
+        )
         points = []
         highlights = []
         clears = []
@@ -116,15 +254,18 @@ class OSExecutorTests(unittest.TestCase):
             on_action_point=lambda x, y, tool: points.append((x, y, tool)),
             on_highlight=lambda payload: highlights.append(payload),
             on_clear_highlights=lambda: clears.append(True),
+            ui_inspector=inspector,
         )
         return executor, ctrl, guard, points, highlights, clears
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 16)
+        self.assertEqual(len(TOOL_DECLARATIONS), 18)
         declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
         self.assertIn("highlight_screen", declared_names)
         self.assertIn("clear_highlights", declared_names)
+        self.assertIn("find_ui_elements", declared_names)
+        self.assertIn("click_element", declared_names)
 
         res = executor.execute("click", {"x": 500, "y": 500})
         self.assertTrue(res["ok"])
@@ -145,6 +286,51 @@ class OSExecutorTests(unittest.TestCase):
         bad = executor.execute("rm_rf_system", {})
         self.assertFalse(bad["ok"])
         self.assertIn("Unknown OS tool", bad["error"])
+
+    def test_find_ui_elements_and_click_element_hit_miss_and_focused_element(self):
+        focused = {"name": "Search YouTube", "control_type": "Edit", "x": 450, "y": 58}
+        executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor(focused_element=focused)
+
+        # find_ui_elements returns ranked visible elements
+        found = executor.execute("find_ui_elements", {"query": "Search", "limit": 10})
+        self.assertTrue(found["ok"], found)
+        self.assertEqual(found["count"], 1)
+        self.assertEqual(found["elements"][0]["name"], "Search YouTube")
+        self.assertEqual((found["elements"][0]["x"], found["elements"][0]["y"]), (450, 58))
+
+        # click_element hit: emits on_action_point, clicks exact center, attaches focused_element
+        hit = executor.execute("click_element", {"query": "Search YouTube", "clicks": 1})
+        self.assertTrue(hit["ok"], hit)
+        self.assertEqual(hit["element_name"], "Search YouTube")
+        self.assertEqual(hit["control_type"], "Edit")
+        self.assertEqual((hit["x"], hit["y"]), (450, 58))
+        self.assertEqual(hit["focused_element"], focused)
+        self.assertEqual(points[-1], (450.0, 58.0, "click_element"))
+        ctrl.click.assert_called_once_with(450, 58, button="left", clicks=1)
+
+        # click_element miss: returns ok=False with available_elements, does NOT click or emit point
+        ctrl.click.reset_mock()
+        points.clear()
+        miss = executor.execute("click_element", {"query": "Nonexistent Button"})
+        self.assertFalse(miss["ok"])
+        self.assertIn("available_elements", miss)
+        self.assertGreaterEqual(len(miss["available_elements"]), 3)
+        self.assertEqual(miss["available_elements"][0]["name"], "Search YouTube")
+        ctrl.click.assert_not_called()
+        self.assertEqual(points, [])
+
+        # Standard input tools also attach focused_element when available
+        click_res = executor.execute("click", {"x": 450, "y": 58})
+        self.assertTrue(click_res["ok"])
+        self.assertEqual(click_res["focused_element"], focused)
+
+        type_res = executor.execute("type_text", {"text": "lofi beats", "press_enter": True})
+        self.assertTrue(type_res["ok"])
+        self.assertEqual(type_res["focused_element"], focused)
+
+        key_res = executor.execute("press_key", {"key": "enter"})
+        self.assertTrue(key_res["ok"])
+        self.assertEqual(key_res["focused_element"], focused)
 
     def test_highlight_screen_normal_clamping_and_clear_highlights(self):
         executor, ctrl, _guard, _points, highlights, clears = self._mock_executor()

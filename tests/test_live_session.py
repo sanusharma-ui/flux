@@ -20,7 +20,7 @@ from PIL import Image
 from backend import config
 from backend.ai import GeminiLiveSession
 from backend.ai.live_session import _resample_pcm16
-from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS
+from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS, UIAutomationInspector
 from backend.os_control.windows_input import WindowsController
 
 
@@ -105,7 +105,7 @@ class FakeLiveClient:
         self.aio = _AioNamespace()
 
 
-def _make_mock_executor():
+def _make_mock_executor(ui_elements=None, focused_element=None):
     guard = SafetyGuard(mouse_takeover_enabled=False)
     ctrl = MagicMock(spec=WindowsController)
     ctrl.safety = guard
@@ -113,11 +113,20 @@ def _make_mock_executor():
     ctrl.get_active_window.return_value = {"title": "Settings", "hwnd": 1}
     highlights = []
     clears = []
+    default_elements = ui_elements if ui_elements is not None else [
+        {"name": "Search YouTube", "control_type": "Edit", "x": 460, "y": 55, "width": 320, "height": 34},
+        {"name": "Play", "control_type": "Button", "x": 120, "y": 640, "width": 36, "height": 36},
+    ]
+    inspector = UIAutomationInspector(
+        element_provider=lambda _t: list(default_elements),
+        focused_provider=lambda _t: focused_element,
+    )
     executor = OSExecutor(
         controller=ctrl,
         safety=guard,
         on_highlight=lambda payload: highlights.append(payload),
         on_clear_highlights=lambda: clears.append(True),
+        ui_inspector=inspector,
     )
     return executor, ctrl, guard, highlights, clears
 
@@ -190,12 +199,20 @@ class GeminiLiveSessionTests(unittest.TestCase):
 
         decls = cfg.tools[0].function_declarations
         self.assertEqual(len(decls), len(TOOL_DECLARATIONS))
-        self.assertEqual(len(decls), 16)
+        self.assertEqual(len(decls), 18)
+        decl_names = {d.name for d in decls}
+        self.assertIn("find_ui_elements", decl_names)
+        self.assertIn("click_element", decl_names)
         for decl in decls:
             self.assertEqual(decl.behavior, types.Behavior.NON_BLOCKING)
         sys_text = cfg.system_instruction.parts[0].text
         self.assertIn("highlight_screen", sys_text)
+        self.assertIn("click_element", sys_text)
+        self.assertIn("find_ui_elements", sys_text)
+        self.assertIn("screen_changed", sys_text)
+        self.assertIn("100", sys_text)
         self.assertIn("Hindi", sys_text)
+        self.assertIn("Hinglish", sys_text)
 
     def test_start_without_api_key_emits_error_and_inactive_state(self):
         executor, _ctrl, guard, _hl, _clr = _make_mock_executor()
@@ -222,6 +239,14 @@ class GeminiLiveSessionTests(unittest.TestCase):
         # First frame sent immediately, next identical frames skipped until keepalive,
         # and a changed frame sent immediately.
         screen = _make_screen([(20, 20, 20), (20, 20, 20), (220, 140, 40), (220, 140, 40)])
+        draw_grid_flags = []
+        orig_capture = screen.capture
+
+        def spy_capture(*args, **kwargs):
+            draw_grid_flags.append(kwargs.get("draw_grid"))
+            return orig_capture(*args, **kwargs)
+
+        screen.capture = spy_capture
 
         live = GeminiLiveSession(
             os_executor=executor,
@@ -244,6 +269,8 @@ class GeminiLiveSessionTests(unittest.TestCase):
 
         video_calls = [c for c in fake_session.realtime_inputs if "video" in c]
         self.assertGreaterEqual(len(video_calls), 3)
+        self.assertTrue(draw_grid_flags)
+        self.assertTrue(all(flag is True for flag in draw_grid_flags))
         for call in video_calls:
             self.assertNotIn("media", call)
             blob = call["video"]
@@ -378,11 +405,13 @@ class GeminiLiveSessionTests(unittest.TestCase):
             os_executor=executor,
             safety=guard,
             api_key="AIza_test",
+            screen=_make_screen([(30, 30, 30), (210, 150, 40)]),
             client_factory=lambda _k: fake_client,
             on_step=steps.append,
             audio_enabled=False,
             video_enabled=False,
         )
+        live._POST_ACTION_SETTLE_INPUT_SEC = 0.01
         self.assertTrue(live.start())
         self.assertTrue(live.wait_until_ready(timeout=3.0))
 
@@ -404,9 +433,126 @@ class GeminiLiveSessionTests(unittest.TestCase):
         self.assertTrue(by_id["call-hl-1"].response["ok"])
         self.assertEqual(by_id["call-click-2"].name, "click")
         self.assertTrue(by_id["call-click-2"].response["ok"])
+        self.assertIn("screen_changed", by_id["call-click-2"].response)
+        self.assertIn("diff_score", by_id["call-click-2"].response)
         self.assertEqual(by_id["call-clr-3"].name, "clear_highlights")
         self.assertTrue(by_id["call-clr-3"].response["ok"])
         self.assertTrue(any("Highlighted" in s for s in steps))
+
+    def test_post_action_verification_frame_and_screen_changed_feedback(self):
+        focused = {"name": "Search YouTube", "control_type": "Edit", "x": 460, "y": 55}
+        executor, ctrl, guard, _hl, _clr = _make_mock_executor(focused_element=focused)
+        # Seed baseline capture so 1st post-action capture sees unchanged (20,20,20) -> diff=0.0,
+        # and 2nd post-action capture sees changed (220,180,50) -> changed=True.
+        screen = _make_screen([(20, 20, 20), (20, 20, 20), (220, 180, 50)])
+        screen.capture(draw_grid=True)  # baseline frame
+
+        draw_grid_flags = []
+        orig_capture = screen.capture
+
+        def spy_capture(*args, **kwargs):
+            draw_grid_flags.append(kwargs.get("draw_grid"))
+            return orig_capture(*args, **kwargs)
+
+        screen.capture = spy_capture
+
+        tool_msg = SimpleNamespace(
+            server_content=None,
+            tool_call_cancellation=None,
+            tool_call=SimpleNamespace(
+                function_calls=[
+                    SimpleNamespace(id="call-find", name="find_ui_elements", args={"query": "Search"}),
+                    SimpleNamespace(id="call-miss-click", name="click", args={"x": 100, "y": 100}),
+                    SimpleNamespace(id="call-el-click", name="click_element", args={"query": "Search YouTube"}),
+                ]
+            ),
+        )
+        fake_session = FakeLiveAsyncSession(turns=[[tool_msg]])
+        fake_session.hold_open()
+        fake_client = FakeLiveClient(fake_session)
+
+        live = GeminiLiveSession(
+            os_executor=executor,
+            safety=guard,
+            api_key="AIza_test",
+            screen=screen,
+            client_factory=lambda _k: fake_client,
+            audio_enabled=False,
+            video_enabled=False,
+        )
+        live._POST_ACTION_SETTLE_INPUT_SEC = 0.01
+        self.assertTrue(live.start())
+        self.assertTrue(live.wait_until_ready(timeout=3.0))
+
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and len(fake_session.tool_responses) < 3:
+            time.sleep(0.02)
+        live.stop(timeout=3.0)
+
+        self.assertEqual(len(fake_session.tool_responses), 3)
+        by_id = {resp.id: resp for resp in fake_session.tool_responses}
+
+        # Non-visual tool does NOT attach screen_changed or send verification frame
+        self.assertTrue(by_id["call-find"].response["ok"])
+        self.assertNotIn("screen_changed", by_id["call-find"].response)
+
+        # Unchanged click still forces a verification frame and reports screen_changed=False
+        self.assertTrue(by_id["call-miss-click"].response["ok"])
+        self.assertFalse(by_id["call-miss-click"].response["screen_changed"])
+        self.assertEqual(by_id["call-miss-click"].response["diff_score"], 0.0)
+
+        # Changed click_element forces a verification frame, reports screen_changed=True, preserves focused_element
+        self.assertTrue(by_id["call-el-click"].response["ok"])
+        self.assertTrue(by_id["call-el-click"].response["screen_changed"])
+        self.assertGreater(by_id["call-el-click"].response["diff_score"], 50.0)
+        self.assertEqual(by_id["call-el-click"].response["focused_element"], focused)
+
+        # Exactly 2 forced post-action video frames sent (both using draw_grid=True)
+        video_calls = [c for c in fake_session.realtime_inputs if "video" in c]
+        self.assertEqual(len(video_calls), 2)
+        self.assertEqual(draw_grid_flags, [True, True])
+        for vc in video_calls:
+            self.assertEqual(vc["video"].mime_type, "image/jpeg")
+            self.assertTrue(vc["video"].data.startswith(b"\xff\xd8"))
+
+    def test_speaker_echo_guard_suppresses_echo_allows_barge_in_and_passes_when_idle(self):
+        executor, _ctrl, guard, _hl, _clr = _make_mock_executor()
+        live = GeminiLiveSession(
+            os_executor=executor,
+            safety=guard,
+            api_key="AIza_test",
+            screen=_make_screen([(10, 10, 10)]),
+            audio_enabled=False,
+            video_enabled=False,
+        )
+
+        silent_pcm = np.zeros(1600, dtype="<i2").tobytes()
+        low_echo_pcm = np.full(1600, 250, dtype="<i2").tobytes()   # rms ~0.0076 < 0.032
+        loud_voice_pcm = np.full(1600, 6000, dtype="<i2").tobytes()  # rms ~0.183 >= 0.032
+
+        self.assertFalse(live._should_send_mic_chunk(b"", now=10.0))
+
+        # Speaker idle: ALL non-empty chunks pass (including silence for server-side VAD end-of-turn!)
+        self.assertTrue(live._should_send_mic_chunk(silent_pcm, now=10.0))
+        self.assertTrue(live._should_send_mic_chunk(low_echo_pcm, now=10.0))
+        self.assertTrue(live._should_send_mic_chunk(loud_voice_pcm, now=10.0))
+
+        # Speaker playing: suppress low-RMS echo & silence, allow loud user barge-in
+        live._mark_speaker_active(now=100.0)
+        self.assertFalse(live._should_send_mic_chunk(silent_pcm, now=100.1))
+        self.assertFalse(live._should_send_mic_chunk(low_echo_pcm, now=100.2))
+        self.assertTrue(live._should_send_mic_chunk(loud_voice_pcm, now=100.2))
+
+        # After echo tail expires (0.45s), quiet frames pass again for normal VAD
+        self.assertTrue(live._should_send_mic_chunk(low_echo_pcm, now=100.5))
+        self.assertTrue(live._should_send_mic_chunk(silent_pcm, now=100.5))
+
+        # Clearing speaker queue (e.g. on interruption) immediately lifts echo guard
+        live._mark_speaker_active(now=200.0)
+        self.assertFalse(live._should_send_mic_chunk(low_echo_pcm, now=200.1))
+        live._clear_speaker_queue()
+        self.assertEqual(live._speaker_active_until, 0.0)
+        self.assertTrue(live._should_send_mic_chunk(low_echo_pcm, now=200.1))
 
     def test_send_text_mute_audio_stream_end_and_clean_stop(self):
         executor, _ctrl, guard, _hl, _clr = _make_mock_executor()

@@ -27,16 +27,17 @@ ASK_USER_TOOL: Dict[str, Any] = {
     },
 }
 
-VISION_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, an autonomous Windows PC-control AI assistant (Skydive-style).
+VISION_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a fast autonomous Windows PC-control AI assistant (Skydive-style).
 You see live screenshots of the user's primary Windows desktop and control the PC via function calls.
 
 CORE RULES:
-1. LANGUAGE: Understand requests in ANY language (English, Hindi, Hinglish, Marathi, etc.). Always reply to the user in the SAME language/style they used.
-2. COORDINATES: All screen coordinates (x, y) are normalized from 0 to 1000, where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner of the screenshot you see. Aim carefully at the center of the target button/input/icon.
-3. SMART EXECUTION:
-   - Prefer fast, reliable tools first: use `open_app` to launch apps, `open_url` to open websites in the real browser, `focus_window` to switch to an already-open app, and `hotkey` for standard shortcuts (e.g. `["ctrl", "l"]` for address bar, `["ctrl", "f"]` to find).
-   - Use `click` + `type_text` to interact inside apps (WhatsApp, Chrome, YouTube, Notepad, VS Code, Settings, etc.).
-   - You may emit 1 to 2 closely related tool calls in one step (e.g. `click` an input box then `type_text`), then observe the next fresh screenshot to verify the result.
+1. LANGUAGE & BREVITY: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1 short sentence) for low latency and ignore faint background noise or unclear murmurs.
+2. COORDINATE GRID & PRECISION: Every screenshot has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge ticks/lines to pinpoint exact (x, y) centers when clicking by coordinates.
+3. UI AUTOMATION FIRST & FAST BATCHED EXECUTION:
+   - Prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
+   - Prefer fast, reliable tools and universal shortcuts: `open_app` to launch apps, `open_url` for websites, `focus_window` to switch to an open app, `/` (`press_key("/")`) on YouTube to focus the search bar instantly, `Ctrl+L` (`hotkey(["ctrl", "l"])`) in browsers for the address bar, and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
+   - BATCH 2 to 4 obvious sequential actions into ONE single turn whenever safe to avoid extra round-trips (e.g. `open_app("Notepad")` + `wait(0.6)` + `type_text("Hello")`, or `click_element("Search")` + `type_text("query", press_enter=True)`, or `focus_window("Chrome")` + `hotkey(["ctrl", "l"])` + `type_text("youtube.com", press_enter=True)`), then verify on the next screenshot.
+   - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
    - NEVER claim a task is complete until you verify it visually on the latest screenshot.
    - NEVER use `click` or `type_text` to reply to the user inside the FLUX chat window — your final text reply is ALREADY displayed automatically in FLUX chat!
    - NEVER click empty corners like (0, 0) or (1, 1). Only click real, clearly visible UI buttons/inputs in target apps.
@@ -44,8 +45,7 @@ CORE RULES:
 4. SAFETY & CONFIRMATION:
    - {safety_rule}
    - Never enter passwords, OTPs, banking PINs, or payment card details autonomously.
-   - If an app is still loading, call `wait(seconds=1.5)` and inspect the next screenshot.
-5. COMPLETION: When the user's goal is achieved and verified on screen, stop calling tools and give a brief, clear confirmation in the user's language."""
+5. COMPLETION: Once verified on screen, stop calling tools and give a brief confirmation in the user's language."""
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ class GeminiVisionAgent:
     """Runs an Observe -> Think -> Act -> Verify loop powered by Gemini multimodal function calling."""
 
     MAX_STEPS = 14
-    MAX_CALLS_PER_STEP = 3
+    MAX_CALLS_PER_STEP = 5
 
     def __init__(
         self,
@@ -187,14 +187,32 @@ class GeminiVisionAgent:
     @staticmethod
     def _settle_delay(tool_name: str) -> float:
         if tool_name in {"open_app", "open_url"}:
-            return 1.1
+            return 0.65
         if tool_name in {"focus_window", "hotkey"}:
-            return 0.45
-        if tool_name in {"click", "double_click", "right_click", "drag", "scroll"}:
-            return 0.35
+            return 0.22
+        if tool_name in {"click", "double_click", "right_click", "click_element", "drag", "scroll"}:
+            return 0.16
         if tool_name in {"type_text", "press_key"}:
-            return 0.25
+            return 0.10
         return 0.0
+
+    @staticmethod
+    def _format_elements_preview(elements: Any, limit: int = 8) -> str:
+        if not isinstance(elements, list) or not elements:
+            return ""
+        parts: List[str] = []
+        for el in elements[:limit]:
+            if not isinstance(el, dict):
+                continue
+            name = str(el.get("name") or "").strip()
+            ctype = str(el.get("control_type") or el.get("type") or "").strip()
+            x = el.get("x")
+            y = el.get("y")
+            if x is not None and y is not None:
+                parts.append(f"{name or '(unnamed)'} [{ctype}] @ ({x}, {y})")
+            elif name:
+                parts.append(f"{name} [{ctype}]")
+        return "; ".join(parts)
 
     def run(
         self,
@@ -221,8 +239,8 @@ class GeminiVisionAgent:
         for step in range(1, limit + 1):
             self.safety.check()
 
-            # 1. Observe fresh screen & window context
-            frame = self.screen.capture()
+            # 1. Observe fresh grid-annotated screen & window context
+            frame = self.screen.capture(draw_grid=True)
             active_win = self.os_executor.controller.get_active_window().get("title", "") or "(none)"
             open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
             frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
@@ -244,7 +262,7 @@ class GeminiVisionAgent:
             lines = [
                 f"User goal: {user_goal}",
                 f"Step: {step}/{limit}",
-                f"Screen: {frame.screen_width}x{frame.screen_height} (coords normalized 0..1000)",
+                f"Screen: {frame.screen_width}x{frame.screen_height} (0..1000 coordinate grid drawn on frame edges)",
                 f"Active window: {active_win}",
                 f"Open windows: {', '.join(open_wins) if open_wins else '(none)'}",
             ]
@@ -345,11 +363,25 @@ class GeminiVisionAgent:
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
                         summary = f"Listed {len(result.get('windows', []))} windows"
-                    action_history.append(f"Step {step}: {summary}")
+                    history_entry = f"Step {step}: {summary}"
+                    if tool_name == "find_ui_elements":
+                        preview = self._format_elements_preview(result.get("elements"))
+                        if preview:
+                            history_entry += f" -> {preview}"
+                    focused = result.get("focused_element")
+                    if isinstance(focused, dict) and (focused.get("name") or focused.get("control_type")):
+                        f_name = str(focused.get("name") or "").strip()
+                        f_type = str(focused.get("control_type") or "").strip()
+                        history_entry += f" (focused: {f_name or '(unnamed)'} [{f_type}])"
+                    action_history.append(history_entry)
                     self._emit_step(f"{summary}")
                 else:
                     err = result.get("error", "action failed")
-                    action_history.append(f"Step {step}: {tool_name} FAILED ({err})")
+                    history_entry = f"Step {step}: {tool_name} FAILED ({err})"
+                    avail = self._format_elements_preview(result.get("available_elements"), limit=6)
+                    if avail:
+                        history_entry += f" | available: {avail}"
+                    action_history.append(history_entry)
                     self._emit_step(f"{tool_name} failed: {err}")
 
                 delay = self._settle_delay(tool_name)

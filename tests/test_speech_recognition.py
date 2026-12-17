@@ -146,6 +146,142 @@ class SpeechRecognitionTests(unittest.TestCase):
         self.assertEqual(whisper_worker._resolve_local_model_id("tiny.en"), "Systran/faster-whisper-tiny.en")
         self.assertEqual(whisper_worker._resolve_local_model_id("base"), "base")
 
+    def test_vad_auto_stop_on_trailing_silence(self):
+        native_rate = 16000
+        chunk_frames = int(round(native_rate * speech.VAD_CHUNK_SECONDS))
+        # 6 speech chunks (~0.48s >= 0.35s min speech) followed by plenty of silence chunks
+        speech_chunk = np.full((chunk_frames, 1), 8000, dtype=np.int16)
+        silence_chunk = np.zeros((chunk_frames, 1), dtype=np.int16)
+        read_calls = {"count": 0}
+
+        class FakeStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, frames):
+                idx = read_calls["count"]
+                read_calls["count"] += 1
+                src = speech_chunk if idx < 6 else silence_chunk
+                return src[:frames].copy(), False
+
+        rec_called = []
+
+        def fake_rec(*args, **kwargs):
+            rec_called.append((args, kwargs))
+            return np.zeros(native_rate, dtype=np.int16)
+
+        traces = []
+        with patch.object(sd, "query_devices", return_value={"name": "Test Mic", "default_samplerate": native_rate, "max_input_channels": 1}), \
+             patch.object(sd, "rec", fake_rec), \
+             patch.object(sd, "InputStream", return_value=FakeStream()), \
+             patch.object(speech, "trace", side_effect=lambda *a, **kw: traces.append((a, kw))):
+            audio = speech._record_audio(6, use_vad=True)
+
+        self.assertEqual(rec_called, [])
+        # Should stop right after ~0.48s speech + ~0.65s trailing silence (~1.2s), well under 6s
+        recorded_sec = audio.size / float(native_rate)
+        self.assertGreater(recorded_sec, 1.0)
+        self.assertLess(recorded_sec, 2.0)
+        recorded_traces = [kw for a, kw in traces if len(a) >= 2 and a[1] == "mic_recorded"]
+        self.assertEqual(len(recorded_traces), 1)
+        self.assertEqual(recorded_traces[0]["meta"]["stopped_reason"], "vad_silence")
+
+    def test_vad_no_speech_early_timeout(self):
+        native_rate = 16000
+
+        class SilentStream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, frames):
+                return np.zeros((frames, 1), dtype=np.int16), False
+
+        def fake_rec(*_args, **_kwargs):
+            self.fail("sd.rec should not be called when VAD stream succeeds")
+
+        traces = []
+        with patch.object(sd, "query_devices", return_value={"name": "Test Mic", "default_samplerate": native_rate, "max_input_channels": 1}), \
+             patch.object(sd, "rec", fake_rec), \
+             patch.object(sd, "InputStream", return_value=SilentStream()), \
+             patch.object(speech, "trace", side_effect=lambda *a, **kw: traces.append((a, kw))):
+            audio = speech._record_audio(6, use_vad=True)
+
+        recorded_sec = audio.size / float(native_rate)
+        self.assertGreaterEqual(recorded_sec, 3.2)
+        self.assertLess(recorded_sec, 3.5)
+        recorded_traces = [kw for a, kw in traces if len(a) >= 2 and a[1] == "mic_recorded"]
+        self.assertEqual(len(recorded_traces), 1)
+        self.assertEqual(recorded_traces[0]["meta"]["stopped_reason"], "no_speech_timeout")
+
+    def test_vad_stream_failure_falls_back_to_sd_rec(self):
+        native_rate = 16000
+        rec_called = []
+
+        def fake_rec(frames, **kwargs):
+            rec_called.append((frames, kwargs))
+            return np.full(frames, 4096, dtype=np.int16)
+
+        with patch.object(sd, "query_devices", return_value={"name": "Test Mic", "default_samplerate": native_rate, "max_input_channels": 1}), \
+             patch.object(sd, "rec", fake_rec), \
+             patch.object(sd, "InputStream", side_effect=RuntimeError("stream init failed")):
+            audio = speech._record_audio(2, use_vad=True)
+
+        self.assertEqual(len(rec_called), 1)
+        self.assertEqual(audio.shape, (2 * native_rate,))
+
+    def test_gemini_audio_transcription_fast_path(self):
+        audio = np.linspace(-0.4, 0.4, 16000, dtype=np.float32)
+        secret_key = "AIzaSyTestSecretKeyNeverLeak1234567890"
+        fake_client = Mock()
+        fake_client.models.generate_content.return_value = Mock(text="  notepad kholo  ")
+        traces = []
+
+        with patch.object(config, "GROQ_API_KEY", ""), \
+             patch.object(config, "GEMINI_API_KEY", secret_key), \
+             patch.object(config, "GEMINI_MODEL", "gemini-2.5-flash"), \
+             patch.object(speech, "_get_gemini_client", return_value=fake_client) as client_mock, \
+             patch.object(speech, "trace", side_effect=lambda *a, **kw: traces.append((a, kw))):
+            transcript = speech._transcribe_audio(audio)
+
+        self.assertEqual(transcript, "notepad kholo")
+        client_mock.assert_called_once_with(secret_key)
+        fake_client.models.generate_content.assert_called_once()
+        call_kwargs = fake_client.models.generate_content.call_args.kwargs
+        self.assertEqual(call_kwargs["model"], "gemini-2.5-flash")
+        contents = call_kwargs["contents"]
+        self.assertEqual(len(contents), 2)
+        audio_part = contents[0]
+        self.assertEqual(audio_part.inline_data.mime_type, "audio/wav")
+        with wave.open(io.BytesIO(audio_part.inline_data.data), "rb") as wf:
+            self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.getnframes()), (1, 2, 16000, 16000))
+
+        transcribed = [(a, kw) for a, kw in traces if len(a) >= 2 and a[1] == "transcribed"]
+        self.assertEqual(len(transcribed), 1)
+        self.assertIn("Gemini audio (gemini-2.5-flash)", transcribed[0][0][2])
+        self.assertIn("latency_ms", transcribed[0][1]["meta"])
+        for a, kw in traces:
+            self.assertNotIn(secret_key, str(a) + str(kw))
+
+    def test_gemini_audio_failure_falls_back_to_local_whisper_worker(self):
+        audio = np.full(8000, 0.2, dtype=np.float32)
+        fake_proc = Mock(returncode=0, stdout=json.dumps({"text": "local fallback"}).encode("utf-8"), stderr=b"")
+
+        with patch.object(config, "GROQ_API_KEY", ""), \
+             patch.object(config, "GEMINI_API_KEY", "AIza_test_key"), \
+             patch.object(config, "GEMINI_MODEL", "gemini-2.5-flash"), \
+             patch.object(speech, "_get_gemini_client", side_effect=RuntimeError("503 unavailable")), \
+             patch.object(speech.subprocess, "run", return_value=fake_proc) as run_mock:
+            transcript = speech._transcribe_audio(audio)
+
+        self.assertEqual(transcript, "local fallback")
+        run_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

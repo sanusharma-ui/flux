@@ -1,0 +1,946 @@
+"""Fast, zero-dependency Windows UI Automation inspector using pure ctypes COM (IUIAutomation)."""
+
+from __future__ import annotations
+
+from collections import deque
+import ctypes
+from ctypes import wintypes
+import os
+import re
+import time
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import uuid
+
+
+# ---------------------------------------------------------------------------
+# Win32 COM & UIAutomationCore constants (Windows SDK UIAutomationClient.h)
+# ---------------------------------------------------------------------------
+
+COINIT_MULTITHREADED = 0x0
+CLSCTX_INPROC_SERVER = 0x1
+S_OK = 0x00000000
+S_FALSE = 0x00000001
+RPC_E_CHANGED_MODE = 0x80010106
+
+SM_CXSCREEN = 0
+SM_CYSCREEN = 1
+
+# UIA Property IDs for IUIAutomationCacheRequest::AddProperty
+UIA_BoundingRectanglePropertyId = 30001
+UIA_ControlTypePropertyId = 30003
+UIA_NamePropertyId = 30005
+UIA_IsKeyboardFocusablePropertyId = 30009
+UIA_IsEnabledPropertyId = 30010
+UIA_AutomationIdPropertyId = 30011
+UIA_IsOffscreenPropertyId = 30022
+
+# UIA ControlType ID -> human-readable name
+CONTROL_TYPE_NAMES: Dict[int, str] = {
+    50000: "Button",
+    50001: "Calendar",
+    50002: "CheckBox",
+    50003: "ComboBox",
+    50004: "Edit",
+    50005: "Hyperlink",
+    50006: "Image",
+    50007: "ListItem",
+    50008: "List",
+    50009: "Menu",
+    50010: "MenuBar",
+    50011: "MenuItem",
+    50012: "ProgressBar",
+    50013: "RadioButton",
+    50014: "ScrollBar",
+    50015: "Slider",
+    50016: "Spinner",
+    50017: "StatusBar",
+    50018: "Tab",
+    50019: "TabItem",
+    50020: "Text",
+    50021: "ToolBar",
+    50022: "ToolTip",
+    50023: "Tree",
+    50024: "TreeItem",
+    50025: "Custom",
+    50026: "Group",
+    50027: "Thumb",
+    50028: "DataGrid",
+    50029: "DataItem",
+    50030: "Document",
+    50031: "SplitButton",
+    50032: "Window",
+    50033: "Pane",
+    50034: "Header",
+    50035: "HeaderItem",
+    50036: "Table",
+    50037: "TitleBar",
+    50038: "Separator",
+    50039: "SemanticZoom",
+    50040: "AppBar",
+}
+
+# Controls considered directly interactive / clickable
+INTERACTIVE_CONTROL_TYPES = frozenset({
+    "Button",
+    "SplitButton",
+    "Edit",
+    "ComboBox",
+    "MenuItem",
+    "TabItem",
+    "Hyperlink",
+    "ListItem",
+    "CheckBox",
+    "RadioButton",
+    "Document",
+    "TreeItem",
+    "DataItem",
+    "Slider",
+})
+
+# Secondary types included when keyboard-focusable and named (e.g. ARIA web buttons/search)
+FOCUSABLE_EXTRA_TYPES = frozenset({
+    "Text",
+    "Custom",
+    "Group",
+    "Image",
+})
+
+# Priority bonus per control type for ranking
+CONTROL_TYPE_PRIORITY: Dict[str, float] = {
+    "Edit": 12.0,
+    "ComboBox": 12.0,
+    "Button": 10.0,
+    "SplitButton": 10.0,
+    "Hyperlink": 8.0,
+    "TabItem": 8.0,
+    "MenuItem": 8.0,
+    "CheckBox": 6.0,
+    "RadioButton": 6.0,
+    "ListItem": 5.0,
+    "TreeItem": 5.0,
+    "DataItem": 4.0,
+    "Document": 4.0,
+    "Slider": 4.0,
+    "Text": 1.5,
+    "Custom": 1.5,
+    "Group": 1.0,
+    "Image": 1.0,
+}
+
+# Friendly aliases for control_type parameter filtering
+CONTROL_TYPE_FILTER_ALIASES: Dict[str, frozenset[str]] = {
+    "button": frozenset({"button", "splitbutton"}),
+    "btn": frozenset({"button", "splitbutton"}),
+    "edit": frozenset({"edit", "combobox", "document"}),
+    "input": frozenset({"edit", "combobox", "document"}),
+    "textbox": frozenset({"edit", "combobox", "document"}),
+    "search": frozenset({"edit", "combobox", "button"}),
+    "searchbox": frozenset({"edit", "combobox"}),
+    "link": frozenset({"hyperlink"}),
+    "hyperlink": frozenset({"hyperlink"}),
+    "tab": frozenset({"tabitem"}),
+    "tabitem": frozenset({"tabitem"}),
+    "menu": frozenset({"menuitem"}),
+    "menuitem": frozenset({"menuitem"}),
+    "checkbox": frozenset({"checkbox"}),
+    "radio": frozenset({"radiobutton"}),
+    "radiobutton": frozenset({"radiobutton"}),
+    "list": frozenset({"listitem"}),
+    "listitem": frozenset({"listitem"}),
+    "combobox": frozenset({"combobox", "edit"}),
+    "dropdown": frozenset({"combobox", "button", "splitbutton"}),
+    "document": frozenset({"document", "edit"}),
+    "text": frozenset({"text", "edit", "document"}),
+}
+
+# Semantic query aliases for common UI targets across Chrome, YouTube, WhatsApp, VS Code, Explorer, Settings
+QUERY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "search": (
+        "search",
+        "search youtube",
+        "address and search bar",
+        "search or type web address",
+        "search or enter web address",
+        "find",
+        "type here to search",
+        "search box",
+        "search bar",
+        "filter",
+    ),
+    "search bar": (
+        "search",
+        "search youtube",
+        "address and search bar",
+        "search or type web address",
+        "search box",
+        "find",
+    ),
+    "search box": (
+        "search",
+        "search youtube",
+        "address and search bar",
+        "search bar",
+        "find",
+    ),
+    "address bar": (
+        "address and search bar",
+        "address bar",
+        "search or type web address",
+        "search or enter address",
+    ),
+    "url bar": (
+        "address and search bar",
+        "address bar",
+        "search or type web address",
+    ),
+    "play": ("play", "play (k)", "resume", "play/pause"),
+    "pause": ("pause", "pause (k)", "play/pause"),
+    "send": ("send", "send message", "submit", "post"),
+    "message": ("type a message", "message", "write a message", "chat"),
+    "close": ("close", "dismiss", "cancel"),
+    "new tab": ("new tab", "open a new tab"),
+    "back": ("back", "go back", "navigate back"),
+    "forward": ("forward", "go forward"),
+    "refresh": ("reload", "refresh", "reload this page"),
+    "reload": ("reload", "refresh", "reload this page"),
+    "settings": ("settings", "preferences", "customize and control"),
+    "minimize": ("minimize",),
+    "maximize": ("maximize", "restore"),
+    "mute": ("mute", "mute (m)", "unmute"),
+    "fullscreen": ("full screen", "full screen (f)", "fullscreen"),
+}
+
+_INPUT_HINT_WORDS = frozenset({
+    "search",
+    "address",
+    "url",
+    "bar",
+    "box",
+    "input",
+    "field",
+    "type",
+    "message",
+    "find",
+    "editor",
+    "text",
+    "query",
+    "email",
+    "password",
+    "username",
+})
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+
+
+# ---------------------------------------------------------------------------
+# Pure ctypes COM structures & function prototypes (Windows only)
+# ---------------------------------------------------------------------------
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _make_guid(guid_str: str) -> _GUID:
+    return _GUID.from_buffer_copy(uuid.UUID(guid_str).bytes_le)
+
+
+CLSID_CUIAutomation = _make_guid("{FF48DBA4-60EF-4201-AA87-54103EEF594E}")
+IID_IUIAutomation = _make_guid("{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+
+if os.name == "nt":
+    # Private DLL handles so argtypes/restype never collide with other modules.
+    _ole32 = ctypes.WinDLL("ole32")
+    _ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    _ole32.CoInitializeEx.restype = ctypes.c_long
+    _ole32.CoUninitialize.argtypes = []
+    _ole32.CoUninitialize.restype = None
+    _ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    _ole32.CoCreateInstance.restype = ctypes.c_long
+
+    _oleaut32 = ctypes.WinDLL("oleaut32")
+    _oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+    _oleaut32.SysFreeString.restype = None
+
+    _user32 = ctypes.WinDLL("user32")
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    _user32.GetSystemMetrics.restype = ctypes.c_int
+
+    # Pre-built COM vtable method prototypes
+    _PROTO_RELEASE = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
+    _PROTO_OUT_PTR = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    _PROTO_ELEM_FROM_HWND = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, wintypes.HWND, ctypes.POINTER(ctypes.c_void_p)
+    )
+    _PROTO_ELEM_FROM_HWND_CACHE = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, wintypes.HWND, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )
+    _PROTO_FOCUSED_CACHE = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )
+    _PROTO_ADD_PROPERTY = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int)
+    _PROTO_WALK_ELEM = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )
+    _PROTO_WALK_ELEM_CACHE = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )
+    _PROTO_GET_INT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
+    _PROTO_GET_BOOL = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))
+    _PROTO_GET_BSTR = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    _PROTO_GET_RECT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))
+else:
+    _ole32 = None
+    _oleaut32 = None
+    _user32 = None
+
+
+def _vtable(ptr: ctypes.c_void_p):
+    return ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+
+
+def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
+    if os.name != "nt" or not ptr or not ptr.value:
+        return
+    try:
+        vt = _vtable(ptr)
+        _PROTO_RELEASE(vt[2])(ptr)
+    except Exception:
+        pass
+
+
+def _read_bstr_prop(elem_ptr: ctypes.c_void_p, slot: int) -> str:
+    bstr = ctypes.c_void_p()
+    vt = _vtable(elem_ptr)
+    hr = _PROTO_GET_BSTR(vt[slot])(elem_ptr, ctypes.byref(bstr))
+    if hr < 0 or not bstr.value:
+        return ""
+    try:
+        return ctypes.wstring_at(bstr.value)
+    finally:
+        _oleaut32.SysFreeString(bstr)
+
+
+def _read_int_prop(elem_ptr: ctypes.c_void_p, slot: int, default: int = 0) -> int:
+    val = ctypes.c_int(default)
+    vt = _vtable(elem_ptr)
+    hr = _PROTO_GET_INT(vt[slot])(elem_ptr, ctypes.byref(val))
+    return int(val.value) if hr >= 0 else default
+
+
+def _read_bool_prop(elem_ptr: ctypes.c_void_p, slot: int, default: bool = False) -> bool:
+    val = wintypes.BOOL(1 if default else 0)
+    vt = _vtable(elem_ptr)
+    hr = _PROTO_GET_BOOL(vt[slot])(elem_ptr, ctypes.byref(val))
+    return bool(val.value) if hr >= 0 else default
+
+
+def _read_rect_prop(elem_ptr: ctypes.c_void_p, slot: int) -> Optional[Tuple[int, int, int, int]]:
+    rect = wintypes.RECT()
+    vt = _vtable(elem_ptr)
+    hr = _PROTO_GET_RECT(vt[slot])(elem_ptr, ctypes.byref(rect))
+    if hr < 0:
+        return None
+    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+
+
+def _clean_label(raw: str, max_len: int = 120) -> str:
+    if not raw:
+        return ""
+    collapsed = " ".join(raw.split())
+    return collapsed[:max_len]
+
+
+def _get_primary_screen_size(screen_size: Optional[Tuple[int, int]] = None) -> Tuple[int, int]:
+    if screen_size is not None:
+        w, h = int(screen_size[0]), int(screen_size[1])
+        return max(1, w), max(1, h)
+    if os.name == "nt" and _user32 is not None:
+        try:
+            w = int(_user32.GetSystemMetrics(SM_CXSCREEN))
+            h = int(_user32.GetSystemMetrics(SM_CYSCREEN))
+            if w > 0 and h > 0:
+                return w, h
+        except Exception:
+            pass
+    return 1920, 1080
+
+
+def _rect_to_norm_box(
+    rect: Tuple[int, int, int, int],
+    screen_w: int,
+    screen_h: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Convert pixel (left, top, right, bottom) to normalized (cx, cy, width, height) in 0..1000."""
+    left, top, right, bottom = rect
+    if right <= left or bottom <= top:
+        return None
+    # Clip to primary display bounds to verify on-screen intersection
+    ix1 = max(0, left)
+    iy1 = max(0, top)
+    ix2 = min(screen_w, right)
+    iy2 = min(screen_h, bottom)
+    if ix2 - ix1 < 2 or iy2 - iy1 < 2:
+        return None
+    cx_px = (ix1 + ix2) * 0.5
+    cy_px = (iy1 + iy2) * 0.5
+    denom_x = max(1, screen_w - 1)
+    denom_y = max(1, screen_h - 1)
+    nx = int(round(max(0.0, min(1000.0, (cx_px / denom_x) * 1000.0))))
+    ny = int(round(max(0.0, min(1000.0, (cy_px / denom_y) * 1000.0))))
+    nw = max(1, int(round(((ix2 - ix1) / max(1, screen_w)) * 1000.0)))
+    nh = max(1, int(round(((iy2 - iy1) / max(1, screen_h)) * 1000.0)))
+    return nx, ny, nw, nh
+
+
+# ---------------------------------------------------------------------------
+# Query scoring & matching (pure Python — fast & deterministic)
+# ---------------------------------------------------------------------------
+
+def _matches_control_type(elem_type: str, requested_type: str) -> bool:
+    req = requested_type.strip().lower()
+    if not req:
+        return True
+    et = elem_type.strip().lower()
+    if et == req:
+        return True
+    allowed = CONTROL_TYPE_FILTER_ALIASES.get(req)
+    if allowed is not None:
+        return et in allowed
+    return req in et
+
+
+def _text_match_score(name_l: str, needle_l: str) -> float:
+    """Compute raw text similarity score in [0..100] between element label and query."""
+    if not name_l or not needle_l:
+        return 0.0
+    if name_l == needle_l:
+        return 100.0
+    if name_l.startswith(needle_l):
+        # Tighter prefix matches win over long verbose labels
+        length_ratio = len(needle_l) / max(len(name_l), 1)
+        return 84.0 + 10.0 * length_ratio
+    if re.search(rf"\b{re.escape(needle_l)}\b", name_l):
+        length_ratio = len(needle_l) / max(len(name_l), 1)
+        return 72.0 + 10.0 * length_ratio
+    if needle_l in name_l:
+        length_ratio = len(needle_l) / max(len(name_l), 1)
+        return 60.0 + 8.0 * length_ratio
+    if len(name_l) >= 3 and name_l in needle_l:
+        length_ratio = len(name_l) / max(len(needle_l), 1)
+        return 48.0 + 8.0 * length_ratio
+
+    q_tokens = _TOKEN_RE.findall(needle_l)
+    n_tokens = _TOKEN_RE.findall(name_l)
+    if not q_tokens or not n_tokens:
+        return 0.0
+    q_set = set(q_tokens)
+    n_set = set(n_tokens)
+    overlap = q_set & n_set
+    if not overlap:
+        # Check prefix overlap for tokens >= 3 chars (e.g. "subs" -> "subscribe")
+        prefix_hits = 0
+        for qt in q_set:
+            if len(qt) >= 3 and any(nt.startswith(qt) for nt in n_set):
+                prefix_hits += 1
+        if prefix_hits == 0:
+            return 0.0
+        recall = prefix_hits / len(q_set)
+        return 30.0 * recall
+
+    recall = len(overlap) / len(q_set)
+    precision = len(overlap) / len(n_set)
+    return 44.0 * recall + 12.0 * precision
+
+
+def score_element_match(
+    element: Dict[str, Any],
+    query: str,
+    control_type: str = "",
+) -> float:
+    """Score how well a UI element matches a query and optional control_type filter."""
+    elem_type = str(element.get("control_type", "") or "")
+    if control_type and not _matches_control_type(elem_type, control_type):
+        return 0.0
+
+    q_clean = " ".join(str(query or "").strip().lower().split())
+    if not q_clean:
+        return CONTROL_TYPE_PRIORITY.get(elem_type, 0.0) + 1.0
+
+    name_l = " ".join(str(element.get("name", "") or "").strip().lower().split())
+    if not name_l:
+        return 0.0
+
+    best_text = _text_match_score(name_l, q_clean)
+
+    # Check semantic aliases if direct match is not already exact
+    if best_text < 95.0:
+        aliases = QUERY_ALIASES.get(q_clean, ())
+        if not aliases:
+            # Also check single-token alias lookup (e.g. "search youtube" -> "search")
+            first_tok = q_clean.split(" ", 1)[0]
+            if first_tok in QUERY_ALIASES and len(q_clean.split()) <= 3:
+                aliases = QUERY_ALIASES[first_tok]
+        for alias in aliases:
+            alias_score = _text_match_score(name_l, alias) * 0.88
+            if alias_score > best_text:
+                best_text = alias_score
+
+    if best_text <= 0.0:
+        return 0.0
+
+    type_bonus = CONTROL_TYPE_PRIORITY.get(elem_type, 0.0)
+    # Extra priority for text inputs when query asks for a search/address/input field
+    q_words = set(_TOKEN_RE.findall(q_clean))
+    if (q_words & _INPUT_HINT_WORDS) and elem_type in {"Edit", "ComboBox", "Document"}:
+        type_bonus += 6.0
+
+    return round(best_text + type_bonus, 3)
+
+
+def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "name": str(elem.get("name", "")),
+        "control_type": str(elem.get("control_type", "")),
+        "x": int(elem.get("x", 0)),
+        "y": int(elem.get("y", 0)),
+        "width": int(elem.get("width", 0)),
+        "height": int(elem.get("height", 0)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Pure ctypes COM UIA traversal session
+# ---------------------------------------------------------------------------
+
+class _COMInitGuard:
+    """Safely initializes COM MTA on the calling thread without failing on STA threads."""
+
+    def __init__(self) -> None:
+        self._should_uninit = False
+
+    def __enter__(self) -> "_COMInitGuard":
+        if os.name != "nt" or _ole32 is None:
+            return self
+        hr = int(_ole32.CoInitializeEx(None, COINIT_MULTITHREADED)) & 0xFFFFFFFF
+        if hr in (S_OK, S_FALSE):
+            self._should_uninit = True
+        elif hr == RPC_E_CHANGED_MODE:
+            # Thread already initialized COM in STA mode — safe to proceed, do NOT uninit.
+            self._should_uninit = False
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if self._should_uninit and _ole32 is not None:
+            try:
+                _ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.c_void_p]]:
+    if os.name != "nt" or _ole32 is None:
+        return None, None
+    p_uia = ctypes.c_void_p()
+    hr = _ole32.CoCreateInstance(
+        ctypes.byref(CLSID_CUIAutomation),
+        None,
+        CLSCTX_INPROC_SERVER,
+        ctypes.byref(IID_IUIAutomation),
+        ctypes.byref(p_uia),
+    )
+    if hr < 0 or not p_uia.value:
+        return None, None
+
+    p_cache = ctypes.c_void_p()
+    try:
+        vt_uia = _vtable(p_uia)
+        # IUIAutomation::CreateCacheRequest is vtable slot 20
+        hr = _PROTO_OUT_PTR(vt_uia[20])(p_uia, ctypes.byref(p_cache))
+        if hr >= 0 and p_cache.value:
+            vt_cache = _vtable(p_cache)
+            add_prop = _PROTO_ADD_PROPERTY(vt_cache[3])
+            for prop_id in (
+                UIA_ControlTypePropertyId,
+                UIA_NamePropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_AutomationIdPropertyId,
+            ):
+                add_prop(p_cache, prop_id)
+        else:
+            p_cache = None
+    except Exception:
+        _com_release(p_cache)
+        p_cache = None
+
+    return p_uia, p_cache
+
+
+def _extract_element_fields(
+    elem_ptr: ctypes.c_void_p,
+    cached: bool,
+) -> Tuple[str, str, str, Optional[Tuple[int, int, int, int]], bool, bool, bool]:
+    """Read (name, control_type, automation_id, rect, is_offscreen, is_enabled, is_focusable)."""
+    if cached:
+        # IUIAutomationElement Cached* vtable slots
+        ct_id = _read_int_prop(elem_ptr, 53, 0)
+        name = _clean_label(_read_bstr_prop(elem_ptr, 55))
+        focusable = _read_bool_prop(elem_ptr, 59, False)
+        enabled = _read_bool_prop(elem_ptr, 60, True)
+        auto_id = _clean_label(_read_bstr_prop(elem_ptr, 61), max_len=80)
+        offscreen = _read_bool_prop(elem_ptr, 70, False)
+        rect = _read_rect_prop(elem_ptr, 75)
+    else:
+        # IUIAutomationElement Current* vtable slots
+        ct_id = _read_int_prop(elem_ptr, 21, 0)
+        name = _clean_label(_read_bstr_prop(elem_ptr, 23))
+        focusable = _read_bool_prop(elem_ptr, 27, False)
+        enabled = _read_bool_prop(elem_ptr, 28, True)
+        auto_id = _clean_label(_read_bstr_prop(elem_ptr, 29), max_len=80)
+        offscreen = _read_bool_prop(elem_ptr, 38, False)
+        rect = _read_rect_prop(elem_ptr, 43)
+    ct_name = CONTROL_TYPE_NAMES.get(ct_id, f"Control({ct_id})" if ct_id else "Unknown")
+    return name, ct_name, auto_id, rect, offscreen, enabled, focusable
+
+
+# ---------------------------------------------------------------------------
+# Public UIAutomationInspector class & convenience helpers
+# ---------------------------------------------------------------------------
+
+class UIAutomationInspector:
+    """Fast, time-bounded Windows UI Automation inspector for the foreground window."""
+
+    RESOLVE_MIN_SCORE = 30.0
+
+    def __init__(
+        self,
+        screen_size: Optional[Tuple[int, int]] = None,
+        max_nodes: int = 450,
+        max_depth: int = 12,
+        element_provider: Optional[Callable[[float], List[Dict[str, Any]]]] = None,
+        focused_provider: Optional[Callable[[float], Optional[Dict[str, Any]]]] = None,
+    ):
+        self._screen_size = screen_size
+        self.max_nodes = max(20, int(max_nodes))
+        self.max_depth = max(1, int(max_depth))
+        self._element_provider = element_provider
+        self._focused_provider = focused_provider
+
+    def _scan_foreground_elements(self, timeout_s: float) -> List[Dict[str, Any]]:
+        if self._element_provider is not None:
+            try:
+                raw = self._element_provider(timeout_s)
+                return [_compact_element(e) for e in raw if isinstance(e, dict)]
+            except Exception:
+                return []
+
+        if os.name != "nt" or _ole32 is None or _user32 is None:
+            return []
+
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        screen_w, screen_h = _get_primary_screen_size(self._screen_size)
+
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return []
+
+        results: List[Dict[str, Any]] = []
+        seen_keys: List[Tuple[str, str, int, int]] = []
+
+        try:
+            with _COMInitGuard():
+                p_uia, p_cache = _create_uia_and_cache()
+                if not p_uia:
+                    return []
+
+                p_walker = ctypes.c_void_p()
+                p_root = ctypes.c_void_p()
+                queue: deque[Tuple[ctypes.c_void_p, int]] = deque()
+                try:
+                    vt_uia = _vtable(p_uia)
+                    # IUIAutomation::ControlViewWalker is slot 14
+                    hr = _PROTO_OUT_PTR(vt_uia[14])(p_uia, ctypes.byref(p_walker))
+                    if hr < 0 or not p_walker.value:
+                        return []
+
+                    use_cache = bool(p_cache and p_cache.value)
+                    if use_cache:
+                        # IUIAutomation::ElementFromHandleBuildCache is slot 10
+                        hr = _PROTO_ELEM_FROM_HWND_CACHE(vt_uia[10])(p_uia, hwnd, p_cache, ctypes.byref(p_root))
+                        if hr < 0 or not p_root.value:
+                            use_cache = False
+                            p_root = ctypes.c_void_p()
+                            hr = _PROTO_ELEM_FROM_HWND(vt_uia[6])(p_uia, hwnd, ctypes.byref(p_root))
+                    else:
+                        # IUIAutomation::ElementFromHandle is slot 6
+                        hr = _PROTO_ELEM_FROM_HWND(vt_uia[6])(p_uia, hwnd, ctypes.byref(p_root))
+
+                    if hr < 0 or not p_root.value:
+                        return []
+
+                    vt_walker = _vtable(p_walker)
+                    if use_cache:
+                        get_first_child = _PROTO_WALK_ELEM_CACHE(vt_walker[10])
+                        get_next_sibling = _PROTO_WALK_ELEM_CACHE(vt_walker[12])
+                    else:
+                        get_first_child = _PROTO_WALK_ELEM(vt_walker[4])
+                        get_next_sibling = _PROTO_WALK_ELEM(vt_walker[6])
+
+                    queue.append((p_root, 0))
+                    p_root = ctypes.c_void_p()  # ownership transferred to queue
+                    visited = 0
+
+                    while queue and visited < self.max_nodes:
+                        if time.monotonic() >= deadline:
+                            break
+
+                        elem_ptr, depth = queue.popleft()
+                        visited += 1
+                        try:
+                            if depth > 0:
+                                name, ct_name, auto_id, rect, offscreen, enabled, focusable = _extract_element_fields(
+                                    elem_ptr, cached=use_cache
+                                )
+                                is_candidate = ct_name in INTERACTIVE_CONTROL_TYPES or (
+                                    ct_name in FOCUSABLE_EXTRA_TYPES and focusable
+                                )
+                                if is_candidate and enabled and not offscreen and rect is not None:
+                                    box = _rect_to_norm_box(rect, screen_w, screen_h)
+                                    if box is not None:
+                                        nx, ny, nw, nh = box
+                                        label = name
+                                        if not label and auto_id:
+                                            label = auto_id
+                                        if not label and ct_name in {"Edit", "ComboBox", "Document"} and nw >= 15 and nh >= 10:
+                                            label = ct_name
+                                        if label:
+                                            # Deduplicate near-identical overlapping controls
+                                            lbl_l = label.lower()
+                                            dup = False
+                                            for sk_lbl, sk_ct, sk_x, sk_y in seen_keys:
+                                                if sk_lbl == lbl_l and sk_ct == ct_name and abs(sk_x - nx) <= 4 and abs(sk_y - ny) <= 4:
+                                                    dup = True
+                                                    break
+                                            if not dup:
+                                                seen_keys.append((lbl_l, ct_name, nx, ny))
+                                                results.append({
+                                                    "name": label,
+                                                    "control_type": ct_name,
+                                                    "x": nx,
+                                                    "y": ny,
+                                                    "width": nw,
+                                                    "height": nh,
+                                                })
+
+                            # Enqueue children for BFS if within depth & budget
+                            if depth < self.max_depth and (visited + len(queue)) < self.max_nodes and time.monotonic() < deadline:
+                                child = ctypes.c_void_p()
+                                if use_cache:
+                                    hr_c = get_first_child(p_walker, elem_ptr, p_cache, ctypes.byref(child))
+                                else:
+                                    hr_c = get_first_child(p_walker, elem_ptr, ctypes.byref(child))
+
+                                while hr_c >= 0 and child.value:
+                                    if time.monotonic() >= deadline or (visited + len(queue)) >= self.max_nodes:
+                                        _com_release(child)
+                                        break
+                                    queue.append((child, depth + 1))
+                                    next_sib = ctypes.c_void_p()
+                                    if use_cache:
+                                        hr_c = get_next_sibling(p_walker, child, p_cache, ctypes.byref(next_sib))
+                                    else:
+                                        hr_c = get_next_sibling(p_walker, child, ctypes.byref(next_sib))
+                                    child = next_sib
+                        finally:
+                            _com_release(elem_ptr)
+                finally:
+                    while queue:
+                        leftover, _ = queue.popleft()
+                        _com_release(leftover)
+                    _com_release(p_root)
+                    _com_release(p_walker)
+                    _com_release(p_cache)
+                    _com_release(p_uia)
+        except Exception:
+            return results
+
+        return results
+
+    def find_ui_elements(
+        self,
+        query: str = "",
+        control_type: str = "",
+        limit: int = 25,
+        timeout_s: float = 0.45,
+    ) -> List[Dict[str, Any]]:
+        """Inspect active foreground window and return matching visible interactive elements."""
+        cap = max(1, min(100, int(limit)))
+        q = str(query or "").strip()
+        ct = str(control_type or "").strip()
+
+        try:
+            elements = self._scan_foreground_elements(timeout_s=timeout_s)
+        except Exception:
+            return []
+
+        if not elements:
+            return []
+
+        if q:
+            scored: List[Tuple[float, int, Dict[str, Any]]] = []
+            for elem in elements:
+                sc = score_element_match(elem, q, control_type=ct)
+                if sc > 0.0:
+                    scored.append((sc, -len(str(elem.get("name", ""))), elem))
+            scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            return [_compact_element(item[2]) for item in scored[:cap]]
+
+        filtered = [e for e in elements if (not ct or _matches_control_type(str(e.get("control_type", "")), ct))]
+        filtered.sort(
+            key=lambda e: (
+                -CONTROL_TYPE_PRIORITY.get(str(e.get("control_type", "")), 0.0),
+                int(e.get("y", 0)) // 35,
+                int(e.get("x", 0)),
+            )
+        )
+        return [_compact_element(e) for e in filtered[:cap]]
+
+    def resolve_element(
+        self,
+        query: str,
+        control_type: str = "",
+        timeout_s: float = 0.45,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the single best-matching visible interactive element, or None."""
+        q = str(query or "").strip()
+        if not q:
+            return None
+        ct = str(control_type or "").strip()
+
+        try:
+            elements = self._scan_foreground_elements(timeout_s=timeout_s)
+        except Exception:
+            return None
+
+        best_score = 0.0
+        best_elem: Optional[Dict[str, Any]] = None
+        best_len = 10**9
+
+        for elem in elements:
+            sc = score_element_match(elem, q, control_type=ct)
+            if sc < self.RESOLVE_MIN_SCORE:
+                continue
+            name_len = len(str(elem.get("name", "")))
+            if sc > best_score or (sc == best_score and name_len < best_len):
+                best_score = sc
+                best_elem = elem
+                best_len = name_len
+
+        return _compact_element(best_elem) if best_elem is not None else None
+
+    def get_focused_element(self, timeout_s: float = 0.15) -> Optional[Dict[str, Any]]:
+        """Return the currently keyboard-focused UI element as {name, control_type, x, y}, or None."""
+        if self._focused_provider is not None:
+            try:
+                res = self._focused_provider(timeout_s)
+                if not isinstance(res, dict):
+                    return None
+                return {
+                    "name": str(res.get("name", "")),
+                    "control_type": str(res.get("control_type", "")),
+                    "x": int(res.get("x", 0)),
+                    "y": int(res.get("y", 0)),
+                }
+            except Exception:
+                return None
+
+        if os.name != "nt" or _ole32 is None:
+            return None
+
+        deadline = time.monotonic() + max(0.03, float(timeout_s))
+        screen_w, screen_h = _get_primary_screen_size(self._screen_size)
+
+        try:
+            with _COMInitGuard():
+                p_uia, p_cache = _create_uia_and_cache()
+                if not p_uia:
+                    return None
+                p_elem = ctypes.c_void_p()
+                try:
+                    if time.monotonic() >= deadline:
+                        return None
+                    vt_uia = _vtable(p_uia)
+                    use_cache = bool(p_cache and p_cache.value)
+                    if use_cache:
+                        # IUIAutomation::GetFocusedElementBuildCache is slot 12
+                        hr = _PROTO_FOCUSED_CACHE(vt_uia[12])(p_uia, p_cache, ctypes.byref(p_elem))
+                        if hr < 0 or not p_elem.value:
+                            use_cache = False
+                            p_elem = ctypes.c_void_p()
+                            hr = _PROTO_OUT_PTR(vt_uia[8])(p_uia, ctypes.byref(p_elem))
+                    else:
+                        # IUIAutomation::GetFocusedElement is slot 8
+                        hr = _PROTO_OUT_PTR(vt_uia[8])(p_uia, ctypes.byref(p_elem))
+                    if hr < 0 or not p_elem.value:
+                        return None
+
+                    name, ct_name, auto_id, rect, _offscreen, enabled, _focusable = _extract_element_fields(
+                        p_elem, cached=use_cache
+                    )
+                    label = name or auto_id
+                    box = _rect_to_norm_box(rect, screen_w, screen_h) if rect is not None else None
+                    if not label and box is None and not enabled:
+                        return None
+                    nx, ny = (box[0], box[1]) if box is not None else (0, 0)
+                    return {
+                        "name": label,
+                        "control_type": ct_name,
+                        "x": nx,
+                        "y": ny,
+                    }
+                finally:
+                    _com_release(p_elem)
+                    _com_release(p_cache)
+                    _com_release(p_uia)
+        except Exception:
+            return None
+
+
+# Module-level convenience helpers
+_DEFAULT_INSPECTOR = UIAutomationInspector()
+
+
+def find_ui_elements(
+    query: str = "",
+    control_type: str = "",
+    limit: int = 25,
+    timeout_s: float = 0.45,
+) -> List[Dict[str, Any]]:
+    return _DEFAULT_INSPECTOR.find_ui_elements(query=query, control_type=control_type, limit=limit, timeout_s=timeout_s)
+
+
+def resolve_element(
+    query: str,
+    control_type: str = "",
+    timeout_s: float = 0.45,
+) -> Optional[Dict[str, Any]]:
+    return _DEFAULT_INSPECTOR.resolve_element(query=query, control_type=control_type, timeout_s=timeout_s)
+
+
+def get_focused_element(timeout_s: float = 0.15) -> Optional[Dict[str, Any]]:
+    return _DEFAULT_INSPECTOR.get_focused_element(timeout_s=timeout_s)

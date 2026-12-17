@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 import webbrowser
@@ -249,7 +248,7 @@ class WindowsController:
             raise SafetyViolation(f"Unsupported mouse button: {button!r}")
         count = max(1, min(3, int(clicks)))
         px, py = self.move(nx, ny)
-        self.safety.sleep_interruptible(0.03)
+        self.safety.sleep_interruptible(0.01)
 
         down_flag, up_flag = {
             "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -264,7 +263,7 @@ class WindowsController:
                 INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
             ])
             if idx + 1 < count:
-                self.safety.sleep_interruptible(0.06)
+                self.safety.sleep_interruptible(0.035)
         return px, py
 
     def double_click(self, nx: float, ny: float) -> Tuple[int, int]:
@@ -273,7 +272,7 @@ class WindowsController:
     def right_click(self, nx: float, ny: float) -> Tuple[int, int]:
         return self.click(nx, ny, button="right", clicks=1)
 
-    def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, steps: int = 12) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, steps: int = 8) -> Tuple[Tuple[int, int], Tuple[int, int]]:
         nx1 = self.safety.validate_norm_coord(nx1, "x1")
         ny1 = self.safety.validate_norm_coord(ny1, "y1")
         nx2 = self.safety.validate_norm_coord(nx2, "x2")
@@ -283,7 +282,7 @@ class WindowsController:
         x2, y2 = norm_to_pixel(nx2, ny2, w, h)
 
         self._move_pixel(x1, y1)
-        self.safety.sleep_interruptible(0.04)
+        self.safety.sleep_interruptible(0.02)
         self._send_inputs([
             INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTDOWN, time=0, dwExtraInfo=0))
         ])
@@ -294,7 +293,7 @@ class WindowsController:
                 ix = int(round(x1 + (x2 - x1) * (i / n_steps)))
                 iy = int(round(y1 + (y2 - y1) * (i / n_steps)))
                 self._move_pixel(ix, iy)
-                self.safety.sleep_interruptible(0.015)
+                self.safety.sleep_interruptible(0.008)
         finally:
             self._send_inputs([
                 INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=MOUSEEVENTF_LEFTUP, time=0, dwExtraInfo=0))
@@ -340,17 +339,16 @@ class WindowsController:
                 continue
             batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)))
             batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)))
-            if len(batch) >= 32:
+            if len(batch) >= 64:
                 self.safety.check()
                 self._send_inputs(batch)
                 batch.clear()
-                time.sleep(0.004)
         if batch:
             self.safety.check()
             self._send_inputs(batch)
 
         if press_enter:
-            self.safety.sleep_interruptible(0.03)
+            self.safety.sleep_interruptible(0.015)
             self.press_key("enter")
         return len(text)
 
@@ -390,7 +388,7 @@ class WindowsController:
         ]
         self._send_inputs(downs)
         try:
-            self.safety.sleep_interruptible(0.04)
+            self.safety.sleep_interruptible(0.02)
         finally:
             self._send_inputs(ups)
         return normalized

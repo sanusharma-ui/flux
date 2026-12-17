@@ -136,9 +136,13 @@
           <button type="button" class="tool-btn" id="btnCopyLog" title="Copy full timestamped log to clipboard">
             Copy Log
           </button>
+          <button type="button" class="tool-btn tool-btn--amber" id="btnDownloadPdf" title="Export full diagnostic &amp; activity report as PDF">
+            Download PDF
+          </button>
           <button type="button" class="tool-btn tool-btn--danger" id="btnClearLog" title="Clear monitor ring buffer and feed">
             Clear
           </button>
+          <span class="export-status is-hidden" id="pdfExportStatus" role="status" aria-live="polite"></span>
         </div>
       </section>
 

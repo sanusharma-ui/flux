@@ -16,6 +16,58 @@ PURE_CHAT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Unmistakable desktop / screen-control requests in English & Hinglish (0ms fast-path, skips router LLM round-trip).
+_PC_APP_TARGETS = (
+    r"(?:notepad|chrome|google\s+chrome|microsoft\s+edge|ms\s+edge|firefox|youtube|whatsapp|"
+    r"calculator|calc|vs\s*code|vscode|spotify|file\s+explorer|explorer|settings|gmail|outlook|"
+    r"telegram|discord|ms\s+paint|cmd|terminal|powershell|task\s+manager|"
+    r"microsoft\s+word|ms\s+word|excel|powerpoint|instagram|github|netflix)"
+)
+_PC_ACTION_VERBS = (
+    r"(?:open(?!\s+source\b)|launch|start(?!\s+(?:of|with|by)\b)|close(?!\s+to\b)|quit|exit|"
+    r"minimize|maximize|focus|switch|click|double[\s-]?click|right[\s-]?click|"
+    r"dabao|daba\s+do|scroll|type(?!\s+of\b)|likh\w*|search|play|highlight|drag|press|"
+    r"send|bhej\w*|khol\w*|chala\w*|band\s+kar\w*)"
+)
+_NON_ACTION_QUESTION_GUARD = (
+    r"^(?!(?:(?:hey\s+)?flux[,:\s]+)?(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:what(?:'s|\s+(?:is|are|was|were))\b|how\s+(?:does|do|to|is|are|can\s+i)\b|"
+    r"why\b|who\b|when\s+(?:did|was)\b|where\s+(?:is|are)\b|"
+    r"explain\b|define\b|describe\b|tell\s+me\s+about\b|difference\s+between\b|meaning\s+of\b))"
+    r"(?!.*\b(?:kya\s+hai|kya\s+hota\s+hai|kya\s+hoti\s+hai|kya\s+hote\s+hain|"
+    r"kaise\s+kaam\s+karta\s+hai|ka\s+matlab)\b)"
+)
+OBVIOUS_PC_CONTROL_RE = re.compile(
+    r"(?:"
+    # 1. Explicit screen inspection / screenshot requests (always PC-control even when phrased as a question)
+    r"\b(?:screen\s+(?:par|pe|mein|me)|(?:on|at)\s+(?:my\s+|the\s+)?screen|"
+    r"what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|mer[ei]\s+screen|"
+    r"take\s+(?:a\s+)?screenshot|screenshot\s+(?:lo|lelo|le\s+lo))\b"
+    r"|"
+    # 2-4. Desktop / UI actions (guarded against general knowledge / explanation questions)
+    rf"{_NON_ACTION_QUESTION_GUARD}(?:"
+    # 2. Imperative English desktop / UI actions at the start of the command
+    r"(?:(?:hey\s+)?flux[,:\s]+)?(?:please\s+|pls\s+|kindly\s+|can\s+you\s+|could\s+you\s+)?"
+    r"(?:open(?!\s+source\b)|launch|start(?!\s+(?:of|with|by)\b)|close(?!\s+to\b)|quit|exit|"
+    r"minimize|maximize|focus|switch(?!\s+(?:statement|case)\b)\s+to|"
+    r"click(?:\s+on)?|double[\s-]?click|right[\s-]?click|scroll(?:\s+(?:up|down|left|right))?|"
+    r"type(?!\s+of\b)|press(?!\s+release\b)|drag|highlight|search|play(?!\s+(?:a\s+role|with\s+words)\b)|"
+    r"go\s+to|navigate\s+to|visit|mute|unmute)\b"
+    r"|"
+    # 3. Unmistakable Hinglish / Hindi desktop action verbs
+    r".*\b(?:kholo|khol\s+do|khol\s+de|khol\s+kar|kholke|chalao|chala\s+do|chala\s+de|"
+    r"band\s+karo|band\s+kar\s+do|band\s+kar\s+de|dabao|daba\s+do|"
+    r"likh\s+do|likho|(?:scroll|type|click|search|play|highlight|switch|focus)\s+karo)\b"
+    r"|"
+    # 4. Known Windows app / web target paired with an action verb in either order
+    rf".*\b{_PC_ACTION_VERBS}\b.*\b{_PC_APP_TARGETS}\b"
+    r"|"
+    rf".*\b{_PC_APP_TARGETS}\b.*\b{_PC_ACTION_VERBS}\b"
+    r")"
+    r")",
+    re.IGNORECASE,
+)
+
 ROUTER_SYSTEM_PROMPT = """You are a strict intent router for FLUX, a Windows PC-control AI assistant.
 Understand the user's message in ANY language (English, Hindi, Hinglish, Marathi, etc.).
 Decide whether fulfilling the request requires seeing the user's screen OR controlling/interacting with their Windows PC.
@@ -59,6 +111,8 @@ class HybridRouter:
             return "chat"
         if PURE_CHAT_RE.fullmatch(clean):
             return "chat"
+        if OBVIOUS_PC_CONTROL_RE.search(clean):
+            return "pc_control"
 
         prompt = f"User message: {json.dumps(clean, ensure_ascii=False)}"
 

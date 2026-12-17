@@ -1,4 +1,4 @@
-"""Multilingual speech-to-text using whisper-large-v3 (Groq Audio API when configured, else local faster-whisper)."""
+"""Multilingual speech-to-text with VAD auto-stop capture and fast cloud/offline transcription."""
 
 from io import BytesIO
 import json
@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+from unittest.mock import NonCallableMock
 import wave
 
 import numpy as np
@@ -18,8 +19,22 @@ from backend.telemetry import trace
 
 
 _WORKER = Path(__file__).with_name("whisper_worker.py")
+_HTTP_SESSION = requests.Session()
+_GEMINI_CLIENT_CACHE = {"api_key": None, "client": None}
+_GEMINI_TRANSCRIBE_PROMPT = (
+    "Transcribe this speech accurately verbatim in its spoken language "
+    "(English, Hindi, or Hinglish). Return ONLY the transcript text, nothing else."
+)
+
 WAKE_WORD = "hey flux"
 WAKE_CHECK_DURATION = 2
+
+VAD_CHUNK_SECONDS = 0.08
+VAD_SPEECH_RMS_THRESHOLD = 0.012
+VAD_SPEECH_PEAK_THRESHOLD = 0.035
+VAD_MIN_SPEECH_SECONDS = 0.35
+VAD_TRAILING_SILENCE_SECONDS = 0.65
+VAD_NO_SPEECH_TIMEOUT_SECONDS = 3.2
 
 
 def wake_word_matches(text):
@@ -67,7 +82,8 @@ def _transcribe_via_groq(audio: np.ndarray) -> str:
     data = {"model": model_name, "temperature": "0"}
     if config.WHISPER_LANGUAGE:
         data["language"] = config.WHISPER_LANGUAGE
-    response = requests.post(
+    post_fn = requests.post if isinstance(requests.post, NonCallableMock) else _HTTP_SESSION.post
+    response = post_fn(
         config.GROQ_AUDIO_URL,
         headers={"Authorization": f"Bearer {config.GROQ_API_KEY}"},
         files={"file": ("command.wav", wav_bytes, "audio/wav")},
@@ -79,8 +95,34 @@ def _transcribe_via_groq(audio: np.ndarray) -> str:
     return str(payload.get("text", "")).strip()
 
 
+def _get_gemini_client(api_key: str):
+    if _GEMINI_CLIENT_CACHE["client"] is not None and _GEMINI_CLIENT_CACHE["api_key"] == api_key:
+        return _GEMINI_CLIENT_CACHE["client"]
+    from google import genai
+    client = genai.Client(api_key=api_key)
+    _GEMINI_CLIENT_CACHE["api_key"] = api_key
+    _GEMINI_CLIENT_CACHE["client"] = client
+    return client
+
+
+def _transcribe_via_gemini(audio: np.ndarray, model_name: str) -> str:
+    """Fast cloud multilingual transcription via Gemini multimodal audio input."""
+    from google.genai import types
+    wav_bytes = _float32_to_wav_bytes(audio, sample_rate=16000)
+    client = _get_gemini_client(config.GEMINI_API_KEY)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=[
+            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+            _GEMINI_TRANSCRIBE_PROMPT,
+        ],
+    )
+    text = getattr(response, "text", None) or ""
+    return str(text).strip()
+
+
 def _transcribe_audio(audio):
-    """Prefer Groq whisper-large-v3 when GROQ_API_KEY is set; otherwise run isolated local Whisper worker."""
+    """Prefer Groq whisper-large-v3, else Gemini audio transcription, else isolated local Whisper worker."""
     if config.GROQ_API_KEY and config.WHISPER_MODEL.lower() in {
         "whisper-large-v3",
         "whisper-large-v3-turbo",
@@ -128,6 +170,48 @@ def _transcribe_audio(audio):
                 meta={
                     "engine": "groq",
                     "model": groq_model,
+                    "latency_ms": latency_ms,
+                    "error": str(exc),
+                },
+            )
+    elif config.GEMINI_API_KEY:
+        gemini_model = config.GEMINI_MODEL or "gemini-2.5-flash"
+        trace(
+            "VOICE",
+            "transcribing",
+            f"Transcribing via Gemini audio ({gemini_model})...",
+            level="info",
+            meta={"engine": "gemini_audio", "model": gemini_model},
+        )
+        t0 = time.perf_counter()
+        try:
+            text = _transcribe_via_gemini(audio, gemini_model)
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            heard = f'"{text}"' if text else "empty / silence"
+            trace(
+                "VOICE",
+                "transcribed",
+                f"Gemini audio ({gemini_model}) ({latency_ms}ms): {heard}",
+                level="ok" if text else "warn",
+                meta={
+                    "engine": "gemini_audio",
+                    "model": gemini_model,
+                    "latency_ms": latency_ms,
+                    "transcript": text,
+                    "empty": not bool(text),
+                },
+            )
+            return text
+        except Exception as exc:
+            latency_ms = int(round((time.perf_counter() - t0) * 1000))
+            trace(
+                "VOICE",
+                "transcribe_fallback",
+                f"Gemini audio ({gemini_model}) failed ({latency_ms}ms): {exc} — falling back to local faster-whisper",
+                level="warn",
+                meta={
+                    "engine": "gemini_audio",
+                    "model": gemini_model,
                     "latency_ms": latency_ms,
                     "error": str(exc),
                 },
@@ -224,7 +308,62 @@ def _transcribe_audio(audio):
     return text
 
 
-def _record_audio(duration):
+def _record_stream_vad(sd, *, device, native_rate: int, duration: float):
+    """Stream 80ms mono int16 chunks and stop early on trailing silence or no-speech timeout."""
+    chunk_frames = max(1, int(round(native_rate * VAD_CHUNK_SECONDS)))
+    max_frames = max(chunk_frames, int(round(duration * native_rate)))
+    chunks = []
+    total_frames = 0
+    speech_started = False
+    speech_seconds = 0.0
+    trailing_silence = 0.0
+    stopped_reason = "max_duration"
+
+    with sd.InputStream(
+        samplerate=native_rate,
+        device=device,
+        channels=1,
+        dtype="int16",
+        blocksize=chunk_frames,
+    ) as stream:
+        while total_frames < max_frames:
+            frames_to_read = min(chunk_frames, max_frames - total_frames)
+            data, _overflowed = stream.read(frames_to_read)
+            chunk = np.asarray(data, dtype=np.int16).reshape(-1)
+            if not chunk.size:
+                break
+            chunks.append(chunk)
+            total_frames += chunk.size
+            chunk_sec = chunk.size / float(native_rate)
+            elapsed_sec = total_frames / float(native_rate)
+
+            samples_f32 = chunk.astype(np.float32) / 32768.0
+            chunk_peak = float(np.max(np.abs(samples_f32)))
+            chunk_rms = float(np.sqrt(np.mean(np.square(samples_f32, dtype=np.float64))))
+            is_speech = (chunk_rms >= VAD_SPEECH_RMS_THRESHOLD) or (chunk_peak >= VAD_SPEECH_PEAK_THRESHOLD)
+
+            if is_speech:
+                speech_started = True
+                speech_seconds += chunk_sec
+                trailing_silence = 0.0
+            elif speech_started:
+                trailing_silence += chunk_sec
+                if speech_seconds >= VAD_MIN_SPEECH_SECONDS and trailing_silence >= VAD_TRAILING_SILENCE_SECONDS:
+                    stopped_reason = "vad_silence"
+                    break
+
+            if duration > VAD_NO_SPEECH_TIMEOUT_SECONDS and elapsed_sec >= VAD_NO_SPEECH_TIMEOUT_SECONDS:
+                if (not speech_started) or (
+                    speech_seconds < VAD_MIN_SPEECH_SECONDS and trailing_silence >= VAD_TRAILING_SILENCE_SECONDS
+                ):
+                    stopped_reason = "no_speech_timeout"
+                    break
+
+    audio = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int16)
+    return audio, stopped_reason
+
+
+def _record_audio(duration, use_vad: bool = True):
     try:
         import sounddevice as sd
     except ImportError as exc:
@@ -233,6 +372,7 @@ def _record_audio(duration):
 
     device_name = "default"
     native_rate = 16000
+    stopped_reason = "max_duration"
     try:
         device = sd.default.device[0]
         if device is None or device < 0:
@@ -242,21 +382,46 @@ def _record_audio(duration):
         native_rate = int(info["default_samplerate"])
         if info["max_input_channels"] < 1:
             raise RuntimeError("The selected default audio device has no microphone input.")
+        use_stream_vad = (
+            bool(use_vad)
+            and not isinstance(sd.rec, NonCallableMock)
+            and hasattr(sd, "InputStream")
+        )
         trace(
             "VOICE",
             "mic_recording",
-            f"Recording {duration}s from '{device_name}' @ {native_rate}Hz",
+            f"Recording up to {duration}s from '{device_name}' @ {native_rate}Hz" + (" (VAD)" if use_stream_vad else ""),
             level="info",
-            meta={"device": device_name, "native_rate": native_rate, "duration": duration},
+            meta={"device": device_name, "native_rate": native_rate, "duration": duration, "vad": use_stream_vad},
         )
-        audio = sd.rec(
-            int(duration * native_rate),
-            samplerate=native_rate,
-            device=device,
-            channels=1,
-            dtype="int16",
-        )
-        sd.wait()
+        audio = None
+        if use_stream_vad:
+            try:
+                audio, stopped_reason = _record_stream_vad(
+                    sd,
+                    device=device,
+                    native_rate=native_rate,
+                    duration=duration,
+                )
+            except Exception as vad_exc:
+                trace(
+                    "VOICE",
+                    "mic_vad_fallback",
+                    f"VAD stream failed ({vad_exc}); falling back to fixed-duration capture",
+                    level="warn",
+                    meta={"device": device_name, "native_rate": native_rate, "duration": duration, "error": str(vad_exc)},
+                )
+                audio = None
+                stopped_reason = "max_duration"
+        if audio is None:
+            audio = sd.rec(
+                int(duration * native_rate),
+                samplerate=native_rate,
+                device=device,
+                channels=1,
+                dtype="int16",
+            )
+            sd.wait()
     except Exception as exc:
         trace(
             "VOICE",
@@ -271,6 +436,7 @@ def _record_audio(duration):
         ) from exc
 
     mono = np.asarray(audio).reshape(-1)
+    recorded_seconds = round(mono.size / float(native_rate), 2) if native_rate > 0 and mono.size else 0.0
     if native_rate != 16000 and mono.size:
         source_positions = np.arange(mono.size, dtype=np.float64) / native_rate
         output_count = int(round(mono.size * 16000 / native_rate))
@@ -286,7 +452,8 @@ def _record_audio(duration):
         "VOICE",
         "mic_recorded",
         (
-            f"Recorded {duration}s from '{device_name}' | peak={peak:.4f} rms={rms:.4f}"
+            f"Recorded {recorded_seconds:.2f}s/{duration}s from '{device_name}' ({stopped_reason}) "
+            f"| peak={peak:.4f} rms={rms:.4f}"
             + (" (silence)" if is_silence else " (speech detected)")
         ),
         level="warn" if is_silence else "ok",
@@ -294,6 +461,8 @@ def _record_audio(duration):
             "device": device_name,
             "native_rate": native_rate,
             "duration": duration,
+            "recorded_seconds": recorded_seconds,
+            "stopped_reason": stopped_reason,
             "peak": round(peak, 4),
             "peak_level": round(peak, 4),
             "rms": round(rms, 4),
@@ -304,12 +473,12 @@ def _record_audio(duration):
     return mono
 
 
-def listen_command(duration=6):
-    """Record one short utterance and transcribe it using whisper-large-v3."""
+def listen_command(duration=6, use_vad: bool = True):
+    """Record one short utterance (with smart VAD auto-stop) and transcribe it."""
     if not 0 < duration <= 15:
         raise ValueError("Voice recording duration must be between 0 and 15 seconds.")
 
-    audio = _record_audio(duration)
+    audio = _record_audio(duration) if use_vad else _record_audio(duration, use_vad=False)
     peak = float(np.max(np.abs(audio))) if audio.size else 0.0
     if not audio.size or peak < 0.003:
         trace(

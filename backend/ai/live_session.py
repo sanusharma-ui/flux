@@ -19,19 +19,39 @@ from backend.os_control import (
 from backend.telemetry import trace
 
 
+_VISUAL_MUTATION_TOOLS = {
+    "click",
+    "double_click",
+    "right_click",
+    "click_element",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "scroll",
+    "open_app",
+    "open_url",
+    "focus_window",
+}
+
+
 LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 
 CORE RULES:
-1. MULTILINGUAL VOICE: Automatically understand and reply naturally in the user's spoken or typed language (English, Hindi, Hinglish, Marathi, or any of the 70+ languages supported by Gemini Live). Keep spoken responses warm, natural, and concise (1-2 short sentences unless explaining something detailed).
-2. COORDINATES: All screen coordinates (x, y) are normalized from 0 to 1000, where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner of the live desktop video stream. Aim accurately at the center of visible UI controls.
+1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1-2 short natural sentences unless explaining something detailed) and ignore faint background noise or unclear murmurs.
+2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
-   - ACTION MODE: When the user asks you to perform a task on the PC (e.g. open an app/website, click, type, scroll, switch windows, play media), call the OS tools (`open_app`, `open_url`, `focus_window`, `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey`, `list_windows`, `wait`). Prefer `open_app`, `open_url`, `focus_window`, and `hotkey` when faster and more reliable than clicking. Verify visually on subsequent screen frames before claiming completion.
+   - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
+   - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
+   - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
+   - HONEST VERIFICATION: After every visual action, a fresh verification frame is captured and sent immediately, and the tool result includes `screen_changed` (`true`/`false`) and `diff_score` (plus `focused_element` when available). NEVER claim an action succeeded (such as "searching now" or "results are loading") if `tool_result.screen_changed` is `false` or if you did not confirm the text/UI updated in the fresh verification frame — instead, immediately inspect with `find_ui_elements` or try a shortcut or grid-guided click to fix it.
    - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
 4. HARD SAFETY:
    - {safety_rule}
    - NEVER enter passwords, OTPs, banking PINs, or payment card details autonomously.
    - NEVER click empty corners like (0, 0) or type replies into the FLUX HUD itself — your spoken voice and transcript already reach the user automatically."""
+
+LIVE_SYSTEM_INSTRUCTION = LIVE_SYSTEM_PROMPT_TEMPLATE
 
 
 def _resample_pcm16(samples: np.ndarray, src_rate: int, dst_rate: int = 16000) -> bytes:
@@ -71,6 +91,12 @@ class GeminiLiveSession:
     VIDEO_FPS = 1.0
     VIDEO_KEEPALIVE_SEC = 4.0
     MAX_PLAYBACK_BUFFER_BYTES = OUTPUT_SAMPLE_RATE * 2 * 10  # 10s of 24kHz mono PCM16
+    _VISUAL_MUTATION_TOOLS = _VISUAL_MUTATION_TOOLS
+    _SPEAKER_ECHO_RMS_THRESHOLD = 0.032
+    _IDLE_NOISE_RMS_THRESHOLD = 0.0012
+    _SPEAKER_ECHO_TAIL_SEC = 0.45
+    _POST_ACTION_SETTLE_APP_SEC = 0.75
+    _POST_ACTION_SETTLE_INPUT_SEC = 0.22
 
     def __init__(
         self,
@@ -118,6 +144,7 @@ class GeminiLiveSession:
         self._async_stop: Optional[asyncio.Event] = None
         self._send_lock: Optional[asyncio.Lock] = None
         self._tool_lock: Optional[asyncio.Lock] = None
+        self._capture_lock: Optional[asyncio.Lock] = None
         self._active = False
         self._muted = False
         self._sent_mute_end = False
@@ -136,6 +163,10 @@ class GeminiLiveSession:
         self._video_frames_sent = 0
         self._audio_chunks_in = 0
         self._audio_chunks_out = 0
+        self._last_frame_ts: float = 0.0
+        self._speaker_active_until: float = 0.0
+        self._visual_action_in_progress: bool = False
+        self._echo_chunks_suppressed: int = 0
 
     @property
     def is_active(self) -> bool:
@@ -258,6 +289,10 @@ class GeminiLiveSession:
                 self._video_frames_sent = 0
                 self._audio_chunks_in = 0
                 self._audio_chunks_out = 0
+                self._last_frame_ts = 0.0
+                self._speaker_active_until = 0.0
+                self._visual_action_in_progress = False
+                self._echo_chunks_suppressed = 0
                 with self._playback_lock:
                     self._playback_buffer.clear()
                 self._thread = threading.Thread(
@@ -290,6 +325,7 @@ class GeminiLiveSession:
             self._stop_event.set()
             self._active = False
             self._muted = False
+            self._speaker_active_until = 0.0
             self._pending_texts.clear()
             loop = self._loop
             async_stop = self._async_stop
@@ -382,8 +418,41 @@ class GeminiLiveSession:
             except asyncio.QueueEmpty:
                 break
 
+    @staticmethod
+    def _pcm16_rms(pcm_bytes: bytes) -> float:
+        """Compute normalized RMS amplitude [0.0..1.0] for little-endian int16 PCM bytes."""
+        if not pcm_bytes:
+            return 0.0
+        even_len = len(pcm_bytes) - (len(pcm_bytes) % 2)
+        if even_len <= 0:
+            return 0.0
+        samples = np.frombuffer(pcm_bytes[:even_len], dtype="<i2").astype(np.float32) / 32768.0
+        if samples.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(np.square(samples))))
+
+    def _mark_speaker_active(self, now: Optional[float] = None) -> None:
+        ts = time.monotonic() if now is None else float(now)
+        target = ts + self._SPEAKER_ECHO_TAIL_SEC
+        if target > self._speaker_active_until:
+            self._speaker_active_until = target
+
+    def _should_send_mic_chunk(self, pcm_bytes: bytes, now: Optional[float] = None) -> bool:
+        """Echo-guard: suppress low-RMS mic frames while speaker audio is active, allowing loud barge-in.
+
+        When the speaker is silent (now >= _speaker_active_until), always send audio normally so
+        Gemini Live's server-side VAD receives quiet trailing frames to detect end-of-turn cleanly.
+        """
+        if not pcm_bytes:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        if ts < self._speaker_active_until:
+            return self._pcm16_rms(pcm_bytes) >= self._SPEAKER_ECHO_RMS_THRESHOLD
+        return True
+
     def _clear_speaker_queue(self) -> None:
         """Immediately flush both the playback buffer and async speaker queue."""
+        self._speaker_active_until = 0.0
         with self._playback_lock:
             self._playback_buffer.clear()
 
@@ -418,6 +487,7 @@ class GeminiLiveSession:
         else:
             return
         if chunk:
+            self._mark_speaker_active()
             _put_drop_oldest(self._speaker_queue, chunk)
             self._audio_chunks_out += 1
             if self._audio_chunks_out == 1 or self._audio_chunks_out % 15 == 0:
@@ -492,6 +562,48 @@ class GeminiLiveSession:
         else:
             await session.send_tool_response(function_responses=function_responses)
 
+    def _post_action_settle_delay(self, tool_name: str) -> float:
+        if tool_name in {"open_app", "open_url"}:
+            return self._POST_ACTION_SETTLE_APP_SEC
+        if tool_name in _VISUAL_MUTATION_TOOLS:
+            return self._POST_ACTION_SETTLE_INPUT_SEC
+        return 0.0
+
+    def _is_stopped_or_aborted(self) -> bool:
+        if self._stop_event.is_set() or self.safety.is_aborted:
+            return True
+        if self._async_stop is not None and self._async_stop.is_set():
+            return True
+        return False
+
+    async def _sleep_interruptible_async(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, waking early on stop or safety abort. Returns False if interrupted."""
+        if seconds <= 0:
+            return not self._is_stopped_or_aborted()
+        deadline = time.monotonic() + float(seconds)
+        while True:
+            if self._is_stopped_or_aborted():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            step = min(0.05, remaining)
+            if self._async_stop is not None:
+                try:
+                    await asyncio.wait_for(self._async_stop.wait(), timeout=step)
+                    return False
+                except asyncio.TimeoutError:
+                    continue
+            else:
+                await asyncio.sleep(step)
+
+    async def _capture_screen_frame(self) -> Any:
+        lock = self._capture_lock
+        if lock is not None:
+            async with lock:
+                return await asyncio.to_thread(self.screen.capture, draw_grid=True)
+        return await asyncio.to_thread(self.screen.capture, draw_grid=True)
+
     async def _video_stream_loop(self, session: Any) -> None:
         """Stream ~1 FPS primary desktop JPEG frames on visual change or 4s keepalive."""
         if not self.video_enabled:
@@ -504,23 +616,29 @@ class GeminiLiveSession:
         except Exception:
             pass
 
-        last_sent_at = 0.0
+        self._last_frame_ts = 0.0
         while self._async_stop is not None and not self._async_stop.is_set() and not self.safety.is_aborted:
             started = time.monotonic()
+            if self._visual_action_in_progress:
+                try:
+                    await asyncio.wait_for(self._async_stop.wait(), timeout=0.05)
+                    break
+                except asyncio.TimeoutError:
+                    continue
             try:
-                frame = await asyncio.to_thread(self.screen.capture)
+                frame = await self._capture_screen_frame()
                 now = time.monotonic()
                 should_send = (
-                    last_sent_at == 0.0
+                    self._last_frame_ts == 0.0
                     or bool(frame.changed)
-                    or (now - last_sent_at) >= self.video_keepalive
+                    or (now - self._last_frame_ts) >= self.video_keepalive
                 )
                 if should_send and frame.jpeg_bytes and not self._async_stop.is_set():
                     await self._send_realtime(
                         session,
                         video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
                     )
-                    last_sent_at = now
+                    self._last_frame_ts = time.monotonic()
                     self._video_frames_sent += 1
                     kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
                     if self._video_frames_sent == 1 or self._video_frames_sent % 5 == 0:
@@ -647,6 +765,18 @@ class GeminiLiveSession:
                 if self.is_muted or self._async_stop.is_set():
                     continue
 
+                if not self._should_send_mic_chunk(chunk):
+                    self._echo_chunks_suppressed += 1
+                    if self._echo_chunks_suppressed == 1 or self._echo_chunks_suppressed % 25 == 0:
+                        trace(
+                            "LIVE",
+                            "echo_guard",
+                            f"Echo-guard suppressed {self._echo_chunks_suppressed} low-RMS mic chunk(s) during speaker playback",
+                            level="info",
+                            meta={"suppressed": self._echo_chunks_suppressed},
+                        )
+                    continue
+
                 await self._send_realtime(
                     session,
                     audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
@@ -696,16 +826,21 @@ class GeminiLiveSession:
 
         def _output_callback(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
             needed_bytes = frames * 2
+            wrote_audio = False
             with self._playback_lock:
                 available = len(self._playback_buffer)
                 if available >= needed_bytes:
                     raw = bytes(self._playback_buffer[:needed_bytes])
                     del self._playback_buffer[:needed_bytes]
+                    wrote_audio = True
                 elif available > 0:
                     raw = bytes(self._playback_buffer) + (b"\x00" * (needed_bytes - available))
                     self._playback_buffer.clear()
+                    wrote_audio = True
                 else:
                     raw = b"\x00" * needed_bytes
+            if wrote_audio:
+                self._mark_speaker_active()
             outdata[:, 0] = np.frombuffer(raw, dtype="<i2")
 
         stream = None
@@ -749,6 +884,7 @@ class GeminiLiveSession:
                     if excess > 0:
                         excess += excess % 2
                         del self._playback_buffer[:excess]
+                self._mark_speaker_active()
         except asyncio.CancelledError:
             raise
         finally:
@@ -796,54 +932,104 @@ class GeminiLiveSession:
                     level="info",
                     meta={"tool": name, "call_id": str(call_id or "")},
                 )
+                is_visual_mutation = name in _VISUAL_MUTATION_TOOLS
+                if is_visual_mutation:
+                    self._visual_action_in_progress = True
                 try:
-                    result = await asyncio.to_thread(self.os_executor.execute, name, args)
-                except AbortRequested as exc:
-                    self._emit_error(str(exc))
-                    if self._async_stop is not None:
-                        self._async_stop.set()
-                    return
-                except Exception as exc:
-                    result = {"ok": False, "action": name, "error": str(exc)}
+                    try:
+                        result = await asyncio.to_thread(self.os_executor.execute, name, args)
+                    except AbortRequested as exc:
+                        self._emit_error(str(exc))
+                        if self._async_stop is not None:
+                            self._async_stop.set()
+                        return
+                    except Exception as exc:
+                        result = {"ok": False, "action": name, "error": str(exc)}
 
-                if isinstance(result, dict):
-                    if result.get("ok"):
-                        summary = str(result.get("detail") or f"{name} succeeded")
-                        if name == "list_windows":
-                            summary = f"Listed {len(result.get('windows', []))} windows"
+                    if isinstance(result, dict):
+                        result = dict(result)
+                        if result.get("ok"):
+                            summary = str(result.get("detail") or f"{name} succeeded")
+                            if name == "list_windows":
+                                summary = f"Listed {len(result.get('windows', []))} windows"
+                            trace(
+                                "LIVE",
+                                "tool_result",
+                                f"{name}: {summary}",
+                                level="ok",
+                                meta={"tool": name, "ok": True},
+                            )
+                            self._emit_step(summary)
+                        else:
+                            err_txt = str(result.get("error", "unknown error"))
+                            trace(
+                                "LIVE",
+                                "tool_result",
+                                f"{name} failed: {err_txt}",
+                                level="error",
+                                meta={"tool": name, "ok": False},
+                            )
+                            self._emit_step(f"{name} failed: {err_txt}")
+                    else:
+                        result = {"ok": True, "result": str(result)}
                         trace(
                             "LIVE",
                             "tool_result",
-                            f"{name}: {summary}",
+                            f"{name}: {result['result'][:140]}",
                             level="ok",
                             meta={"tool": name, "ok": True},
                         )
-                        self._emit_step(summary)
-                    else:
-                        err_txt = str(result.get("error", "unknown error"))
-                        trace(
-                            "LIVE",
-                            "tool_result",
-                            f"{name} failed: {err_txt}",
-                            level="error",
-                            meta={"tool": name, "ok": False},
-                        )
-                        self._emit_step(f"{name} failed: {err_txt}")
-                else:
-                    result = {"ok": True, "result": str(result)}
-                    trace(
-                        "LIVE",
-                        "tool_result",
-                        f"{name}: {result['result'][:140]}",
-                        level="ok",
-                        meta={"tool": name, "ok": True},
-                    )
 
-                if call_id is not None and str(call_id) in self._cancelled_tool_ids:
-                    self._cancelled_tool_ids.discard(str(call_id))
-                    continue
+                    if call_id is not None and str(call_id) in self._cancelled_tool_ids:
+                        self._cancelled_tool_ids.discard(str(call_id))
+                        continue
 
-                if self._async_stop is not None and self._async_stop.is_set():
+                    if self._is_stopped_or_aborted():
+                        return
+
+                    if is_visual_mutation and result.get("ok"):
+                        delay = self._post_action_settle_delay(name)
+                        completed_wait = await self._sleep_interruptible_async(delay)
+                        if not completed_wait:
+                            return
+                        if call_id is not None and str(call_id) in self._cancelled_tool_ids:
+                            self._cancelled_tool_ids.discard(str(call_id))
+                            continue
+                        try:
+                            frame = await self._capture_screen_frame()
+                            changed = bool(frame.changed)
+                            diff_score = round(float(frame.diff_score), 4)
+                            if frame.jpeg_bytes and not self._is_stopped_or_aborted():
+                                await self._send_realtime(
+                                    session,
+                                    video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
+                                )
+                                self._last_frame_ts = time.monotonic()
+                                self._video_frames_sent += 1
+                                trace(
+                                    "LIVE",
+                                    "post_action_frame",
+                                    f"Post-action frame for {name} (changed={changed}, diff={diff_score})",
+                                    level="ok" if changed else "warn",
+                                    meta={
+                                        "tool": name,
+                                        "changed": changed,
+                                        "diff_score": diff_score,
+                                        "frames_sent": self._video_frames_sent,
+                                    },
+                                )
+                            result["screen_changed"] = changed
+                            result["diff_score"] = diff_score
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            # Never let a screen-capture error break tool response delivery.
+                            pass
+                finally:
+                    if is_visual_mutation:
+                        self._visual_action_in_progress = False
+
+                if self._is_stopped_or_aborted():
                     return
 
                 fn_response = types.FunctionResponse(
@@ -880,6 +1066,7 @@ class GeminiLiveSession:
                     if content is not None:
                         if getattr(content, "interrupted", None) is True:
                             self._interruption_count += 1
+                            self._speaker_active_until = 0.0
                             trace(
                                 "LIVE",
                                 "interrupted",
@@ -949,6 +1136,7 @@ class GeminiLiveSession:
         self._async_stop = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._tool_lock = asyncio.Lock()
+        self._capture_lock = asyncio.Lock()
         self._speaker_queue = asyncio.Queue(maxsize=256)
         self._mic_queue = asyncio.Queue(maxsize=64)
 

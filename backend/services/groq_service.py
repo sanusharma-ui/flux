@@ -38,6 +38,7 @@ class GroqService:
         self.api_key = api_key if api_key is not None else config.GROQ_API_KEY
         self.model = model or config.GROQ_MODEL
         self.endpoint = (endpoint or config.GROQ_API_URL).rstrip("/")
+        self._session = requests.Session()
 
     def ask(self, prompt: str, system_prompt: Optional[str] = None) -> str:
         if not self.api_key:
@@ -47,7 +48,7 @@ class GroqService:
             {"role": "user", "content": prompt},
         ]
         try:
-            response = requests.post(
+            response = self._session.post(
                 self.endpoint,
                 json={
                     "model": self.model,

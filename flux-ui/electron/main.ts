@@ -13,6 +13,7 @@ import type {
   TraceEvent,
   TraceLevel,
 } from "../src/shared/types";
+import { exportDiagnosticPdfReport } from "./pdfReport";
 import { PythonBridge } from "./pythonBridge";
 import { SettingsStore } from "./settingsStore";
 import { FluxTray } from "./tray";
@@ -183,6 +184,32 @@ function setPausedState(nextPaused: boolean): void {
   syncAll();
 }
 
+function requestBackendConfig(timeoutMs = 3000): Promise<BackendConfig | null> {
+  if (!connected || !backend) return Promise.resolve(cachedBackendConfig);
+  return new Promise<BackendConfig | null>((resolve) => {
+    let settled = false;
+    const done = (cfg: BackendConfig | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(cfg);
+    };
+    const removeResolver = () => {
+      const idx = pendingConfigResolvers.indexOf(done);
+      if (idx >= 0) pendingConfigResolvers.splice(idx, 1);
+    };
+    const timer = setTimeout(() => {
+      removeResolver();
+      done(cachedBackendConfig);
+    }, timeoutMs);
+    pendingConfigResolvers.push(done);
+    if (!backend.send({ type: "get_config" })) {
+      removeResolver();
+      done(cachedBackendConfig);
+    }
+  });
+}
+
 function registerIpc(): void {
   ipcMain.handle("flux:get-snapshot", () => buildSnapshot());
 
@@ -194,6 +221,36 @@ function registerIpc(): void {
 
   ipcMain.handle("flux:monitor-clear-history", () => {
     traceHistory = [];
+  });
+
+  ipcMain.handle("flux:monitor-export-pdf", async () => {
+    if (!cachedBackendConfig && connected) {
+      await requestBackendConfig(1200);
+    }
+    const exportedTraces = traceHistory.slice();
+    const result = await exportDiagnosticPdfReport({
+      parentWindow: windows?.monitor && !windows.monitor.isDestroyed() ? windows.monitor : null,
+      traces: exportedTraces,
+      snapshot: buildSnapshot(),
+      backendConfig: cachedBackendConfig,
+    });
+    if (result.ok && result.path) {
+      pushTrace({
+        category: "IPC",
+        level: "ok",
+        stage: "monitor:export_pdf",
+        detail: `Exported diagnostic PDF report to ${result.path}`,
+        meta: { path: result.path, events: exportedTraces.length },
+      });
+    } else if (result.error) {
+      pushTrace({
+        category: "IPC",
+        level: "error",
+        stage: "monitor:export_pdf",
+        detail: `Diagnostic PDF report export failed: ${result.error}`,
+      });
+    }
+    return result;
   });
 
   ipcMain.handle("flux:send-chat", (_event, rawText: unknown) => {
@@ -318,20 +375,7 @@ function registerIpc(): void {
     syncAll();
   });
 
-  ipcMain.handle("flux:get-backend-config", () => {
-    if (!connected) return cachedBackendConfig;
-    return new Promise<BackendConfig | null>((resolve) => {
-      const timer = setTimeout(() => resolve(cachedBackendConfig), 3000);
-      pendingConfigResolvers.push((cfg) => {
-        clearTimeout(timer);
-        resolve(cfg);
-      });
-      if (!backend.send({ type: "get_config" })) {
-        clearTimeout(timer);
-        resolve(cachedBackendConfig);
-      }
-    });
-  });
+  ipcMain.handle("flux:get-backend-config", () => requestBackendConfig(3000));
 
   ipcMain.handle("flux:save-backend-config", (_event, values: unknown) => {
     if (!connected || !values || typeof values !== "object") {
@@ -427,6 +471,7 @@ app.whenReady().then(() => {
         detail: "Python backend connected and ready",
       });
       pushMessage("system", "FLUX core online. Say 'Hey Flux', press Ctrl+Space, or type a command.");
+      backend?.send({ type: "get_config" });
     },
     onMessage: (role, text) => {
       pushMessage(role, text);

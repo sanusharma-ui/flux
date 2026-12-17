@@ -115,10 +115,18 @@ export interface TraceEvent {
   ts: number;
 }
 
+export interface PdfExportResult {
+  ok: boolean;
+  path?: string;
+  cancelled?: boolean;
+  error?: string;
+}
+
 export interface FluxMonitorApi {
   getHistory: () => Promise<TraceEvent[]>;
   getSnapshot: () => Promise<FluxSnapshot>;
   clearHistory: () => Promise<void>;
+  exportPdfReport: () => Promise<PdfExportResult>;
   onTrace: (listener: (event: TraceEvent) => void) => () => void;
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
 }

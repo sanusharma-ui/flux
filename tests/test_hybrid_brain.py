@@ -67,6 +67,76 @@ class HybridRouterTests(unittest.TestCase):
         self.assertEqual(router.classify("hello", has_gemini=True, has_groq=False), "chat")
         self.assertEqual(router.classify("open notepad", has_gemini=True, has_groq=False), "pc_control")
 
+    def test_fast_path_pc_control_skips_router_llm(self):
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = "gsk_test"
+        fallback = MagicMock(return_value='{"mode":"chat"}')
+        router = HybridRouter(groq, fallback_classifier=fallback)
+
+        obvious_pc_commands = [
+            "open notepad",
+            "please launch chrome",
+            "WhatsApp khol do",
+            "YouTube chalao",
+            "Notepad band karo",
+            "scroll down",
+            "click on settings",
+            "mere screen par kya hai?",
+            "what's on my screen",
+            "take a screenshot",
+        ]
+        for cmd in obvious_pc_commands:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(
+                    router.classify(cmd, has_gemini=True, has_groq=True),
+                    "pc_control",
+                )
+        groq.ask.assert_not_called()
+        fallback.assert_not_called()
+
+    def test_general_questions_do_not_false_positive_pc_fast_path(self):
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = "gsk_test"
+        groq.ask.return_value = '{"mode":"chat"}'
+        router = HybridRouter(groq)
+
+        general_questions = [
+            "What is a browser tab?",
+            "What is open source on GitHub?",
+            "How does YouTube search work?",
+            "What is the best word to start an essay?",
+            "Explain what a browser window is",
+            "Quantum physics kya hai?",
+        ]
+        for q in general_questions:
+            with self.subTest(question=q):
+                self.assertEqual(
+                    router.classify(q, has_gemini=True, has_groq=True),
+                    "chat",
+                )
+        self.assertEqual(groq.ask.call_count, len(general_questions))
+
+    def test_vision_batching_settle_delays_and_persistent_sessions(self):
+        import requests
+
+        self.assertEqual(GeminiVisionAgent.MAX_CALLS_PER_STEP, 5)
+        self.assertEqual(NvidiaVisionAgent.MAX_CALLS_PER_STEP, 5)
+        for cls in (GeminiVisionAgent, NvidiaVisionAgent):
+            self.assertAlmostEqual(cls._settle_delay("open_app"), 0.65)
+            self.assertAlmostEqual(cls._settle_delay("focus_window"), 0.22)
+            self.assertAlmostEqual(cls._settle_delay("click"), 0.16)
+            self.assertAlmostEqual(cls._settle_delay("click_element"), 0.16)
+            self.assertAlmostEqual(cls._settle_delay("type_text"), 0.10)
+
+        self.assertIsInstance(GroqService(api_key="gsk_test")._session, requests.Session)
+        self.assertIsInstance(NvidiaChatService(api_key="nvapi_test")._session, requests.Session)
+
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        executor = OSExecutor(controller=_mock_controller(safety), safety=safety)
+        nv_default = NvidiaVisionAgent(os_executor=executor, screen=_fake_screen(), safety=safety, api_key="nvapi_test")
+        self.assertIsInstance(nv_default._session, requests.Session)
+        self.assertEqual(nv_default._http_post, nv_default._session.post)
+
 
 class GeminiVisionAgentTests(unittest.TestCase):
     def test_multistep_observe_act_verify_loop_and_action_points(self):
@@ -104,9 +174,19 @@ class GeminiVisionAgentTests(unittest.TestCase):
 
         fake_client.models.generate_content.side_effect = fake_generate_content
 
+        screen = _fake_screen()
+        draw_grid_calls = []
+        orig_capture = screen.capture
+
+        def spy_capture(*args, **kwargs):
+            draw_grid_calls.append(kwargs.get("draw_grid"))
+            return orig_capture(*args, **kwargs)
+
+        screen.capture = spy_capture
+
         agent = GeminiVisionAgent(
             os_executor=executor,
-            screen=_fake_screen(),
+            screen=screen,
             safety=safety,
             api_key="AIza_test",
             model="gemini-3.8-flash",
@@ -120,6 +200,13 @@ class GeminiVisionAgentTests(unittest.TestCase):
         self.assertFalse(outcome.needs_followup)
         self.assertIn("Rahul", outcome.reply)
         self.assertEqual(outcome.steps_taken, 2)
+        self.assertTrue(draw_grid_calls)
+        self.assertTrue(all(flag is True for flag in draw_grid_calls))
+        sys_prompt = agent._build_system_instruction()
+        self.assertIn("click_element", sys_prompt)
+        self.assertIn("find_ui_elements", sys_prompt)
+        self.assertIn("100", sys_prompt)
+        self.assertIn("Hinglish", sys_prompt)
         ctrl.open_app.assert_called_once_with("WhatsApp")
         ctrl.click.assert_called_once_with(210, 150, button="left", clicks=1)
         ctrl.type_text.assert_called_once_with("Rahul", press_enter=True)
@@ -249,9 +336,19 @@ class NvidiaVisionAndFailoverTests(unittest.TestCase):
             idx["i"] += 1
             return r
 
+        screen = _fake_screen()
+        nv_grid_calls = []
+        orig_capture = screen.capture
+
+        def spy_capture(*args, **kwargs):
+            nv_grid_calls.append(kwargs.get("draw_grid"))
+            return orig_capture(*args, **kwargs)
+
+        screen.capture = spy_capture
+
         nv = NvidiaVisionAgent(
             os_executor=executor,
-            screen=_fake_screen(),
+            screen=screen,
             safety=safety,
             api_key="nvapi_test",
             model="meta/llama-4-maverick-17b-128e-instruct",
@@ -263,6 +360,8 @@ class NvidiaVisionAndFailoverTests(unittest.TestCase):
         self.assertFalse(outcome.rate_limited)
         self.assertIn("click kar diya", outcome.reply.lower())
         self.assertEqual(points, [(320.0, 480.0, "click")])
+        self.assertTrue(nv_grid_calls)
+        self.assertTrue(all(flag is True for flag in nv_grid_calls))
 
     def test_gemini_503_auto_fails_over_to_nvidia(self):
         safety = SafetyGuard(mouse_takeover_enabled=False)

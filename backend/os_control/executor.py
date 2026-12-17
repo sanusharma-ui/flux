@@ -3,6 +3,7 @@
 from typing import Any, Callable, Dict, List, Optional
 
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
+from backend.os_control.ui_automation import UIAutomationInspector
 from backend.os_control.windows_input import WindowsController
 from backend.telemetry import trace
 
@@ -199,7 +200,43 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "properties": {},
         },
     },
+    {
+        "name": "find_ui_elements",
+        "description": (
+            "Inspect the active foreground Windows app via Windows UI Automation and return visible interactive "
+            "elements (buttons, search bars, tabs, links, inputs, menu items) with exact normalized (x, y) "
+            "coordinates in [0..1000]."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional text or label filter (e.g. 'Search', 'Play', 'Send')."},
+                "control_type": {"type": "string", "description": "Optional control type filter (e.g. 'Button', 'Edit', 'Hyperlink', 'TabItem', 'MenuItem')."},
+                "limit": {"type": "integer", "description": "Maximum number of elements to return (1 to 50, default 25)."},
+            },
+        },
+    },
+    {
+        "name": "click_element",
+        "description": (
+            "Find the best matching visible interactive UI element in the active foreground window by name or label "
+            "(e.g. 'Search', 'Play', 'Send', 'Address and search bar') via Windows UI Automation and click its exact center. "
+            "Prefer this over raw click(x, y) for named buttons, search bars, links, tabs, and inputs."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Visible name or label of the UI element to click."},
+                "control_type": {"type": "string", "description": "Optional control type hint (e.g. 'Button', 'Edit', 'Hyperlink', 'TabItem', 'MenuItem')."},
+                "clicks": {"type": "integer", "description": "Number of left clicks (1 or 2, default 1)."},
+            },
+            "required": ["query"],
+        },
+    },
 ]
+
+
+_FOCUSED_ELEMENT_TOOLS = frozenset({"click", "double_click", "type_text", "press_key"})
 
 
 class OSExecutor:
@@ -212,12 +249,21 @@ class OSExecutor:
         on_action_point: Optional[Callable[[float, float, str], None]] = None,
         on_highlight: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_clear_highlights: Optional[Callable[[], None]] = None,
+        ui_inspector: Optional[UIAutomationInspector] = None,
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point
         self.on_highlight = on_highlight
         self.on_clear_highlights = on_clear_highlights
+        self.ui_inspector = ui_inspector or UIAutomationInspector()
+
+    def _safe_focused_element(self, timeout_s: float = 0.12) -> Optional[Dict[str, Any]]:
+        try:
+            fe = self.ui_inspector.get_focused_element(timeout_s=timeout_s)
+            return fe if isinstance(fe, dict) else None
+        except Exception:
+            return None
 
     def _notify_point(self, nx: float, ny: float, tool: str) -> None:
         if self.on_action_point:
@@ -351,17 +397,115 @@ class OSExecutor:
                         pass
                 detail = "Cleared screen guidance highlights"
 
+            elif name == "find_ui_elements":
+                query = str(params.get("query", "") or "").strip()
+                control_type = str(params.get("control_type", "") or "").strip()
+                raw_limit = params.get("limit", 25)
+                limit = max(1, min(50, int(25 if raw_limit is None else raw_limit)))
+                elements = self.ui_inspector.find_ui_elements(
+                    query=query,
+                    control_type=control_type,
+                    limit=limit,
+                )
+                detail = f"Found {len(elements)} UI elements" + (f" matching {query!r}" if query else "")
+                self.safety.log_action(name, detail, ok=True)
+                trace("OS", name, detail, level="ok", meta={"tool": name, "count": len(elements), "query": query})
+                return {
+                    "ok": True,
+                    "action": name,
+                    "detail": detail,
+                    "count": len(elements),
+                    "elements": elements,
+                    "active_window": self.controller.get_active_window().get("title", ""),
+                }
+
+            elif name == "click_element":
+                query = str(params["query"]).strip()
+                if not query:
+                    raise SafetyViolation("click_element 'query' cannot be empty.")
+                control_type = str(params.get("control_type", "") or "").strip()
+                raw_clicks = params.get("clicks", 1)
+                clicks = max(1, min(3, int(1 if raw_clicks is None else raw_clicks)))
+                match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                if match is None:
+                    raw_avail = self.ui_inspector.find_ui_elements(query="", control_type="", limit=12)
+                    available = [
+                        {
+                            "name": e["name"],
+                            "control_type": e["control_type"],
+                            "x": e["x"],
+                            "y": e["y"],
+                        }
+                        for e in raw_avail[:12]
+                    ]
+                    detail = f"No visible UI element matching {query!r} found in active window."
+                    self.safety.log_action(name, detail, ok=False)
+                    trace(
+                        "OS",
+                        name,
+                        detail,
+                        level="warn",
+                        meta={"tool": name, "query": query, "available_count": len(available)},
+                    )
+                    return {
+                        "ok": False,
+                        "action": name,
+                        "detail": detail,
+                        "error": detail,
+                        "available_elements": available,
+                        "active_window": self.controller.get_active_window().get("title", ""),
+                    }
+
+                nx, ny = match["x"], match["y"]
+                self._notify_point(nx, ny, "click_element")
+                px, py = self.controller.click(nx, ny, button="left", clicks=clicks)
+                fe = self._safe_focused_element(timeout_s=0.12)
+                detail = (
+                    f"Clicked element {match['name']!r} ({match['control_type']}) "
+                    f"at ({nx}, {ny}) -> px ({px}, {py}) [x{clicks}]"
+                )
+                self.safety.log_action(name, detail, ok=True)
+                trace(
+                    "OS",
+                    name,
+                    detail,
+                    level="ok",
+                    meta={
+                        "tool": name,
+                        "element_name": match["name"],
+                        "control_type": match["control_type"],
+                        "x": nx,
+                        "y": ny,
+                    },
+                )
+                return {
+                    "ok": True,
+                    "action": name,
+                    "detail": detail,
+                    "x": nx,
+                    "y": ny,
+                    "element_name": match["name"],
+                    "control_type": match["control_type"],
+                    "active_window": self.controller.get_active_window().get("title", ""),
+                    "focused_element": fe,
+                }
+
             else:
                 raise SafetyViolation(f"Unknown OS tool: {tool_name!r}")
 
             self.safety.log_action(name, detail, ok=True)
             trace("OS", name, detail, level="ok", meta={"tool": name})
-            return {
+            result: Dict[str, Any] = {
                 "ok": True,
                 "action": name,
                 "detail": detail,
                 "active_window": self.controller.get_active_window().get("title", ""),
             }
+            if name in _FOCUSED_ELEMENT_TOOLS:
+                fe = self._safe_focused_element(timeout_s=0.12)
+                if fe is not None:
+                    result["focused_element"] = fe
+            return result
 
         except AbortRequested as exc:
             self.safety.log_action(name, "Aborted", ok=False)

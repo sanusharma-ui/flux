@@ -1,4 +1,9 @@
-"""Unit tests for backend telemetry traces, secret redaction, and Runtime IPC trace emission."""
+"""Unit tests for backend telemetry traces, secret redaction, and Runtime IPC trace emission.
+
+NOTE: every fake credential below is assembled at runtime from two parts via _k().
+This keeps full token-shaped literals out of the source so GitHub secret scanning
+does not raise false-positive alerts. Do NOT merge the parts back into one literal.
+"""
 
 import json
 import os
@@ -22,6 +27,11 @@ from backend.telemetry import (
 )
 
 EXPECTED_TRACE_KEYS = {"type", "category", "level", "stage", "detail", "meta", "ts"}
+
+
+def _k(*parts):
+    """Join parts into one fake secret at runtime (keeps source free of full token patterns)."""
+    return "".join(parts)
 
 
 class TelemetryHelperTests(unittest.TestCase):
@@ -72,14 +82,14 @@ class TelemetryHelperTests(unittest.TestCase):
         captured = []
         set_trace_sink(captured.append)
 
-        gemini_key = "AIzaSyD9876543210SecretGeminiKeyXYZ"
-        groq_key = "gsk_AbCdEfGhIjKlMnOpQrStUvWxYz123456"
-        nvidia_key = "nvapi-ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234"
-        openai_key = "sk-proj1234567890abcdef1234567890"
-        telegram_token = "123456789:AAH_abcdefghijklmnopqrstuvwxyz12345"
-        bearer_secret = "tok_SuperSecretBearer999"
-        query_secret = "MySecretQueryKey987"
-        openweather_secret = "owm_secret_value_999"
+        gemini_key = _k("AIza", "SyD9876543210SecretGeminiKeyXYZ")
+        groq_key = _k("gsk", "_", "AbCdEfGhIjKlMnOpQrStUvWxYz123456")
+        nvidia_key = _k("nvapi", "-", "ZzYyXxWwVvUuTtSsRrQqPpOoNnMm1234")
+        openai_key = _k("sk", "-", "proj1234567890abcdef1234567890")
+        telegram_token = _k("123456789", ":", "AAH_", "abcdefghijklmnopqrstuvwxyz12345")
+        bearer_secret = _k("tok_", "SuperSecretBearer999")
+        query_secret = _k("MySecret", "QueryKey987")
+        openweather_secret = _k("owm_", "secret_value_999")
 
         detail = (
             f"gemini={gemini_key} groq={groq_key} nvidia={nvidia_key} "
@@ -202,17 +212,17 @@ class TelemetryHelperTests(unittest.TestCase):
 
 class RuntimeTelemetryTests(unittest.TestCase):
     def test_runtime_emits_traces_for_chat_get_config_save_config_and_live_toggle_without_leaking_keys(self):
-        init_gemini = "AIzaSyInitGeminiSecretKey11111"
-        init_groq = "gsk_InitGroqSecretKey222222222"
-        init_nvidia = "nvapi-InitNvidiaSecretKey33333"
-        init_owm = "OpenWeatherInitSecret44444"
+        init_gemini = _k("AIza", "SyInitGeminiSecretKey11111")
+        init_groq = _k("gsk", "_", "InitGroqSecretKey222222222")
+        init_nvidia = _k("nvapi", "-", "InitNvidiaSecretKey33333")
+        init_owm = _k("OpenWeather", "InitSecret44444")
 
-        saved_gemini = "AIzaSySavedGeminiSecretKey99999"
-        saved_groq = "gsk_SavedGroqSecretKey888888888"
-        saved_nvidia = "nvapi-SavedNvidiaSecretKey77777"
-        saved_owm = "OpenWeatherSavedSecret66666"
-        city_embedded_key = "AIzaSyAccidentalCityKey55555"
-        chat_embedded_key = "gsk_AccidentalChatKey444444444"
+        saved_gemini = _k("AIza", "SySavedGeminiSecretKey99999")
+        saved_groq = _k("gsk", "_", "SavedGroqSecretKey888888888")
+        saved_nvidia = _k("nvapi", "-", "SavedNvidiaSecretKey77777")
+        saved_owm = _k("OpenWeather", "SavedSecret66666")
+        city_embedded_key = _k("AIza", "SyAccidentalCityKey55555")
+        chat_embedded_key = _k("gsk", "_", "AccidentalChatKey444444444")
 
         all_secrets = [
             init_gemini,

@@ -79,12 +79,13 @@ class NvidiaChatService:
         self.api_key = api_key if api_key is not None else config.NVIDIA_API_KEY
         self.model = model or config.NVIDIA_MODEL
         self.endpoint = (endpoint or config.NVIDIA_API_URL).rstrip("/")
+        self._session = requests.Session()
 
     def ask(self, prompt: str, system_prompt: Optional[str] = None, max_tokens: int = 512) -> str:
         if not self.api_key:
             return "NVIDIA API key is not configured. Open API Keys and enter NVIDIA_API_KEY."
         try:
-            response = requests.post(
+            response = self._session.post(
                 self.endpoint,
                 json={
                     "model": self.model,
@@ -130,7 +131,7 @@ class NvidiaVisionAgent:
     """Runs the Observe -> Think -> Act -> Verify loop via NVIDIA NIM Vision + Tool Calling."""
 
     MAX_STEPS = 14
-    MAX_CALLS_PER_STEP = 3
+    MAX_CALLS_PER_STEP = 5
 
     def __init__(
         self,
@@ -151,7 +152,12 @@ class NvidiaVisionAgent:
         self.model = model or config.NVIDIA_MODEL
         self.endpoint = (endpoint or config.NVIDIA_API_URL).rstrip("/")
         self.on_step = on_step
-        self._http_post = http_post or requests.post
+        if http_post is not None:
+            self._session: Optional[requests.Session] = None
+            self._http_post = http_post
+        else:
+            self._session = requests.Session()
+            self._http_post = self._session.post
 
     def _emit_step(self, text: str) -> None:
         if self.on_step:
@@ -213,7 +219,7 @@ class NvidiaVisionAgent:
             "tools": self._build_openai_tools(),
             "tool_choice": "auto",
             "temperature": 0.1,
-            "max_tokens": 1536,
+            "max_tokens": 1024,
         }
         response = self._http_post(
             self.endpoint,
@@ -310,14 +316,32 @@ class NvidiaVisionAgent:
     @staticmethod
     def _settle_delay(tool_name: str) -> float:
         if tool_name in {"open_app", "open_url"}:
-            return 1.1
+            return 0.65
         if tool_name in {"focus_window", "hotkey"}:
-            return 0.45
-        if tool_name in {"click", "double_click", "right_click", "drag", "scroll"}:
-            return 0.35
+            return 0.22
+        if tool_name in {"click", "double_click", "right_click", "click_element", "drag", "scroll"}:
+            return 0.16
         if tool_name in {"type_text", "press_key"}:
-            return 0.25
+            return 0.10
         return 0.0
+
+    @staticmethod
+    def _format_elements_preview(elements: Any, limit: int = 8) -> str:
+        if not isinstance(elements, list) or not elements:
+            return ""
+        parts: List[str] = []
+        for el in elements[:limit]:
+            if not isinstance(el, dict):
+                continue
+            name = str(el.get("name") or "").strip()
+            ctype = str(el.get("control_type") or el.get("type") or "").strip()
+            x = el.get("x")
+            y = el.get("y")
+            if x is not None and y is not None:
+                parts.append(f"{name or '(unnamed)'} [{ctype}] @ ({x}, {y})")
+            elif name:
+                parts.append(f"{name} [{ctype}]")
+        return "; ".join(parts)
 
     def run(
         self,
@@ -344,7 +368,7 @@ class NvidiaVisionAgent:
         for step in range(1, limit + 1):
             self.safety.check()
 
-            frame = self.screen.capture()
+            frame = self.screen.capture(draw_grid=True)
             active_win = self.os_executor.controller.get_active_window().get("title", "") or "(none)"
             open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
             frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
@@ -366,7 +390,7 @@ class NvidiaVisionAgent:
             lines = [
                 f"User goal: {user_goal}",
                 f"Step: {step}/{limit}",
-                f"Screen: {frame.screen_width}x{frame.screen_height} (coords normalized 0..1000)",
+                f"Screen: {frame.screen_width}x{frame.screen_height} (0..1000 coordinate grid drawn on frame edges)",
                 f"Active window: {active_win}",
                 f"Open windows: {', '.join(open_wins) if open_wins else '(none)'}",
             ]
@@ -464,11 +488,25 @@ class NvidiaVisionAgent:
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
                         summary = f"Listed {len(result.get('windows', []))} windows"
-                    action_history.append(f"Step {step}: {summary}")
+                    history_entry = f"Step {step}: {summary}"
+                    if tool_name == "find_ui_elements":
+                        preview = self._format_elements_preview(result.get("elements"))
+                        if preview:
+                            history_entry += f" -> {preview}"
+                    focused = result.get("focused_element")
+                    if isinstance(focused, dict) and (focused.get("name") or focused.get("control_type")):
+                        f_name = str(focused.get("name") or "").strip()
+                        f_type = str(focused.get("control_type") or "").strip()
+                        history_entry += f" (focused: {f_name or '(unnamed)'} [{f_type}])"
+                    action_history.append(history_entry)
                     self._emit_step(summary)
                 else:
                     err = result.get("error", "action failed")
-                    action_history.append(f"Step {step}: {tool_name} FAILED ({err})")
+                    history_entry = f"Step {step}: {tool_name} FAILED ({err})"
+                    avail = self._format_elements_preview(result.get("available_elements"), limit=6)
+                    if avail:
+                        history_entry += f" | available: {avail}"
+                    action_history.append(history_entry)
                     self._emit_step(f"{tool_name} failed: {err}")
 
                 delay = self._settle_delay(tool_name)

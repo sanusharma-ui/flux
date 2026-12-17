@@ -480,6 +480,7 @@ body {
 .action-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -494,19 +495,37 @@ body {
   padding: 4px 9px;
   border-radius: 6px;
   cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 
-.tool-btn:hover {
+.tool-btn:hover:not(:disabled) {
   background: var(--bg-card-elev);
   color: var(--text-primary);
   border-color: rgba(255, 255, 255, 0.16);
 }
 
-.tool-btn.is-paused {
+.tool-btn:disabled {
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.tool-btn--amber {
   color: var(--amber);
   background: var(--amber-soft);
-  border-color: rgba(255, 176, 32, 0.4);
+  border-color: rgba(255, 176, 32, 0.38);
+}
+
+.tool-btn--amber:hover:not(:disabled) {
+  color: #ffd166;
+  background: rgba(255, 176, 32, 0.24);
+  border-color: rgba(255, 176, 32, 0.62);
+}
+
+.tool-btn.is-paused,
+.tool-btn.is-busy {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(255, 176, 32, 0.48);
 }
 
 .tool-btn.is-copied {
@@ -515,10 +534,49 @@ body {
   border-color: rgba(16, 185, 129, 0.4);
 }
 
-.tool-btn--danger:hover {
+.tool-btn.is-error {
+  color: var(--error);
+  background: var(--error-soft);
+  border-color: rgba(255, 77, 77, 0.45);
+}
+
+.tool-btn--danger:hover:not(:disabled) {
   color: var(--error);
   background: var(--error-soft);
   border-color: rgba(255, 77, 77, 0.4);
+}
+
+.export-status {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-hairline);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-status.is-busy {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: rgba(255, 176, 32, 0.35);
+}
+
+.export-status.is-ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.export-status.is-error {
+  color: var(--error);
+  background: var(--error-soft);
+  border-color: rgba(255, 77, 77, 0.35);
 }
 
 /* Live A-to-Z Activity Feed */
