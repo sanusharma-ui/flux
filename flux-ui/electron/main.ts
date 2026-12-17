@@ -458,7 +458,7 @@ app.whenReady().then(() => {
   store = new SettingsStore();
   windows = new WindowManager(store.get(), (x, y) => {
     store.update({ windowX: x, windowY: y });
-  });
+  }, pushTrace);
 
   backend = new PythonBridge({
     onReady: () => {

@@ -1,6 +1,6 @@
 import { BrowserWindow, screen, type Rectangle } from "electron";
 import path from "node:path";
-import type { FluxSettings } from "../src/shared/types";
+import type { FluxSettings, TraceEvent } from "../src/shared/types";
 
 // 16px transparent shadow padding on every side (+32px total) so corners & shadow never clip.
 const PAD = 16;
@@ -31,7 +31,8 @@ export class WindowManager {
   private auraVisible = false;
   private onPositionSaved?: (x: number, y: number) => void;
 
-  constructor(initialSettings: FluxSettings, onPositionSaved?: (x: number, y: number) => void) {
+  constructor(initialSettings: FluxSettings, onPositionSaved?: (x: number, y: number) => void,
+    private readonly onWindowTrace?: (event: Pick<TraceEvent, "category" | "level" | "stage" | "detail" | "meta">) => void) {
     this.settings = initialSettings;
     this.onPositionSaved = onPositionSaved;
     if (typeof initialSettings.windowX === "number" && typeof initialSettings.windowY === "number") {
@@ -198,6 +199,31 @@ export class WindowManager {
     this.onPositionSaved?.(this.anchorPos.x, this.anchorPos.y);
   }
 
+  private applyHudShape(reason: string): void {
+    if (process.platform !== "win32" || !this.hud || this.hud.isDestroyed()) return;
+    const { width, height } = this.hud.getBounds();
+    // A native region excludes the transparent gutter where Windows can paint
+    // an inactive caption strip. Keep CSS rounded edges inside the region.
+    const w = Math.max(1, width - PAD * 2);
+    const h = Math.max(1, height - PAD * 2);
+    const radius = Math.min(this.expanded ? 18 : 28, w / 2, h / 2);
+    const rects: Rectangle[] = [];
+    for (let y = 0; y < h; y++) {
+      const distance = Math.max(0, radius - Math.min(y + 0.5, h - y - 0.5));
+      // Round outward so native clipping does not cut into CSS antialiasing.
+      const inset = Math.max(0, Math.floor(radius - Math.sqrt(radius * radius - distance * distance)) - 1);
+      rects.push({ x: PAD + inset, y: PAD + y, width: Math.max(1, w - inset * 2), height: 1 });
+    }
+    try {
+      this.hud.setShape(rects);
+      if (reason !== "resize") this.onWindowTrace?.({ category: "IPC", level: "info", stage: "hud_shape",
+        detail: `HUD native shape applied (${reason})`, meta: { width, height, expanded: this.expanded } });
+    } catch (error) {
+      this.onWindowTrace?.({ category: "ERROR", level: "error", stage: "hud_shape",
+        detail: `HUD shape failed: ${String(error)}`, meta: { reason, width, height } });
+    }
+  }
+
   createAll(): void {
     const preload = path.resolve(__dirname, "preload.cjs");
     const initial = this.defaultCollapsedBounds();
@@ -233,6 +259,10 @@ export class WindowManager {
 
     this.hud.setMenuBarVisibility(false);
     this.hud.setMenu(null);
+    this.applyHudShape("created");
+    this.hud.on("resize", () => this.applyHudShape("resize"));
+    this.hud.on("blur", () => this.applyHudShape("blur"));
+    this.hud.on("focus", () => this.applyHudShape("focus"));
 
     if (this.settings.alwaysOnTop) {
       this.hud.setAlwaysOnTop(true, "pop-up-menu");
