@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { BackendConfig, KeysTestResult } from "../shared/types";
+import type { BackendConfig, KeysTestResult, VisionProvider } from "../shared/types";
 
 interface ApiKeysViewProps {
   connected: boolean;
@@ -7,7 +7,13 @@ interface ApiKeysViewProps {
   onOpenAdvancedTelegram: () => void;
 }
 
-const GEMINI_PRESETS = ["gemini-3.8-flash", "gemini-2.5-flash"];
+const NVIDIA_PRESETS: { id: string; short: string }[] = [
+  { id: "meta/llama-4-maverick-17b-128e-instruct", short: "Llama 4 Maverick (Best)" },
+  { id: "meta/llama-4-scout-17b-16e-instruct", short: "Llama 4 Scout (Fast)" },
+  { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", short: "Nemotron 3.5 VL" },
+];
+
+const GEMINI_PRESETS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
 
 export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiKeysViewProps) {
   const [loading, setLoading] = useState(true);
@@ -16,6 +22,9 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
   const [showKeys, setShowKeys] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; tone: "ok" | "err" | "muted" } | null>(null);
 
+  const [visionProvider, setVisionProvider] = useState<VisionProvider>("auto");
+  const [nvidiaApiKey, setNvidiaApiKey] = useState("");
+  const [nvidiaModel, setNvidiaModel] = useState("meta/llama-4-maverick-17b-128e-instruct");
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [geminiModel, setGeminiModel] = useState("gemini-3.8-flash");
   const [groqApiKey, setGroqApiKey] = useState("");
@@ -29,6 +38,9 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
     void window.fluxApi?.getBackendConfig().then((cfg: BackendConfig | null) => {
       if (!alive) return;
       if (cfg) {
+        setVisionProvider(cfg.visionProvider || "auto");
+        setNvidiaApiKey(cfg.nvidiaApiKey || "");
+        setNvidiaModel(cfg.nvidiaModel || "meta/llama-4-maverick-17b-128e-instruct");
         setGeminiApiKey(cfg.geminiApiKey || "");
         setGeminiModel(cfg.geminiModel || "gemini-3.8-flash");
         setGroqApiKey(cfg.groqApiKey || "");
@@ -44,18 +56,23 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
     };
   }, []);
 
+  const currentPayload = () => ({
+    visionProvider,
+    nvidiaApiKey: nvidiaApiKey.trim(),
+    nvidiaModel: nvidiaModel.trim() || "meta/llama-4-maverick-17b-128e-instruct",
+    geminiApiKey: geminiApiKey.trim(),
+    geminiModel: geminiModel.trim() || "gemini-3.8-flash",
+    groqApiKey: groqApiKey.trim(),
+    groqModel: groqModel.trim() || "llama-3.3-70b-versatile",
+    defaultCity: defaultCity.trim() || "Nagpur",
+    mouseTakeoverGuard,
+    confirmSensitive,
+  });
+
   const handleSave = async () => {
     setSaving(true);
     setStatusMsg(null);
-    const res = await window.fluxApi.saveBackendConfig({
-      geminiApiKey: geminiApiKey.trim(),
-      geminiModel: geminiModel.trim() || "gemini-3.8-flash",
-      groqApiKey: groqApiKey.trim(),
-      groqModel: groqModel.trim() || "llama-3.3-70b-versatile",
-      defaultCity: defaultCity.trim() || "Nagpur",
-      mouseTakeoverGuard,
-      confirmSensitive,
-    });
+    const res = await window.fluxApi.saveBackendConfig(currentPayload());
     setSaving(false);
     setStatusMsg({
       text: res.message || (res.ok ? "Saved and activated!" : "Could not save keys."),
@@ -65,16 +82,8 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
 
   const handleTest = async () => {
     setTesting(true);
-    setStatusMsg({ text: "Saving & testing keys...", tone: "muted" });
-    await window.fluxApi.saveBackendConfig({
-      geminiApiKey: geminiApiKey.trim(),
-      geminiModel: geminiModel.trim() || "gemini-3.8-flash",
-      groqApiKey: groqApiKey.trim(),
-      groqModel: groqModel.trim() || "llama-3.3-70b-versatile",
-      defaultCity: defaultCity.trim() || "Nagpur",
-      mouseTakeoverGuard,
-      confirmSensitive,
-    });
+    setStatusMsg({ text: "Saving & testing providers...", tone: "muted" });
+    await window.fluxApi.saveBackendConfig(currentPayload());
     const res: KeysTestResult = await window.fluxApi.testBackendKeys();
     setTesting(false);
     setStatusMsg({
@@ -86,7 +95,7 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
   return (
     <div className="keys-view" aria-label="API Keys Setup">
       <div className="keys-top">
-        <span className="keys-title">API Keys &amp; Safety</span>
+        <span className="keys-title">API Keys &amp; Providers</span>
         <div className="keys-top-actions">
           <button
             type="button"
@@ -105,6 +114,72 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
         <div className="keys-loading">Loading config...</div>
       ) : (
         <div className="keys-scroll">
+          {/* Vision Priority Selector */}
+          <div className="keys-field">
+            <span className="keys-label-row">
+              <span>Vision Priority (Auto-Failover)</span>
+            </span>
+            <div className="keys-seg" role="group" aria-label="Vision provider priority">
+              {(["auto", "nvidia", "gemini"] as VisionProvider[]).map((opt) => (
+                <button
+                  key={opt}
+                  type="button"
+                  className={`keys-seg-btn ${visionProvider === opt ? "is-active" : ""}`}
+                  onClick={() => setVisionProvider(opt)}
+                >
+                  {opt === "auto" ? "Auto" : opt === "nvidia" ? "NVIDIA First" : "Gemini First"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* NVIDIA NIM */}
+          <label className="keys-field">
+            <span className="keys-label-row">
+              <span>NVIDIA NIM API Key</span>
+              <span className={`keys-badge ${nvidiaApiKey.trim() ? "is-ok" : ""}`}>
+                {nvidiaApiKey.trim() ? "SET" : "MISSING"}
+              </span>
+            </span>
+            <input
+              type={showKeys ? "text" : "password"}
+              className="keys-input"
+              value={nvidiaApiKey}
+              onChange={(e) => setNvidiaApiKey(e.target.value)}
+              placeholder="Paste nvapi-... key from build.nvidia.com"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+
+          <div className="keys-field">
+            <span className="keys-label-row">
+              <span>NVIDIA Vision Model</span>
+            </span>
+            <input
+              type="text"
+              className="keys-input"
+              value={nvidiaModel}
+              onChange={(e) => setNvidiaModel(e.target.value)}
+              placeholder="meta/llama-4-maverick-17b-128e-instruct"
+              spellCheck={false}
+            />
+            <div className="keys-preset-row">
+              {NVIDIA_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`keys-preset ${nvidiaModel === preset.id ? "is-active" : ""}`}
+                  onClick={() => setNvidiaModel(preset.id)}
+                  title={preset.id}
+                >
+                  {preset.short}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Gemini */}
           <label className="keys-field">
             <span className="keys-label-row">
               <span>Gemini API Key</span>
@@ -149,11 +224,12 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
             </div>
           </div>
 
+          {/* Groq */}
           <label className="keys-field">
             <span className="keys-label-row">
-              <span>Groq API Key</span>
+              <span>Groq API Key (Fast Chat)</span>
               <span className={`keys-badge ${groqApiKey.trim() ? "is-ok" : ""}`}>
-                {groqApiKey.trim() ? "SET" : "MISSING"}
+                {groqApiKey.trim() ? "SET" : "OPTIONAL"}
               </span>
             </span>
             <input

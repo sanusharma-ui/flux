@@ -166,19 +166,19 @@ class GeminiVisionAgent:
     def _format_api_error(exc: Exception, model: str) -> tuple[str, bool]:
         msg = str(exc)
         lowered = msg.lower()
-        if "429" in lowered or "resource_exhausted" in lowered or "quota" in lowered or "rate limit" in lowered:
+        if any(tok in lowered for tok in ("429", "503", "502", "504", "resource_exhausted", "quota", "rate limit", "unavailable", "high demand", "overloaded")):
             return (
-                "Gemini API rate limit / quota reached. Wait a few seconds and retry, or keep chatting via Groq.",
+                f"Gemini is temporarily busy/rate-limited ({msg[:120]}).",
                 True,
             )
         if "401" in lowered or "403" in lowered or "api_key_invalid" in lowered or "permission_denied" in lowered:
-            return ("Gemini API key was rejected. Check GEMINI_API_KEY in Settings -> Backend API Settings.", False)
+            return ("Gemini API key was rejected. Check GEMINI_API_KEY in API Keys.", False)
         if "404" in lowered or "not found" in lowered:
             return (
-                f"Gemini model '{model}' was not found for your key. Update GEMINI_MODEL in Settings -> Backend API Settings.",
+                f"Gemini model '{model}' was not found for your key. Update GEMINI_MODEL in API Keys.",
                 False,
             )
-        return (f"Gemini is unavailable: {msg}", False)
+        return (f"Gemini is unavailable: {msg}", True)
 
     @staticmethod
     def _settle_delay(tool_name: str) -> float:

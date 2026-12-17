@@ -53,7 +53,12 @@ export interface ActionPoint {
   timestamp: number;
 }
 
+export type VisionProvider = "auto" | "nvidia" | "gemini";
+
 export interface BackendConfig {
+  visionProvider: VisionProvider;
+  nvidiaApiKey: string;
+  nvidiaModel: string;
   geminiApiKey: string;
   geminiModel: string;
   geminiLiveModel: string;
@@ -63,6 +68,7 @@ export interface BackendConfig {
   defaultCity: string;
   mouseTakeoverGuard: boolean;
   confirmSensitive: boolean;
+  nvidiaConfigured: boolean;
   geminiConfigured: boolean;
   groqConfigured: boolean;
 }
@@ -74,6 +80,7 @@ export interface SaveConfigResult {
 
 export interface KeysTestResult {
   ok: boolean;
+  nvidia?: string;
   gemini?: string;
   groq?: string;
   detail: string;

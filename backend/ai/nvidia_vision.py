@@ -1,0 +1,363 @@
+"""NVIDIA NIM (build.nvidia.com) OpenAI-compatible Vision PC-Control & Chat client."""
+
+import base64
+import json
+import re
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import requests
+
+from backend import config
+from backend.ai.gemini_vision import ASK_USER_TOOL, VISION_SYSTEM_PROMPT_TEMPLATE, VisionOutcome
+from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS
+
+
+class NvidiaChatService:
+    """Lightweight text-only client for NVIDIA NIM (fallback when Groq is unset/unavailable)."""
+
+    DEFAULT_SYSTEM = (
+        "You are FLUX, a concise, helpful Windows PC assistant. "
+        "Reply naturally in the same language the user uses (English, Hindi, Hinglish, etc.). "
+        "Keep answers clear and brief."
+    )
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        endpoint: Optional[str] = None,
+    ):
+        self.api_key = api_key if api_key is not None else config.NVIDIA_API_KEY
+        self.model = model or config.NVIDIA_MODEL
+        self.endpoint = (endpoint or config.NVIDIA_API_URL).rstrip("/")
+
+    def ask(self, prompt: str, system_prompt: Optional[str] = None, max_tokens: int = 512) -> str:
+        if not self.api_key:
+            return "NVIDIA API key is not configured. Open API Keys and enter NVIDIA_API_KEY."
+        try:
+            response = requests.post(
+                self.endpoint,
+                json={
+                    "model": self.model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt or self.DEFAULT_SYSTEM},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": max_tokens,
+                },
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                timeout=(10, 60),
+            )
+            if response.status_code in {401, 403}:
+                return "NVIDIA API key was rejected. Check NVIDIA_API_KEY."
+            if response.status_code == 404:
+                return f"NVIDIA model '{self.model}' was not found. Check NVIDIA_MODEL."
+            if response.status_code in {429, 502, 503, 504}:
+                return f"NVIDIA is temporarily unavailable (HTTP {response.status_code})."
+            response.raise_for_status()
+            data = response.json()
+            choices = data.get("choices") or []
+            msg = choices[0].get("message", {}) if choices else {}
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict)).strip()
+            if not isinstance(content, str) or not content.strip():
+                return "NVIDIA returned an empty or invalid response."
+            return content.strip()
+        except requests.RequestException as exc:
+            return f"NVIDIA is unavailable: {exc}"
+        except (ValueError, IndexError, AttributeError, TypeError):
+            return "NVIDIA returned invalid JSON."
+
+
+class NvidiaVisionAgent:
+    """Runs the Observe -> Think -> Act -> Verify loop via NVIDIA NIM Vision + Tool Calling."""
+
+    MAX_STEPS = 14
+    MAX_CALLS_PER_STEP = 3
+
+    def __init__(
+        self,
+        os_executor: OSExecutor,
+        screen: ScreenCapture,
+        safety: SafetyGuard,
+        *,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        endpoint: Optional[str] = None,
+        on_step: Optional[Callable[[str], None]] = None,
+        http_post: Optional[Callable[..., Any]] = None,
+    ):
+        self.os_executor = os_executor
+        self.screen = screen
+        self.safety = safety
+        self.api_key = api_key if api_key is not None else config.NVIDIA_API_KEY
+        self.model = model or config.NVIDIA_MODEL
+        self.endpoint = (endpoint or config.NVIDIA_API_URL).rstrip("/")
+        self.on_step = on_step
+        self._http_post = http_post or requests.post
+
+    def _emit_step(self, text: str) -> None:
+        if self.on_step:
+            try:
+                self.on_step(text)
+            except Exception:
+                pass
+
+    def _build_system_instruction(self) -> str:
+        if self.safety.confirm_sensitive:
+            rule = (
+                "Before clicking final Send on a message/email, deleting files, or submitting a payment/order, "
+                "prepare everything first, then call `ask_user` to ask for brief confirmation unless the user "
+                "already explicitly confirmed in this conversation."
+            )
+        else:
+            rule = (
+                "Sensitive action confirmation is OFF; you may complete messaging tasks directly, "
+                "but still never enter passwords, OTPs, or payment details."
+            )
+        return VISION_SYSTEM_PROMPT_TEMPLATE.format(safety_rule=rule)
+
+    @staticmethod
+    def _build_openai_tools() -> List[Dict[str, Any]]:
+        all_schemas = list(TOOL_DECLARATIONS) + [ASK_USER_TOOL]
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": item["name"],
+                    "description": item["description"],
+                    "parameters": item["parameters"],
+                },
+            }
+            for item in all_schemas
+        ]
+
+    @staticmethod
+    def _valid_tool_names() -> set[str]:
+        return {item["name"] for item in TOOL_DECLARATIONS} | {"ask_user"}
+
+    def _call_model(self, jpeg_bytes: bytes, prompt_text: str) -> Dict[str, Any]:
+        b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+        payload = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": self._build_system_instruction()},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt_text},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+                        },
+                    ],
+                },
+            ],
+            "tools": self._build_openai_tools(),
+            "tool_choice": "auto",
+            "temperature": 0.1,
+            "max_tokens": 1024,
+        }
+        response = self._http_post(
+            self.endpoint,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            timeout=(12, 90),
+        )
+        if response.status_code in {401, 403}:
+            raise PermissionError("NVIDIA API key was rejected (401/403). Check NVIDIA_API_KEY.")
+        if response.status_code == 404:
+            raise LookupError(f"NVIDIA model '{self.model}' was not found (404). Check NVIDIA_MODEL.")
+        if response.status_code in {429, 502, 503, 504}:
+            raise ConnectionError(f"HTTP {response.status_code}: NVIDIA model temporarily unavailable or rate limited.")
+        response.raise_for_status()
+        return response.json()
+
+    @classmethod
+    def _extract_calls_and_text(cls, data: Dict[str, Any]) -> Tuple[List[Tuple[str, Dict[str, Any]]], str]:
+        choices = data.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        calls: List[Tuple[str, Dict[str, Any]]] = []
+
+        raw_tool_calls = message.get("tool_calls") or []
+        for tc in raw_tool_calls:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name", "")).strip()
+            raw_args = fn.get("arguments", {})
+            if isinstance(raw_args, str):
+                try:
+                    args = json.loads(raw_args) if raw_args.strip() else {}
+                except ValueError:
+                    args = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                args = {}
+            if name:
+                calls.append((name, args))
+
+        content = message.get("content")
+        if isinstance(content, list):
+            text = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict)).strip()
+        elif isinstance(content, str):
+            text = content.strip()
+        else:
+            text = ""
+
+        # Fallback: some VLMs emit a JSON tool call object inside plain text instead of tool_calls.
+        if not calls and text:
+            fallback_calls = cls._parse_json_tool_fallback(text)
+            if fallback_calls:
+                return fallback_calls, ""
+
+        return calls, text
+
+    @classmethod
+    def _parse_json_tool_fallback(cls, text: str) -> List[Tuple[str, Dict[str, Any]]]:
+        valid = cls._valid_tool_names()
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", text, re.S)
+        candidate = fenced.group(1) if fenced else text.strip()
+        if not (candidate.startswith("{") or candidate.startswith("[")):
+            return []
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            return []
+        items = parsed if isinstance(parsed, list) else [parsed]
+        found: List[Tuple[str, Dict[str, Any]]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("tool") or "").strip()
+            args = item.get("arguments") or item.get("args") or item.get("parameters") or {}
+            if name in valid and isinstance(args, dict):
+                found.append((name, args))
+        return found
+
+    @staticmethod
+    def _format_api_error(exc: Exception) -> Tuple[str, bool]:
+        msg = str(exc)
+        lowered = msg.lower()
+        if isinstance(exc, PermissionError) or "401" in lowered or "403" in lowered:
+            return (msg, False)
+        if isinstance(exc, LookupError) or "404" in lowered:
+            return (msg, False)
+        if isinstance(exc, ConnectionError) or any(tok in lowered for tok in ("429", "502", "503", "504", "rate limit", "temporarily unavailable", "timeout")):
+            return (f"NVIDIA NIM temporarily unavailable: {msg}", True)
+        return (f"NVIDIA NIM error: {msg}", True)
+
+    @staticmethod
+    def _settle_delay(tool_name: str) -> float:
+        if tool_name in {"open_app", "open_url"}:
+            return 1.1
+        if tool_name in {"focus_window", "hotkey"}:
+            return 0.45
+        if tool_name in {"click", "double_click", "right_click", "drag", "scroll"}:
+            return 0.35
+        if tool_name in {"type_text", "press_key"}:
+            return 0.25
+        return 0.0
+
+    def run(
+        self,
+        user_goal: str,
+        *,
+        prior_context: str = "",
+        max_steps: Optional[int] = None,
+    ) -> VisionOutcome:
+        if not self.api_key:
+            return VisionOutcome(
+                reply="NVIDIA API key is not configured. Open API Keys and enter NVIDIA_API_KEY."
+            )
+
+        limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
+        action_history: List[str] = []
+
+        for step in range(1, limit + 1):
+            self.safety.check()
+
+            frame = self.screen.capture()
+            active_win = self.os_executor.controller.get_active_window().get("title", "") or "(none)"
+            open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
+
+            lines = [
+                f"User goal: {user_goal}",
+                f"Step: {step}/{limit}",
+                f"Screen: {frame.screen_width}x{frame.screen_height} (coords normalized 0..1000)",
+                f"Active window: {active_win}",
+                f"Open windows: {', '.join(open_wins) if open_wins else '(none)'}",
+            ]
+            if prior_context:
+                lines.append(f"Previous conversation context:\n{prior_context}")
+            if action_history:
+                recent = "\n".join(f"- {item}" for item in action_history[-8:])
+                lines.append(f"Actions already taken in this run:\n{recent}")
+            lines.append("Look at the screenshot and either call the next tool(s) or reply directly if finished.")
+            prompt_text = "\n".join(lines)
+
+            try:
+                data = self._call_model(frame.jpeg_bytes, prompt_text)
+            except AbortRequested:
+                raise
+            except Exception as exc:
+                err_msg, is_transient = self._format_api_error(exc)
+                return VisionOutcome(
+                    reply=err_msg,
+                    steps_taken=step - 1,
+                    history_summary="\n".join(action_history[-6:]),
+                    rate_limited=is_transient,
+                )
+
+            self.safety.check()
+            calls, text = self._extract_calls_and_text(data)
+
+            if not calls:
+                return VisionOutcome(
+                    reply=text or "Done.",
+                    steps_taken=step - 1,
+                    history_summary="\n".join(action_history[-6:]),
+                )
+
+            for tool_name, args in calls[: self.MAX_CALLS_PER_STEP]:
+                self.safety.check()
+
+                if tool_name == "ask_user":
+                    question = str(args.get("question", "")).strip() or "Could you confirm how you want me to proceed?"
+                    action_history.append(f"Step {step}: asked user -> {question}")
+                    return VisionOutcome(
+                        reply=question,
+                        needs_followup=True,
+                        steps_taken=step,
+                        history_summary="\n".join(action_history[-6:]),
+                    )
+
+                result = self.os_executor.execute(tool_name, args)
+                if result.get("ok"):
+                    summary = result.get("detail") or f"{tool_name} succeeded"
+                    if tool_name == "list_windows":
+                        summary = f"Listed {len(result.get('windows', []))} windows"
+                    action_history.append(f"Step {step}: {summary}")
+                    self._emit_step(summary)
+                else:
+                    err = result.get("error", "action failed")
+                    action_history.append(f"Step {step}: {tool_name} FAILED ({err})")
+                    self._emit_step(f"{tool_name} failed: {err}")
+
+                delay = self._settle_delay(tool_name)
+                if delay > 0:
+                    self.safety.sleep_interruptible(delay)
+
+        return VisionOutcome(
+            reply="Stopped after reaching the step limit so I don't loop forever. Tell me if you want me to continue.",
+            steps_taken=limit,
+            history_summary="\n".join(action_history[-6:]),
+        )

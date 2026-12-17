@@ -12,6 +12,12 @@ ERROR_PREFIXES = (
     "Groq returned",
     "Gemini API key",
     "Gemini is unavailable",
+    "Gemini is temporarily",
+    "NVIDIA API key",
+    "NVIDIA model",
+    "NVIDIA is",
+    "NVIDIA returned",
+    "NVIDIA NIM",
 )
 
 

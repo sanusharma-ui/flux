@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 from PIL import Image
 
 from backend.ai.gemini_vision import GeminiVisionAgent
+from backend.ai.nvidia_vision import NvidiaChatService, NvidiaVisionAgent
 from backend.ai.router import HybridRouter
 from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, WindowsController
 from backend.services.agent import FluxAgent
@@ -195,6 +196,128 @@ class GeminiVisionAgentTests(unittest.TestCase):
         outcome = agent.run("open chrome")
         self.assertTrue(outcome.rate_limited)
         self.assertIn("quota", outcome.reply.lower())
+
+
+class NvidiaVisionAndFailoverTests(unittest.TestCase):
+    def test_nvidia_vision_executes_openai_tool_calls(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = _mock_controller(safety)
+        points = []
+        executor = OSExecutor(controller=ctrl, safety=safety, on_action_point=lambda x, y, t: points.append((x, y, t)))
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self._payload = payload
+                self.status_code = status_code
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self):
+                return self._payload
+
+        responses = [
+            FakeResp({
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "click",
+                                "arguments": '{"x": 320, "y": 480}',
+                            },
+                        }],
+                    }
+                }]
+            }),
+            FakeResp({
+                "choices": [{
+                    "message": {
+                        "content": "Button par click kar diya hai!",
+                    }
+                }]
+            }),
+        ]
+        idx = {"i": 0}
+
+        def fake_post(_url, **_kwargs):
+            r = responses[idx["i"]]
+            idx["i"] += 1
+            return r
+
+        nv = NvidiaVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="nvapi_test",
+            model="meta/llama-4-maverick-17b-128e-instruct",
+            http_post=fake_post,
+        )
+        nv._settle_delay = lambda _tool: 0.0
+
+        outcome = nv.run("Click submit")
+        self.assertFalse(outcome.rate_limited)
+        self.assertIn("click kar diya", outcome.reply.lower())
+        self.assertEqual(points, [(320.0, 480.0, "click")])
+
+    def test_gemini_503_auto_fails_over_to_nvidia(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = _mock_controller(safety)
+        executor = OSExecutor(controller=ctrl, safety=safety)
+
+        fake_gemini_client = MagicMock()
+        fake_gemini_client.models.generate_content.side_effect = RuntimeError(
+            "503 UNAVAILABLE. This model is currently experiencing high demand."
+        )
+        gemini = GeminiVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="AIza_test",
+            model="gemini-3.8-flash",
+            client_factory=lambda _k: fake_gemini_client,
+        )
+
+        class FakeResp:
+            status_code = 200
+
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"choices": [{"message": {"content": "NVIDIA se kaam ho gaya!"}}]}
+
+        nvidia = NvidiaVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="nvapi_test",
+            model="meta/llama-4-maverick-17b-128e-instruct",
+            http_post=lambda _u, **_kw: FakeResp(),
+        )
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = ""
+        nv_chat = MagicMock(spec=NvidiaChatService)
+        nv_chat.api_key = "nvapi_test"
+
+        steps = []
+        flux = FluxAgent(
+            groq=groq,
+            safety=safety,
+            screen=_fake_screen(),
+            os_executor=executor,
+            vision=gemini,
+            nvidia_vision=nvidia,
+            nvidia_chat=nv_chat,
+            vision_provider="auto",
+            on_step=steps.append,
+        )
+        reply = flux.handle("mere screen par kya khula hai?")
+        self.assertEqual(reply, "NVIDIA se kaam ho gaya!")
+        self.assertTrue(any("switching to NVIDIA NIM" in s for s in steps))
 
 
 if __name__ == "__main__":

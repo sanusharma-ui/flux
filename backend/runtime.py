@@ -310,6 +310,9 @@ class Runtime(QObject):
 
     def _current_config_payload(self):
         return {
+            "visionProvider": config.VISION_PROVIDER,
+            "nvidiaApiKey": config.NVIDIA_API_KEY,
+            "nvidiaModel": config.NVIDIA_MODEL,
             "geminiApiKey": config.GEMINI_API_KEY,
             "geminiModel": config.GEMINI_MODEL,
             "geminiLiveModel": config.GEMINI_LIVE_MODEL,
@@ -319,12 +322,16 @@ class Runtime(QObject):
             "defaultCity": config.DEFAULT_CITY,
             "mouseTakeoverGuard": bool(config.FLUX_MOUSE_TAKEOVER_GUARD),
             "confirmSensitive": bool(config.FLUX_CONFIRM_SENSITIVE),
+            "nvidiaConfigured": bool(config.NVIDIA_API_KEY),
             "geminiConfigured": bool(config.GEMINI_API_KEY),
             "groqConfigured": bool(config.GROQ_API_KEY),
         }
 
     def _save_config_values(self, values):
         key_map = {
+            "visionProvider": "VISION_PROVIDER",
+            "nvidiaApiKey": "NVIDIA_API_KEY",
+            "nvidiaModel": "NVIDIA_MODEL",
             "geminiApiKey": "GEMINI_API_KEY",
             "geminiModel": "GEMINI_MODEL",
             "geminiLiveModel": "GEMINI_LIVE_MODEL",
@@ -345,7 +352,11 @@ class Runtime(QObject):
                 updates[env_key] = "true" if bool(raw) else "false"
             else:
                 val = str(raw).strip()
-                if env_key == "GEMINI_MODEL" and not val:
+                if env_key == "VISION_PROVIDER":
+                    val = val.lower() if val.lower() in {"auto", "nvidia", "gemini"} else "auto"
+                elif env_key == "NVIDIA_MODEL" and not val:
+                    val = "meta/llama-4-maverick-17b-128e-instruct"
+                elif env_key == "GEMINI_MODEL" and not val:
                     val = "gemini-3.8-flash"
                 elif env_key == "GEMINI_LIVE_MODEL" and not val:
                     val = "gemini-3.8-live"
@@ -387,15 +398,19 @@ class Runtime(QObject):
         self.message("API keys saved and activated.", "system")
 
     def _run_keys_test(self):
+        from backend.ai import NvidiaChatService
+
         results = {}
-        # Test Groq
-        if config.GROQ_API_KEY:
-            reply = GroqService(api_key=config.GROQ_API_KEY, model=config.GROQ_MODEL).ask(
-                "Reply with OK", system_prompt="Reply only OK."
-            )
-            results["groq"] = "OK" if not is_ai_error(reply) else reply
+        # Test NVIDIA NIM
+        if config.NVIDIA_API_KEY:
+            reply = NvidiaChatService(
+                api_key=config.NVIDIA_API_KEY,
+                model=config.NVIDIA_MODEL,
+                endpoint=config.NVIDIA_API_URL,
+            ).ask("Reply with OK", system_prompt="Reply only OK.", max_tokens=16)
+            results["nvidia"] = "OK" if not is_ai_error(reply) else reply[:140]
         else:
-            results["groq"] = "Not set"
+            results["nvidia"] = "Not set"
 
         # Test Gemini
         if config.GEMINI_API_KEY:
@@ -412,6 +427,15 @@ class Runtime(QObject):
                 results["gemini"] = str(exc)[:140]
         else:
             results["gemini"] = "Not set"
+
+        # Test Groq
+        if config.GROQ_API_KEY:
+            reply = GroqService(api_key=config.GROQ_API_KEY, model=config.GROQ_MODEL).ask(
+                "Reply with OK", system_prompt="Reply only OK."
+            )
+            results["groq"] = "OK" if not is_ai_error(reply) else reply[:140]
+        else:
+            results["groq"] = "Not set"
         return results
 
     def _finish_keys_test(self, result, error):
@@ -420,12 +444,14 @@ class Runtime(QObject):
         if error or not isinstance(result, dict):
             self.emit({"type": "keys_test_result", "ok": False, "detail": str(error or "Test failed")})
             return
+        n_ok = result.get("nvidia") == "OK"
         g_ok = result.get("gemini") == "OK"
         q_ok = result.get("groq") == "OK"
-        summary = f"Gemini: {result.get('gemini')} | Groq: {result.get('groq')}"
+        summary = f"NVIDIA: {result.get('nvidia')}\nGemini: {result.get('gemini')}\nGroq: {result.get('groq')}"
         self.emit({
             "type": "keys_test_result",
-            "ok": g_ok or q_ok,
+            "ok": n_ok or g_ok or q_ok,
+            "nvidia": result.get("nvidia", ""),
             "gemini": result.get("gemini", ""),
             "groq": result.get("groq", ""),
             "detail": summary,

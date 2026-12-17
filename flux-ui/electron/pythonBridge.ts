@@ -83,6 +83,7 @@ export class PythonBridge {
         } else if (event.type === "keys_test_result") {
           this.callbacks.onKeysTestResult({
             ok: Boolean(event.ok),
+            nvidia: typeof event.nvidia === "string" ? event.nvidia : undefined,
             gemini: typeof event.gemini === "string" ? event.gemini : undefined,
             groq: typeof event.groq === "string" ? event.groq : undefined,
             detail: typeof event.detail === "string" ? event.detail : "",

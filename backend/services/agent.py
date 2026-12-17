@@ -1,13 +1,13 @@
-"""FLUX Phase 3 Hybrid Agent: Groq fast router/chat + Gemini Vision autonomous PC control."""
+"""FLUX Triple-Hybrid Agent: Groq fast chat + Gemini & NVIDIA NIM Vision auto-failover PC control."""
 
 import re
 import time
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from backend import config
-from backend.ai import GeminiVisionAgent, HybridRouter
+from backend.ai import GeminiVisionAgent, HybridRouter, NvidiaChatService, NvidiaVisionAgent, VisionOutcome
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, WindowsController
-from backend.services.groq_service import GroqService
+from backend.services.groq_service import GroqService, is_ai_error
 
 
 CANCEL_RE = re.compile(
@@ -17,7 +17,7 @@ CANCEL_RE = re.compile(
 
 
 class FluxAgent:
-    """Routes requests between Groq (fast chat / quota saver) and Gemini Vision (full PC control)."""
+    """Routes requests across Groq (chat) and Gemini / NVIDIA NIM (vision PC control with auto-failover)."""
 
     FOLLOWUP_TTL_SECONDS = 300.0
 
@@ -29,6 +29,9 @@ class FluxAgent:
         os_executor: Optional[OSExecutor] = None,
         router: Optional[HybridRouter] = None,
         vision: Optional[GeminiVisionAgent] = None,
+        nvidia_vision: Optional[NvidiaVisionAgent] = None,
+        nvidia_chat: Optional[NvidiaChatService] = None,
+        vision_provider: Optional[str] = None,
         on_step: Optional[Callable[[str], None]] = None,
     ):
         self.safety = safety or SafetyGuard()
@@ -40,6 +43,7 @@ class FluxAgent:
         self.groq = groq or GroqService()
         self.router = router or HybridRouter(self.groq)
         self.on_step = on_step
+        self.vision_provider = (vision_provider or config.VISION_PROVIDER or "auto").strip().lower()
         self.vision = vision or GeminiVisionAgent(
             os_executor=self.os_executor,
             screen=self.screen,
@@ -48,10 +52,47 @@ class FluxAgent:
             model=config.GEMINI_MODEL,
             on_step=on_step,
         )
+        self.nvidia_vision = nvidia_vision or NvidiaVisionAgent(
+            os_executor=self.os_executor,
+            screen=self.screen,
+            safety=self.safety,
+            api_key=config.NVIDIA_API_KEY,
+            model=config.NVIDIA_MODEL,
+            endpoint=config.NVIDIA_API_URL,
+            on_step=on_step,
+        )
+        self.nvidia_chat = nvidia_chat or NvidiaChatService(
+            api_key=config.NVIDIA_API_KEY,
+            model=config.NVIDIA_MODEL,
+            endpoint=config.NVIDIA_API_URL,
+        )
         self._pending: Dict[str, Dict[str, object]] = {}
 
     def abort(self, reason: str = "Stopped by user.") -> None:
         self.safety.abort(reason)
+
+    def _emit_step(self, text: str) -> None:
+        if self.on_step:
+            try:
+                self.on_step(text)
+            except Exception:
+                pass
+
+    def _ordered_vision_providers(self) -> List[Tuple[str, object]]:
+        gemini_ready = bool(self.vision.api_key)
+        nvidia_ready = bool(self.nvidia_vision.api_key)
+        providers: List[Tuple[str, object]] = []
+        if self.vision_provider == "nvidia":
+            if nvidia_ready:
+                providers.append(("NVIDIA NIM", self.nvidia_vision))
+            if gemini_ready:
+                providers.append(("Gemini", self.vision))
+        else:
+            if gemini_ready:
+                providers.append(("Gemini", self.vision))
+            if nvidia_ready:
+                providers.append(("NVIDIA NIM", self.nvidia_vision))
+        return providers
 
     def _get_pending(self, context: str) -> Optional[Dict[str, object]]:
         entry = self._pending.get(context)
@@ -62,6 +103,25 @@ class FluxAgent:
             return None
         return entry
 
+    def _run_vision_with_failover(self, goal: str, prior_context: str) -> VisionOutcome:
+        providers = self._ordered_vision_providers()
+        if not providers:
+            return VisionOutcome(
+                reply="No Vision API key configured. Open API Keys and enter a NVIDIA NIM or Gemini key."
+            )
+
+        last_outcome: Optional[VisionOutcome] = None
+        for idx, (label, agent) in enumerate(providers):
+            self.safety.check()
+            outcome: VisionOutcome = agent.run(goal, prior_context=prior_context)
+            last_outcome = outcome
+            if not outcome.rate_limited:
+                return outcome
+            if idx + 1 < len(providers):
+                next_label = providers[idx + 1][0]
+                self._emit_step(f"{label} busy — switching to {next_label}...")
+        return last_outcome or VisionOutcome(reply="Vision providers are temporarily unavailable.")
+
     def handle(self, text: str, context: str = "desktop") -> str:
         request = text.strip()
         if not request:
@@ -70,31 +130,36 @@ class FluxAgent:
         self.safety.reset()
         pending = self._get_pending(context)
 
-        # Quick local cancel for an active confirmation/clarification without wasting tokens.
         if pending and CANCEL_RE.fullmatch(request):
             self._pending.pop(context, None)
             return "Cancelled."
 
-        has_gemini = bool(self.vision.api_key)
+        has_vision = bool(self.vision.api_key or self.nvidia_vision.api_key)
         has_groq = bool(self.groq.api_key)
 
-        if not has_gemini and not has_groq:
-            return "No AI API key configured. Open Settings -> Backend API Settings and enter Gemini and/or Groq keys."
+        if not has_vision and not has_groq:
+            return "No AI API key configured. Click 'API Keys' to enter NVIDIA NIM, Gemini, or Groq keys."
 
         try:
             self.safety.check()
             mode = self.router.classify(
                 request,
-                has_gemini=has_gemini,
+                has_vision=has_vision,
                 has_groq=has_groq,
                 has_pending_task=bool(pending),
             )
 
             if mode == "chat":
                 self._pending.pop(context, None)
-                return self.groq.ask(request)
+                if has_groq:
+                    reply = self.groq.ask(request)
+                    if not is_ai_error(reply) or not self.nvidia_chat.api_key:
+                        return reply
+                    self._emit_step("Groq unavailable — using NVIDIA NIM...")
+                if self.nvidia_chat.api_key:
+                    return self.nvidia_chat.ask(request)
+                return self._run_vision_with_failover(request, "").reply
 
-            # PC Control / Screen Vision mode via Gemini
             prior_context = ""
             effective_goal = request
             if pending:
@@ -107,7 +172,7 @@ class FluxAgent:
                     f"User replied: {request}"
                 )
 
-            outcome = self.vision.run(effective_goal, prior_context=prior_context)
+            outcome = self._run_vision_with_failover(effective_goal, prior_context)
             if outcome.needs_followup:
                 self._pending[context] = {
                     "goal": effective_goal,

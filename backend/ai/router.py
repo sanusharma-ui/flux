@@ -32,16 +32,18 @@ class HybridRouter:
         self,
         text: str,
         *,
-        has_gemini: bool,
-        has_groq: bool,
+        has_gemini: bool = False,
+        has_vision: Optional[bool] = None,
+        has_groq: bool = False,
         has_pending_task: bool = False,
     ) -> RouteMode:
-        if has_pending_task and has_gemini:
+        vision_available = has_gemini if has_vision is None else has_vision
+        if has_pending_task and vision_available:
             return "pc_control"
-        if not has_gemini:
+        if not vision_available:
             return "chat"
         if not has_groq:
-            # Only Gemini configured — let Gemini handle both screen tasks and chat directly.
+            # No separate Groq chat tier — let the vision provider handle both screen tasks and chat.
             return "pc_control"
 
         raw = self.groq.ask(
@@ -49,7 +51,7 @@ class HybridRouter:
             system_prompt=ROUTER_SYSTEM_PROMPT,
         )
         if is_ai_error(raw):
-            # If Groq fails transiently, let Gemini handle the request.
+            # If Groq fails transiently, let the vision provider handle the request.
             return "pc_control"
 
         parsed = self._parse_mode(raw)

@@ -8,11 +8,24 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 APP_NAME = os.getenv("ASSISTANT_NAME", "FLUX")
 
-# Hybrid AI providers: Gemini (Vision / Live Screen Control) + Groq (Fast Text / Quota Saver)
+# Vision provider priority: "auto" (Gemini -> NVIDIA failover), "nvidia" (NVIDIA first), "gemini" (Gemini first)
+VISION_PROVIDER = os.getenv("VISION_PROVIDER", "auto").strip().lower()
+if VISION_PROVIDER not in {"auto", "nvidia", "gemini"}:
+    VISION_PROVIDER = "auto"
+
+# NVIDIA NIM (OpenAI-compatible Vision + Chat via build.nvidia.com)
+NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-4-maverick-17b-128e-instruct").strip()
+NVIDIA_API_URL = os.getenv(
+    "NVIDIA_API_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
+).rstrip("/")
+
+# Gemini (Screen Vision + Phase 4 Live Audio/Video Stream)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
+# Groq (Fast Multilingual Chat & Quota Saver)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 GROQ_API_URL = os.getenv(
