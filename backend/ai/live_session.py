@@ -35,6 +35,7 @@ _VISUAL_MUTATION_TOOLS = {
 
 
 LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
+Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection, inspect the correct app/pane again rather than repeating coordinates.
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 
 CORE RULES:
@@ -44,7 +45,7 @@ CORE RULES:
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
-   - HONEST VERIFICATION: After every visual action, a fresh verification frame is captured and sent immediately, and the tool result includes `screen_changed` (`true`/`false`) and `diff_score` (plus `focused_element` when available). NEVER claim an action succeeded (such as "searching now" or "results are loading") if `tool_result.screen_changed` is `false` or if you did not confirm the text/UI updated in the fresh verification frame — instead, immediately inspect with `find_ui_elements` or try a shortcut or grid-guided click to fix it.
+   - HONEST VERIFICATION: After a visual action, inspect the fresh frame and relevant UI or focus state to confirm the intended outcome. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
    - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
 4. HARD SAFETY:
    - {safety_rule}
@@ -1020,11 +1021,17 @@ class GeminiLiveSession:
                                 )
                             result["screen_changed"] = changed
                             result["diff_score"] = diff_score
+                            if name == "scroll":
+                                result["effect_verified"] = False
+                                result["verification_required"] = "Inspect content movement in the target pane; screen diff alone is not proof. If unchanged, inspect target or boundary before retrying."
+                                trace("LIVE", "scroll_verification", "Wheel delivered; content movement requires visual verification", level="info" if changed else "warn", meta={"tool": name, "call_id": str(call_id or ""), "screen_changed": changed, "diff_score": diff_score, "effect_verified": False})
                         except asyncio.CancelledError:
                             raise
-                        except Exception:
+                        except Exception as exc:
                             # Never let a screen-capture error break tool response delivery.
-                            pass
+                            result["effect_verified"] = False
+                            result["verification_error"] = str(exc)
+                            trace("LIVE", "verification_error", f"Cannot verify {name}: {exc}", level="error", meta={"tool": name, "call_id": str(call_id or "")})
                 finally:
                     if is_visual_mutation:
                         self._visual_action_in_progress = False

@@ -508,6 +508,8 @@ class NvidiaVisionAgent:
                         history_entry += f" | available: {avail}"
                     action_history.append(history_entry)
                     self._emit_step(f"{tool_name} failed: {err}")
+                    # Do not execute dependent calls after a failed action.
+                    break
 
                 delay = self._settle_delay(tool_name)
                 if delay > 0:

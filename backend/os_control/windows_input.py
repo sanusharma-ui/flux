@@ -12,6 +12,7 @@ import webbrowser
 
 from backend.os_control.safety import SafetyGuard, SafetyViolation
 from backend.os_control.screen import norm_to_pixel
+from backend.telemetry import trace
 
 
 # Ensure process is Per-Monitor DPI aware so screen capture and cursor pixels align 1:1.
@@ -210,11 +211,50 @@ class WindowsController:
         self.user32.GetCursorPos(ctypes.byref(pt))
         return int(pt.x), int(pt.y)
 
+    def _window_at_pixel(self, px: int, py: int) -> Dict[str, object]:
+        if os.name != "nt":
+            raise RuntimeError("Window hit testing requires Windows.")
+        api = ctypes.WinDLL("user32")
+        api.WindowFromPoint.argtypes = [wintypes.POINT]
+        api.WindowFromPoint.restype = wintypes.HWND
+        api.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        api.GetAncestor.restype = wintypes.HWND
+        api.GetForegroundWindow.restype = wintypes.HWND
+        api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        api.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        child = api.WindowFromPoint(wintypes.POINT(px, py))
+        root = api.GetAncestor(child, 2) if child else None
+        pid = wintypes.DWORD()
+        title = ctypes.create_unicode_buffer(512)
+        if root:
+            api.GetWindowThreadProcessId(root, ctypes.byref(pid))
+            api.GetWindowTextW(root, title, len(title))
+        return {"hwnd": int(root or 0), "foreground": int(api.GetForegroundWindow() or 0),
+                "pid": int(pid.value), "title": title.value}
+
+    def validate_pointer_target(self, nx: float, ny: float) -> None:
+        nx = self.safety.validate_norm_coord(nx, "x")
+        ny = self.safety.validate_norm_coord(ny, "y")
+        px, py = norm_to_pixel(nx, ny, *self.get_screen_size())
+        hit = self._window_at_pixel(px, py)
+        ui_pid = os.environ.get("FLUX_UI_PID", "")
+        reason = ""
+        if ui_pid and str(hit["pid"]) == ui_pid:
+            reason = "Target is the FLUX interface. Focus the user's intended app and inspect its content area."
+        elif not hit["hwnd"] or hit["hwnd"] != hit["foreground"]:
+            reason = "Target point is outside the foreground window or covered by another window. Focus the intended app and inspect again."
+        trace("OS", "pointer_target", reason or "Target belongs to foreground window", level="warn" if reason else "info",
+              meta={"x": nx, "y": ny, **hit, "accepted": not bool(reason)})
+        if reason:
+            raise SafetyViolation(reason)
+
     def _send_inputs(self, items: List[INPUT]) -> None:
         if not self.user32 or not items:
             return
         arr = (INPUT * len(items))(*items)
-        self.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT))
+        sent = int(self.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT)))
+        if sent != len(items):
+            raise RuntimeError(f"Windows accepted {sent}/{len(items)} input events; target may be unavailable or elevated.")
 
     def _abs_mouse_coords(self, px: int, py: int) -> Tuple[int, int]:
         w, h = self.get_screen_size()
@@ -247,8 +287,10 @@ class WindowsController:
         if btn not in {"left", "right", "middle"}:
             raise SafetyViolation(f"Unsupported mouse button: {button!r}")
         count = max(1, min(3, int(clicks)))
+        self.validate_pointer_target(nx, ny)
         px, py = self.move(nx, ny)
         self.safety.sleep_interruptible(0.01)
+        self.validate_pointer_target(nx, ny)
 
         down_flag, up_flag = {
             "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -301,8 +343,15 @@ class WindowsController:
         return (x1, y1), (x2, y2)
 
     def scroll(self, amount: int, nx: Optional[float] = None, ny: Optional[float] = None) -> int:
+        if nx is None or ny is None:
+            raise SafetyViolation("Scroll requires x and y inside the intended scrollable content area.")
+        if int(amount) == 0:
+            raise SafetyViolation("Scroll amount must be nonzero.")
+        self.validate_pointer_target(nx, ny)
         if nx is not None and ny is not None:
             self.move(nx, ny)
+            self.safety.sleep_interruptible(0.08)
+        self.validate_pointer_target(nx, ny)
         self.safety.check()
         # Positive = scroll up, negative = scroll down; 1 notch = 120 WHEEL_DELTA.
         clamped = max(-25, min(25, int(amount)))
@@ -431,13 +480,21 @@ class WindowsController:
         needle = query.strip().lower()
         if not needle:
             raise SafetyViolation("Window title query cannot be empty.")
-        for win in self.list_windows(limit=60):
+        windows = self.list_windows(limit=60)
+        exact = [win for win in windows if str(win["title"]).lower() == needle]
+        matches = exact or [win for win in windows if needle in str(win["title"]).lower()]
+        if len(matches) > 1:
+            raise SafetyViolation("Multiple windows match; choose an exact, unambiguous window title.")
+        for win in matches:
             title = str(win["title"])
             if needle in title.lower():
                 hwnd = int(win["hwnd"])
                 if self.user32:
                     self.user32.ShowWindow(hwnd, SW_RESTORE)
                     self.user32.SetForegroundWindow(hwnd)
+                    self.safety.sleep_interruptible(0.1)
+                    if self.get_active_window().get("hwnd") != hwnd:
+                        raise RuntimeError("Windows did not focus the requested window; no follow-up input should be sent.")
                 return title
         raise RuntimeError(f"No visible window matching {query!r} was found.")
 

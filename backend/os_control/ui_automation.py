@@ -837,21 +837,24 @@ class UIAutomationInspector:
         except Exception:
             return None
 
-        best_score = 0.0
-        best_elem: Optional[Dict[str, Any]] = None
-        best_len = 10**9
-
+        ranked: List[Tuple[float, Dict[str, Any]]] = []
         for elem in elements:
             sc = score_element_match(elem, q, control_type=ct)
             if sc < self.RESOLVE_MIN_SCORE:
                 continue
-            name_len = len(str(elem.get("name", "")))
-            if sc > best_score or (sc == best_score and name_len < best_len):
-                best_score = sc
-                best_elem = elem
-                best_len = name_len
-
-        return _compact_element(best_elem) if best_elem is not None else None
+            ranked.append((sc, elem))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if not ranked:
+            return None
+        # Similar matches at different positions are not a reliable target.
+        # Let the caller inspect the candidates rather than guessing.
+        best_score, best = ranked[0]
+        for score, candidate in ranked[1:]:
+            if best_score - score >= 5.0:
+                break
+            if (candidate.get("x"), candidate.get("y")) != (best.get("x"), best.get("y")):
+                return None
+        return _compact_element(best)
 
     def get_focused_element(self, timeout_s: float = 0.15) -> Optional[Dict[str, Any]]:
         """Return the currently keyboard-focused UI element as {name, control_type, x, y}, or None."""

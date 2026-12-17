@@ -139,6 +139,25 @@ class HybridRouterTests(unittest.TestCase):
 
 
 class GeminiVisionAgentTests(unittest.TestCase):
+    def test_failed_click_stops_dependent_typing(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        executor = MagicMock()
+        executor.controller.get_active_window.return_value = {"title": "App"}
+        executor.controller.list_windows.return_value = []
+        executor.execute.return_value = {"ok": False, "error": "ambiguous target"}
+        client = MagicMock()
+        client.models.generate_content.side_effect = [
+            SimpleNamespace(function_calls=[
+                SimpleNamespace(name="click_element", args={"query": "Search"}),
+                SimpleNamespace(name="type_text", args={"text": "hello"}),
+            ], text=""),
+            SimpleNamespace(function_calls=[], text="Could not identify the target."),
+        ]
+        agent = GeminiVisionAgent(os_executor=executor, screen=_fake_screen(), safety=safety,
+                                  api_key="test", client_factory=lambda _key: client)
+        agent.run("Search for hello")
+        executor.execute.assert_called_once_with("click_element", {"query": "Search"})
+
     def test_multistep_observe_act_verify_loop_and_action_points(self):
         safety = SafetyGuard(mouse_takeover_enabled=False)
         ctrl = _mock_controller(safety)

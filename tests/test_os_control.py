@@ -149,11 +149,9 @@ class UIAutomationInspectorTests(unittest.TestCase):
         s_prefix_text = score_element_match(elements[4], "Subscribe")
         self.assertGreater(s_exact, s_prefix_text)
 
-        # Alias + input hint prioritizes Edit search box when asking for "search bar"
+        # Multiple similar search fields must be disambiguated before clicking.
         resolved_search_bar = inspector.resolve_element("search bar")
-        self.assertIsNotNone(resolved_search_bar)
-        self.assertEqual(resolved_search_bar["control_type"], "Edit")
-        self.assertIn("search", resolved_search_bar["name"].lower())
+        self.assertIsNone(resolved_search_bar)
 
         # Control type filter alias ("input" -> Edit, "btn" -> Button)
         edits = inspector.find_ui_elements(query="search", control_type="input")
@@ -179,6 +177,15 @@ class UIAutomationInspectorTests(unittest.TestCase):
         self.assertEqual(inspector.find_ui_elements("Search"), [])
         self.assertIsNone(inspector.resolve_element("Search"))
         self.assertIsNone(inspector.get_focused_element())
+
+    def test_duplicate_targets_are_not_clicked_by_name(self):
+        elements = [
+            {"name": "Open", "control_type": "Button", "x": 100, "y": 100},
+            {"name": "Open", "control_type": "Button", "x": 500, "y": 500},
+        ]
+        inspector = UIAutomationInspector(element_provider=lambda _t: elements)
+        self.assertIsNone(inspector.resolve_element("Open"))
+        self.assertEqual(len(inspector.find_ui_elements("Open")), 2)
 
 
 class SafetyGuardTests(unittest.TestCase):
@@ -272,6 +279,38 @@ class OSExecutorTests(unittest.TestCase):
         self.assertEqual(points[-1], (500.0, 500.0, "click"))
         ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1)
 
+    def test_scroll_requires_target_and_reports_delivery_not_success(self):
+        from unittest.mock import patch
+        executor, ctrl, *_ = self._mock_executor()
+        for args in ({"amount": -3}, {"amount": -3, "x": 500}, {"amount": 0, "x": 500, "y": 500}):
+            self.assertFalse(executor.execute("scroll", args)["ok"])
+        ctrl.scroll.assert_not_called()
+        ctrl.scroll.return_value = -3
+        with patch("backend.os_control.executor.trace") as monitor:
+            result = executor.execute("scroll", {"amount": -3, "x": 500, "y": 600, "target_window": "Notepad"})
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["effect_verified"])
+        self.assertIn("not yet verified", result["detail"])
+        ctrl.scroll.assert_called_once_with(-3, nx=500, ny=600)
+        self.assertTrue(any(call.args[1] == "scroll_attempt" for call in monitor.call_args_list))
+
+    def test_scroll_wheel_direction_and_rejected_input(self):
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.user32 = MagicMock()
+        ctrl.move = MagicMock()
+        ctrl.validate_pointer_target = MagicMock()
+        ctrl.user32.SendInput.return_value = 1
+        self.assertEqual(ctrl.scroll(-3, 400, 600), -3)
+        ctrl.move.assert_called_once_with(400, 600)
+        events = ctrl.user32.SendInput.call_args.args[1]
+        import ctypes
+        self.assertEqual(ctypes.c_int32(events[0].mi.mouseData).value, -360)
+        ctrl.user32.SendInput.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "accepted 0/1"):
+            ctrl.scroll(3, 400, 600)
+
+    def test_dispatches_text_hotkey_and_windows(self):
+        executor, ctrl, *_ = self._mock_executor()
         res = executor.execute("type_text", {"text": "नमस्ते FLUX", "press_enter": True})
         self.assertTrue(res["ok"])
         ctrl.type_text.assert_called_once_with("नमस्ते FLUX", press_enter=True)
@@ -286,6 +325,44 @@ class OSExecutorTests(unittest.TestCase):
         bad = executor.execute("rm_rf_system", {})
         self.assertFalse(bad["ok"])
         self.assertIn("Unknown OS tool", bad["error"])
+
+    def test_scroll_rejects_wrong_app(self):
+        executor, ctrl, *_ = self._mock_executor()
+        result = executor.execute("scroll", {"amount": -3, "x": 500, "y": 500, "target_window": "File Explorer"})
+        self.assertFalse(result["ok"])
+        ctrl.scroll.assert_not_called()
+
+    def test_pointer_blocks_flux_and_occluded_targets(self):
+        from unittest.mock import patch
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.get_screen_size = MagicMock(return_value=(1920, 1080))
+        ctrl._window_at_pixel = MagicMock(return_value={"hwnd": 10, "foreground": 10, "pid": 123, "title": ""})
+        ctrl.move = MagicMock()
+        ctrl._send_inputs = MagicMock()
+        with patch.dict("os.environ", {"FLUX_UI_PID": "123"}), patch("backend.os_control.windows_input.trace") as monitor:
+            with self.assertRaisesRegex(SafetyViolation, "FLUX interface"):
+                ctrl.click(500, 500)
+            with self.assertRaisesRegex(SafetyViolation, "FLUX interface"):
+                ctrl.scroll(-3, 500, 500)
+            self.assertFalse(monitor.call_args.kwargs["meta"]["accepted"])
+        ctrl._send_inputs.assert_not_called()
+        ctrl.move.assert_not_called()
+        ctrl._window_at_pixel.return_value = {"hwnd": 20, "foreground": 10, "pid": 321, "title": "Other"}
+        with self.assertRaisesRegex(SafetyViolation, "outside the foreground"):
+            ctrl.validate_pointer_target(500, 500)
+        ctrl._window_at_pixel.return_value["foreground"] = 20
+        ctrl.validate_pointer_target(500, 500)
+
+    def test_named_click_rejects_moving_target(self):
+        executor, ctrl, *_ = self._mock_executor()
+        executor.ui_inspector.resolve_element = MagicMock(side_effect=[
+            {"name": "Open", "control_type": "Button", "x": 100, "y": 200},
+            {"name": "Open", "control_type": "Button", "x": 100, "y": 300},
+        ])
+        result = executor.execute("click_element", {"query": "Open"})
+        self.assertFalse(result["ok"])
+        self.assertIn("target changed", result["error"])
+        ctrl.click.assert_not_called()
 
     def test_find_ui_elements_and_click_element_hit_miss_and_focused_element(self):
         focused = {"name": "Search YouTube", "control_type": "Edit", "x": 450, "y": 58}

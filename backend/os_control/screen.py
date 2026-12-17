@@ -137,8 +137,8 @@ class ScreenCapture:
 
     def __init__(
         self,
-        max_edge: int = 1024,
-        jpeg_quality: int = 68,
+        max_edge: int = 1600,
+        jpeg_quality: int = 80,
         diff_threshold: float = 2.0,
         grabber: Optional[Callable[[], Image.Image]] = None,
         draw_grid: bool = False,

@@ -31,12 +31,13 @@ VISION_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a fast autonomous Windows PC-co
 You see live screenshots of the user's primary Windows desktop and control the PC via function calls.
 
 CORE RULES:
+0. TARGET WINDOW: Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window when needed, then inspect a fresh screen. Scroll requires the exact target_window title and coordinates inside its intended content pane, not its toolbar or navigation sidebar. If pointer_target rejects an action, re-observe and choose the correct app/pane rather than repeating the same coordinates.
 1. LANGUAGE & BREVITY: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1 short sentence) for low latency and ignore faint background noise or unclear murmurs.
 2. COORDINATE GRID & PRECISION: Every screenshot has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge ticks/lines to pinpoint exact (x, y) centers when clicking by coordinates.
 3. UI AUTOMATION FIRST & FAST BATCHED EXECUTION:
    - Prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Prefer fast, reliable tools and universal shortcuts: `open_app` to launch apps, `open_url` for websites, `focus_window` to switch to an open app, `/` (`press_key("/")`) on YouTube to focus the search bar instantly, `Ctrl+L` (`hotkey(["ctrl", "l"])`) in browsers for the address bar, and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
-   - BATCH 2 to 4 obvious sequential actions into ONE single turn whenever safe to avoid extra round-trips (e.g. `open_app("Notepad")` + `wait(0.6)` + `type_text("Hello")`, or `click_element("Search")` + `type_text("query", press_enter=True)`, or `focus_window("Chrome")` + `hotkey(["ctrl", "l"])` + `type_text("youtube.com", press_enter=True)`), then verify on the next screenshot.
+   - After a click, app launch, or window change, observe the fresh screenshot and confirm the target and focus before dependent actions. Do not batch typing after an unverified click or app launch. If matching elements are ambiguous, inspect the candidates and choose using their labels and screen position; ask the user if the intended target remains unclear.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
    - NEVER claim a task is complete until you verify it visually on the latest screenshot.
    - NEVER use `click` or `type_text` to reply to the user inside the FLUX chat window — your final text reply is ALREADY displayed automatically in FLUX chat!
@@ -383,6 +384,9 @@ class GeminiVisionAgent:
                         history_entry += f" | available: {avail}"
                     action_history.append(history_entry)
                     self._emit_step(f"{tool_name} failed: {err}")
+                    # Later calls may depend on this action, including typing after a click.
+                    # Re-observe instead of executing the remainder of a stale batch.
+                    break
 
                 delay = self._settle_delay(tool_name)
                 if delay > 0:

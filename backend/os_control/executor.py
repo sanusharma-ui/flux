@@ -76,15 +76,16 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "scroll",
-        "description": "Scroll the mouse wheel. Positive amount scrolls up, negative scrolls down.",
+        "description": "Hover inside the intended scrollable content pane and send wheel input. Positive amount scrolls up, negative scrolls down. Choose x,y from the latest screen, away from overlays and toolbars. Verify content movement afterward; input delivery alone does not prove scrolling.",
         "parameters": {
             "type": "object",
             "properties": {
                 "amount": {"type": "integer", "description": "Wheel notches (-25 to 25). Positive = up, negative = down."},
-                "x": {"type": "number", "description": "Optional normalized X coordinate to hover before scrolling."},
-                "y": {"type": "number", "description": "Optional normalized Y coordinate to hover before scrolling."},
+                "target_window": {"type": "string", "description": "Exact title of the intended foreground app window from list_windows. Focus it first; never select FLUX chat as the task target."},
+                "x": {"type": "number", "description": "Normalized X inside target scrollable pane."},
+                "y": {"type": "number", "description": "Normalized Y inside target scrollable pane."},
             },
-            "required": ["amount"],
+            "required": ["amount", "x", "y", "target_window"],
         },
     },
     {
@@ -311,13 +312,20 @@ class OSExecutor:
                 detail = f"Dragged from {start} to {end}"
 
             elif name == "scroll":
+                target_window = str(params.get("target_window", "")).strip()
+                active_title = str(self.controller.get_active_window().get("title", "")).strip()
+                if not target_window or target_window.casefold() != active_title.casefold():
+                    raise SafetyViolation("Scroll target_window must match the intended foreground window title. Use list_windows and focus_window, then inspect the content pane.")
                 amount = int(params["amount"])
                 nx = params.get("x")
                 ny = params.get("y")
+                if nx is None or ny is None or amount == 0:
+                    raise SafetyViolation("Choose x,y inside the scrollable pane and a nonzero amount; no scroll input sent.")
+                trace("OS", "scroll_attempt", "Sending wheel input to target pane", meta={"x": nx, "y": ny, "amount": amount, "active_window": self.controller.get_active_window().get("title", "")})
                 if nx is not None and ny is not None:
                     self._notify_point(nx, ny, name)
                 moved = self.controller.scroll(amount, nx=nx, ny=ny)
-                detail = f"Scrolled {'up' if moved > 0 else 'down'} ({abs(moved)} notches)"
+                detail = f"Wheel input sent {'up' if moved > 0 else 'down'} ({abs(moved)} notches); content movement not yet verified"
 
             elif name == "type_text":
                 text = str(params["text"])
@@ -426,9 +434,12 @@ class OSExecutor:
                 control_type = str(params.get("control_type", "") or "").strip()
                 raw_clicks = params.get("clicks", 1)
                 clicks = max(1, min(3, int(1 if raw_clicks is None else raw_clicks)))
+                before_window = self.controller.get_active_window()
                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 if match is None:
-                    raw_avail = self.ui_inspector.find_ui_elements(query="", control_type="", limit=12)
+                    raw_avail = self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=12)
+                    if not raw_avail:
+                        raw_avail = self.ui_inspector.find_ui_elements(query="", control_type="", limit=12)
                     available = [
                         {
                             "name": e["name"],
@@ -438,7 +449,7 @@ class OSExecutor:
                         }
                         for e in raw_avail[:12]
                     ]
-                    detail = f"No visible UI element matching {query!r} found in active window."
+                    detail = f"No unambiguous visible UI element matching {query!r} found in active window; inspect candidates before acting."
                     self.safety.log_action(name, detail, ok=False)
                     trace(
                         "OS",
@@ -456,6 +467,12 @@ class OSExecutor:
                         "active_window": self.controller.get_active_window().get("title", ""),
                     }
 
+                after_window = self.controller.get_active_window()
+                if before_window.get("hwnd") != after_window.get("hwnd"):
+                    raise SafetyViolation("Foreground window changed while resolving the target; inspect the screen again.")
+                refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                if refreshed != match:
+                    raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                 nx, ny = match["x"], match["y"]
                 self._notify_point(nx, ny, "click_element")
                 px, py = self.controller.click(nx, ny, button="left", clicks=clicks)
@@ -505,6 +522,9 @@ class OSExecutor:
                 fe = self._safe_focused_element(timeout_s=0.12)
                 if fe is not None:
                     result["focused_element"] = fe
+            if name == "scroll":
+                result["effect_verified"] = False
+                result["verification_required"] = "Confirm content moved in the intended pane before claiming success. If unchanged, inspect target or scroll boundary."
             return result
 
         except AbortRequested as exc:

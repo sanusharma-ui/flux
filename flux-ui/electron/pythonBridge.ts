@@ -68,7 +68,7 @@ export class PythonBridge {
       cwd: root,
       windowsHide: true,
       stdio: "pipe",
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", FLUX_UI_PID: String(process.pid) },
     });
 
     this.child = child;
