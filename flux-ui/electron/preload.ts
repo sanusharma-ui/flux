@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { FluxBridgeApi, FluxSettings, FluxSnapshot } from "../src/shared/types";
+import type { ActionPoint, FluxBridgeApi, FluxSettings, FluxSnapshot } from "../src/shared/types";
 
 const api: FluxBridgeApi = {
   getSnapshot: () => ipcRenderer.invoke("flux:get-snapshot"),
@@ -28,6 +28,11 @@ const api: FluxBridgeApi = {
     const wrapped = (_event: Electron.IpcRendererEvent, text: string) => listener(text);
     ipcRenderer.on("flux:speech-reply", wrapped);
     return () => ipcRenderer.removeListener("flux:speech-reply", wrapped);
+  },
+  onActionPoint: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, point: ActionPoint) => listener(point);
+    ipcRenderer.on("flux:action-point", wrapped);
+    return () => ipcRenderer.removeListener("flux:action-point", wrapped);
   },
 };
 

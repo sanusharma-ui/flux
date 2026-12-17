@@ -220,6 +220,15 @@ app.whenReady().then(() => {
       telegramConnected = isConnected;
       syncAll();
     },
+    onActionPoint: (x, y, tool) => {
+      windows?.broadcast("flux:action-point", {
+        id: randomUUID(),
+        x,
+        y,
+        tool,
+        timestamp: Date.now(),
+      });
+    },
     onDisconnect: (reason) => {
       connected = false;
       telegramConnected = false;

@@ -12,6 +12,8 @@ class RuntimeTests(unittest.TestCase):
         script = '''
 from backend import config
 config.TELEGRAM_ENABLED = False
+config.GEMINI_API_KEY = ""
+config.GROQ_API_KEY = "gsk_test"
 from backend.services.groq_service import GroqService
 GroqService.ask = lambda self, prompt, system_prompt=None: 'Bridge reply: नमस्ते'
 from backend.runtime import main

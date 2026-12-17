@@ -9,6 +9,7 @@ export interface PythonBridgeCallbacks {
   onMessage: (role: MessageRole, text: string) => void;
   onState: (status: FluxStatus) => void;
   onTelegramState: (connected: boolean) => void;
+  onActionPoint: (x: number, y: number, tool: string) => void;
   onDisconnect: (reason: string) => void;
 }
 
@@ -62,6 +63,13 @@ export class PythonBridge {
           this.callbacks.onState(status);
         } else if (event.type === "telegram_state" && typeof event.connected === "boolean") {
           this.callbacks.onTelegramState(event.connected);
+        } else if (
+          event.type === "action_point" &&
+          typeof event.x === "number" &&
+          typeof event.y === "number" &&
+          typeof event.tool === "string"
+        ) {
+          this.callbacks.onActionPoint(event.x, event.y, event.tool);
         }
       } catch {
         // Ignore malformed stdout lines from child process.

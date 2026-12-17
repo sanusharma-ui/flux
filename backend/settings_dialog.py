@@ -54,7 +54,7 @@ class SettingsDialog(QDialog):
 
         model_row = QHBoxLayout()
         self.gemini_model_input = QLineEdit(config.GEMINI_MODEL)
-        self.gemini_model_input.setPlaceholderText("gemini-2.5-flash")
+        self.gemini_model_input.setPlaceholderText("gemini-3.8-flash")
         self.gemini_live_model_input = QLineEdit(config.GEMINI_LIVE_MODEL)
         self.gemini_live_model_input.setPlaceholderText("gemini-3.8-live")
         model_row.addWidget(self.gemini_model_input)
@@ -221,7 +221,7 @@ class SettingsDialog(QDialog):
 
         settings_map = {
             "GEMINI_API_KEY": self.gemini_key_input.text().strip(),
-            "GEMINI_MODEL": self.gemini_model_input.text().strip() or "gemini-2.5-flash",
+            "GEMINI_MODEL": self.gemini_model_input.text().strip() or "gemini-3.8-flash",
             "GEMINI_LIVE_MODEL": self.gemini_live_model_input.text().strip() or "gemini-3.8-live",
             "GROQ_API_KEY": self.groq_key_input.text().strip(),
             "GROQ_MODEL": self.groq_model_input.text().strip() or "llama-3.3-70b-versatile",

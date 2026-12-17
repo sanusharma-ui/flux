@@ -45,6 +45,14 @@ export interface FluxSnapshot {
   messages: ChatMessage[];
 }
 
+export interface ActionPoint {
+  id: string;
+  x: number; // 0..1000 normalized
+  y: number; // 0..1000 normalized
+  tool: string;
+  timestamp: number;
+}
+
 export interface FluxBridgeApi {
   getSnapshot: () => Promise<FluxSnapshot>;
   sendChat: (text: string) => Promise<boolean>;
@@ -61,6 +69,7 @@ export interface FluxBridgeApi {
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
   onFocusComposer: (listener: () => void) => () => void;
   onSpeechReply: (listener: (text: string) => void) => () => void;
+  onActionPoint: (listener: (point: ActionPoint) => void) => () => void;
 }
 
 declare global {

@@ -10,7 +10,7 @@ APP_NAME = os.getenv("ASSISTANT_NAME", "FLUX")
 
 # Hybrid AI providers: Gemini (Vision / Live Screen Control) + Groq (Fast Text / Quota Saver)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()

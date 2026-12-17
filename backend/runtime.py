@@ -87,14 +87,28 @@ class Runtime(QObject):
         )
         self.screen = ScreenCapture()
         self.controller = WindowsController(safety=self.safety)
-        self.os_executor = OSExecutor(controller=self.controller, safety=self.safety)
+        self.os_executor = OSExecutor(
+            controller=self.controller,
+            safety=self.safety,
+            on_action_point=self._emit_action_point,
+        )
         self.groq = GroqService()
         self.agent = FluxAgent(
             groq=self.groq,
             safety=self.safety,
             screen=self.screen,
             os_executor=self.os_executor,
+            on_step=self._emit_step,
         )
+
+    def _emit_action_point(self, nx, ny, tool):
+        if not self.closing and not self.safety.is_aborted:
+            self.emit({"type": "action_point", "x": round(float(nx), 2), "y": round(float(ny), 2), "tool": str(tool)})
+
+    def _emit_step(self, text):
+        if not self.closing and not self.safety.is_aborted:
+            self.state("working")
+            self.message(text, "system")
 
     def message(self, text, role="system"):
         self.emit({"type": "message", "role": role, "text": str(text)})

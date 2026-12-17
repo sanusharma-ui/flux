@@ -1,0 +1,201 @@
+"""Unit tests for Phase 3 Hybrid Router, Gemini Vision PC-Control loop, and FluxAgent."""
+
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock
+
+from PIL import Image
+
+from backend.ai.gemini_vision import GeminiVisionAgent
+from backend.ai.router import HybridRouter
+from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, WindowsController
+from backend.services.agent import FluxAgent
+from backend.services.groq_service import GroqService
+
+
+def _fake_screen() -> ScreenCapture:
+    return ScreenCapture(
+        max_edge=640,
+        jpeg_quality=60,
+        grabber=lambda: Image.new("RGB", (1920, 1080), (18, 18, 22)),
+    )
+
+
+def _mock_controller(safety: SafetyGuard) -> MagicMock:
+    ctrl = MagicMock(spec=WindowsController)
+    ctrl.safety = safety
+    ctrl.open_app.return_value = "WhatsApp"
+    ctrl.click.return_value = (400, 220)
+    ctrl.type_text.return_value = 5
+    ctrl.get_active_window.return_value = {"title": "WhatsApp", "hwnd": 1}
+    ctrl.list_windows.return_value = [{"title": "WhatsApp", "hwnd": 1}]
+    ctrl.wait.return_value = 0.05
+    return ctrl
+
+
+class HybridRouterTests(unittest.TestCase):
+    def test_routes_chat_to_groq_and_pc_tasks_to_gemini(self):
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = "gsk_test"
+        groq.ask.side_effect = ['{"mode":"chat"}', '{"mode":"pc_control"}']
+        router = HybridRouter(groq)
+
+        self.assertEqual(
+            router.classify("Quantum physics kya hai?", has_gemini=True, has_groq=True),
+            "chat",
+        )
+        self.assertEqual(
+            router.classify("WhatsApp khol kar Rahul ko hello bhejo", has_gemini=True, has_groq=True),
+            "pc_control",
+        )
+
+    def test_pending_followup_skips_router_and_routes_to_pc_control(self):
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = "gsk_test"
+        router = HybridRouter(groq)
+        self.assertEqual(
+            router.classify("haan bhej do", has_gemini=True, has_groq=True, has_pending_task=True),
+            "pc_control",
+        )
+        groq.ask.assert_not_called()
+
+    def test_fallbacks_when_one_provider_missing(self):
+        groq = MagicMock(spec=GroqService)
+        router = HybridRouter(groq)
+        self.assertEqual(router.classify("open chrome", has_gemini=False, has_groq=True), "chat")
+        self.assertEqual(router.classify("hello", has_gemini=True, has_groq=False), "pc_control")
+
+
+class GeminiVisionAgentTests(unittest.TestCase):
+    def test_multistep_observe_act_verify_loop_and_action_points(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = _mock_controller(safety)
+        points = []
+        steps = []
+        executor = OSExecutor(controller=ctrl, safety=safety, on_action_point=lambda x, y, t: points.append((x, y, t)))
+
+        responses = [
+            SimpleNamespace(
+                function_calls=[SimpleNamespace(name="open_app", args={"name": "WhatsApp"})],
+                text="",
+            ),
+            SimpleNamespace(
+                function_calls=[
+                    SimpleNamespace(name="click", args={"x": 210, "y": 150}),
+                    SimpleNamespace(name="type_text", args={"text": "Rahul", "press_enter": True}),
+                ],
+                text="",
+            ),
+            SimpleNamespace(
+                function_calls=[],
+                text="WhatsApp khol kar Rahul ki chat open kar di hai.",
+            ),
+        ]
+        call_idx = {"i": 0}
+
+        fake_client = MagicMock()
+
+        def fake_generate_content(**_kwargs):
+            resp = responses[call_idx["i"]]
+            call_idx["i"] += 1
+            return resp
+
+        fake_client.models.generate_content.side_effect = fake_generate_content
+
+        agent = GeminiVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="AIza_test",
+            model="gemini-3.8-flash",
+            on_step=steps.append,
+            client_factory=lambda _key: fake_client,
+        )
+        # Skip real settle sleeps in unit test
+        agent._settle_delay = lambda _tool: 0.0
+
+        outcome = agent.run("WhatsApp me Rahul ki chat kholo")
+        self.assertFalse(outcome.needs_followup)
+        self.assertIn("Rahul", outcome.reply)
+        self.assertEqual(outcome.steps_taken, 2)
+        ctrl.open_app.assert_called_once_with("WhatsApp")
+        ctrl.click.assert_called_once_with(210, 150, button="left", clicks=1)
+        ctrl.type_text.assert_called_once_with("Rahul", press_enter=True)
+        self.assertEqual(points, [(210.0, 150.0, "click")])
+        self.assertEqual(len(steps), 3)
+
+    def test_ask_user_followup_and_cancel_in_flux_agent(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = _mock_controller(safety)
+        executor = OSExecutor(controller=ctrl, safety=safety)
+
+        groq = MagicMock(spec=GroqService)
+        groq.api_key = "gsk_test"
+        groq.ask.return_value = '{"mode":"pc_control"}'
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [
+            SimpleNamespace(
+                function_calls=[SimpleNamespace(name="ask_user", args={"question": "Kya main Rahul ko 'Happy Birthday' bhej du?"})],
+                text="",
+            ),
+            SimpleNamespace(
+                function_calls=[SimpleNamespace(name="click", args={"x": 920, "y": 930})],
+                text="",
+            ),
+            SimpleNamespace(
+                function_calls=[],
+                text="Message bhej diya!",
+            ),
+        ]
+
+        vision = GeminiVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="AIza_test",
+            model="gemini-3.8-flash",
+            client_factory=lambda _key: fake_client,
+        )
+        vision._settle_delay = lambda _tool: 0.0
+
+        flux = FluxAgent(groq=groq, safety=safety, screen=_fake_screen(), os_executor=executor, vision=vision)
+
+        reply1 = flux.handle("Rahul ko happy birthday bhej do")
+        self.assertIn("bhej du", reply1)
+
+        reply2 = flux.handle("haan bhej do")
+        self.assertEqual(reply2, "Message bhej diya!")
+        ctrl.click.assert_called_once_with(920, 930, button="left", clicks=1)
+
+        # Now test local cancel without hitting API
+        fake_client.models.generate_content.side_effect = [
+            SimpleNamespace(
+                function_calls=[SimpleNamespace(name="ask_user", args={"question": "Confirm delete?"})],
+                text="",
+            )
+        ]
+        flux.handle("delete temp file")
+        self.assertEqual(flux.handle("mat karo"), "Cancelled.")
+
+    def test_rate_limit_and_invalid_key_errors_are_clear(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        executor = OSExecutor(controller=_mock_controller(safety), safety=safety)
+
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = RuntimeError("429 RESOURCE_EXHAUSTED quota exceeded")
+        agent = GeminiVisionAgent(
+            os_executor=executor,
+            screen=_fake_screen(),
+            safety=safety,
+            api_key="AIza_test",
+            model="gemini-3.8-flash",
+            client_factory=lambda _key: fake_client,
+        )
+        outcome = agent.run("open chrome")
+        self.assertTrue(outcome.rate_limited)
+        self.assertIn("quota", outcome.reply.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
