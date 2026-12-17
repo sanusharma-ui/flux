@@ -171,21 +171,52 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "required": ["seconds"],
         },
     },
+    {
+        "name": "highlight_screen",
+        "description": (
+            "Skydive Guidance Mode: draw a glowing highlight box and callout label on the user's screen "
+            "WITHOUT clicking, to visually show where a button, menu, or setting is located."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "Center X coordinate (0 to 1000)."},
+                "y": {"type": "number", "description": "Center Y coordinate (0 to 1000)."},
+                "label": {"type": "string", "description": "Short guidance label (e.g. 'Click Dark Mode here')."},
+                "width": {"type": "number", "description": "Optional box width in 0..1000 units (default 110)."},
+                "height": {"type": "number", "description": "Optional box height in 0..1000 units (default 55)."},
+                "duration": {"type": "number", "description": "Seconds to keep highlight visible (2 to 15, default 6)."},
+            },
+            "required": ["x", "y", "label"],
+        },
+    },
+    {
+        "name": "clear_highlights",
+        "description": "Clear all visual guidance highlight boxes from the screen overlay.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 ]
 
 
 class OSExecutor:
-    """Dispatches validated OS tool calls with safety checks and optional action-point hooks."""
+    """Dispatches validated OS tool calls with safety checks and optional visual overlay hooks."""
 
     def __init__(
         self,
         controller: Optional[WindowsController] = None,
         safety: Optional[SafetyGuard] = None,
         on_action_point: Optional[Callable[[float, float, str], None]] = None,
+        on_highlight: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_clear_highlights: Optional[Callable[[], None]] = None,
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point
+        self.on_highlight = on_highlight
+        self.on_clear_highlights = on_clear_highlights
 
     def _notify_point(self, nx: float, ny: float, tool: str) -> None:
         if self.on_action_point:
@@ -284,6 +315,39 @@ class OSExecutor:
             elif name == "wait":
                 waited = self.controller.wait(float(params.get("seconds", 1.0)))
                 detail = f"Waited {waited:.2f}s"
+
+            elif name == "highlight_screen":
+                nx = SafetyGuard.validate_norm_coord(params["x"], "x")
+                ny = SafetyGuard.validate_norm_coord(params["y"], "y")
+                label = str(params.get("label", "")).strip() or "Look here"
+                raw_w = params.get("width", 110)
+                raw_h = params.get("height", 55)
+                raw_dur = params.get("duration", 6)
+                width = max(30.0, min(500.0, float(110 if raw_w is None else raw_w)))
+                height = max(24.0, min(400.0, float(55 if raw_h is None else raw_h)))
+                duration = max(2.0, min(15.0, float(6 if raw_dur is None else raw_dur)))
+                payload = {
+                    "x": round(nx, 2),
+                    "y": round(ny, 2),
+                    "width": round(width, 2),
+                    "height": round(height, 2),
+                    "label": label[:120],
+                    "duration": round(duration, 2),
+                }
+                if self.on_highlight:
+                    try:
+                        self.on_highlight(payload)
+                    except Exception:
+                        pass
+                detail = f"Highlighted ({payload['x']}, {payload['y']}): {payload['label']}"
+
+            elif name == "clear_highlights":
+                if self.on_clear_highlights:
+                    try:
+                        self.on_clear_highlights()
+                    except Exception:
+                        pass
+                detail = "Cleared screen guidance highlights"
 
             else:
                 raise SafetyViolation(f"Unknown OS tool: {tool_name!r}")

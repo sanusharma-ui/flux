@@ -296,6 +296,10 @@
     background: var(--accent-amber-soft);
   }
 
+  .status-chip--live .status-chip-dot {
+    box-shadow: 0 0 8px rgba(255, 176, 32, 0.85);
+  }
+
   .status-chip--paused .status-chip-dot {
     background: var(--text-muted);
   }
@@ -500,17 +504,15 @@
     color: var(--text-muted);
   }
 
-  /* Single-line muted SYS telemetry — NO card, NO border */
+  /* Single-line muted SYS telemetry — NO card, NO border (wraps if long so errors stay readable) */
   .sys-line {
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.4;
     color: var(--text-primary);
-    opacity: 0.5;
+    opacity: 0.6;
     padding: 1px 2px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    word-break: break-word;
   }
 
   /* Compact User & FLUX Message Bubbles */
@@ -615,6 +617,10 @@
     background: var(--accent-amber-soft);
   }
 
+  .quick-chip.is-live {
+    box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.42), 0 0 12px rgba(255, 176, 32, 0.16);
+  }
+
   .chip-dot {
     width: 5px;
     height: 5px;
@@ -624,6 +630,13 @@
 
   .chip-dot.is-on {
     background: var(--accent-amber);
+  }
+
+  .chip-dot.is-live {
+    width: 6px;
+    height: 6px;
+    background: var(--accent-amber);
+    box-shadow: 0 0 8px rgba(255, 176, 32, 0.9);
   }
 
   /* Unified Input Bar (Left Mic inside + Input + Right Send) */
@@ -684,6 +697,27 @@
   .input-icon-btn.is-listening {
     color: var(--accent-amber);
     background: var(--accent-amber-soft);
+  }
+
+  .input-icon-btn.is-live-mic {
+    color: var(--accent-amber);
+    background: var(--accent-amber-soft);
+    box-shadow: 0 0 12px rgba(255, 176, 32, 0.34), inset 0 0 0 1px rgba(255, 176, 32, 0.45);
+  }
+
+  .input-icon-btn.is-live-mic:hover:not(:disabled) {
+    background: rgba(255, 176, 32, 0.22);
+    color: var(--accent-amber);
+  }
+
+  .input-icon-btn.is-muted {
+    color: var(--accent-red);
+    background: var(--accent-red-soft);
+  }
+
+  .input-icon-btn.is-muted:hover:not(:disabled) {
+    background: rgba(255, 77, 77, 0.22);
+    color: var(--accent-red);
   }
 
   .input-icon-btn--send:not(:disabled) {
@@ -1129,6 +1163,127 @@
     box-shadow: 0 0 8px var(--aura-pill-accent);
   }
 
+  .aura-pill--live {
+    border-color: rgba(255, 176, 32, 0.65);
+    color: var(--accent-amber);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.58), 0 0 16px rgba(255, 176, 32, 0.24);
+  }
+
+  .aura-pill--live .aura-pill-dot {
+    background: var(--accent-amber);
+    box-shadow: 0 0 10px var(--accent-amber);
+  }
+
+  /* Skydive-style Visual Guidance Highlight Box (100% click-through) */
+  .guidance-box {
+    position: fixed;
+    translate: -50% -50%;
+    pointer-events: none;
+    box-sizing: border-box;
+    min-width: 28px;
+    min-height: 24px;
+    z-index: 4;
+  }
+
+  .guidance-spotlight {
+    position: absolute;
+    inset: 0;
+    border-radius: 10px;
+    background: rgba(255, 176, 32, 0.06);
+    border: 1px solid rgba(255, 176, 32, 0.28);
+    box-shadow:
+      0 0 22px rgba(255, 176, 32, 0.24),
+      inset 0 0 18px rgba(255, 176, 32, 0.14);
+    pointer-events: none;
+  }
+
+  .guidance-corner {
+    position: absolute;
+    width: 14px;
+    height: 14px;
+    pointer-events: none;
+    border-color: var(--accent-amber);
+    border-style: solid;
+    border-width: 0;
+    filter: drop-shadow(0 0 6px rgba(255, 176, 32, 0.85));
+  }
+
+  .guidance-corner--tl {
+    top: -2px;
+    left: -2px;
+    border-top-width: 2.5px;
+    border-left-width: 2.5px;
+    border-top-left-radius: 6px;
+  }
+
+  .guidance-corner--tr {
+    top: -2px;
+    right: -2px;
+    border-top-width: 2.5px;
+    border-right-width: 2.5px;
+    border-top-right-radius: 6px;
+  }
+
+  .guidance-corner--bl {
+    bottom: -2px;
+    left: -2px;
+    border-bottom-width: 2.5px;
+    border-left-width: 2.5px;
+    border-bottom-left-radius: 6px;
+  }
+
+  .guidance-corner--br {
+    bottom: -2px;
+    right: -2px;
+    border-bottom-width: 2.5px;
+    border-right-width: 2.5px;
+    border-bottom-right-radius: 6px;
+  }
+
+  .guidance-label {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    left: 50%;
+    translate: -50% 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 280px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: rgba(11, 11, 13, 0.94);
+    border: 1px solid rgba(255, 176, 32, 0.62);
+    color: var(--text-primary);
+    font-family: var(--font-ui);
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1.25;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.58), 0 0 14px rgba(255, 176, 32, 0.22);
+    pointer-events: none;
+  }
+
+  .guidance-label--below {
+    top: calc(100% + 10px);
+    bottom: auto;
+  }
+
+  .guidance-label-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--accent-amber);
+    box-shadow: 0 0 8px var(--accent-amber);
+  }
+
+  .guidance-label-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   /* Live Skydive-style click/action target ripple */
   .action-target {
     position: fixed;
@@ -1189,6 +1344,23 @@
 
     .aura-pill-dot {
       animation: aura-blink 1.6s ease-in-out infinite;
+    }
+
+    .status-chip--live .status-chip-dot,
+    .chip-dot.is-live {
+      animation: live-dot-pulse 1.3s ease-in-out infinite;
+    }
+
+    .input-icon-btn.is-live-mic {
+      animation: live-mic-glow 1.8s ease-in-out infinite;
+    }
+
+    .guidance-box {
+      animation: guidance-in 200ms ease-out both;
+    }
+
+    .guidance-spotlight {
+      animation: guidance-pulse 1.9s ease-in-out infinite;
     }
   }
 }
@@ -1292,5 +1464,50 @@
   }
   50% {
     opacity: 1;
+  }
+}
+
+@keyframes live-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    scale: 0.92;
+  }
+  50% {
+    opacity: 1;
+    scale: 1.15;
+  }
+}
+
+@keyframes live-mic-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 8px rgba(255, 176, 32, 0.22), inset 0 0 0 1px rgba(255, 176, 32, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(255, 176, 32, 0.5), inset 0 0 0 1px rgba(255, 176, 32, 0.65);
+  }
+}
+
+@keyframes guidance-in {
+  from {
+    opacity: 0;
+    scale: 0.92;
+  }
+  to {
+    opacity: 1;
+    scale: 1;
+  }
+}
+
+@keyframes guidance-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+    box-shadow: 0 0 18px rgba(255, 176, 32, 0.18), inset 0 0 14px rgba(255, 176, 32, 0.1);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 28px rgba(255, 176, 32, 0.34), inset 0 0 22px rgba(255, 176, 32, 0.2);
   }
 }

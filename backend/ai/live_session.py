@@ -1,0 +1,904 @@
+"""Phase 4 Gemini Live API bidirectional audio + screen video + non-blocking OS tool session."""
+
+import asyncio
+import base64
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Set
+
+import numpy as np
+
+from backend import config
+from backend.os_control import (
+    AbortRequested,
+    OSExecutor,
+    SafetyGuard,
+    ScreenCapture,
+    TOOL_DECLARATIONS,
+)
+
+
+LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
+You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
+
+CORE RULES:
+1. MULTILINGUAL VOICE: Automatically understand and reply naturally in the user's spoken or typed language (English, Hindi, Hinglish, Marathi, or any of the 70+ languages supported by Gemini Live). Keep spoken responses warm, natural, and concise (1-2 short sentences unless explaining something detailed).
+2. COORDINATES: All screen coordinates (x, y) are normalized from 0 to 1000, where (0, 0) is the top-left corner and (1000, 1000) is the bottom-right corner of the live desktop video stream. Aim accurately at the center of visible UI controls.
+3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
+   - ACTION MODE: When the user asks you to perform a task on the PC (e.g. open an app/website, click, type, scroll, switch windows, play media), call the OS tools (`open_app`, `open_url`, `focus_window`, `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type_text`, `press_key`, `hotkey`, `list_windows`, `wait`). Prefer `open_app`, `open_url`, `focus_window`, and `hotkey` when faster and more reliable than clicking. Verify visually on subsequent screen frames before claiming completion.
+   - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
+4. HARD SAFETY:
+   - {safety_rule}
+   - NEVER enter passwords, OTPs, banking PINs, or payment card details autonomously.
+   - NEVER click empty corners like (0, 0) or type replies into the FLUX HUD itself — your spoken voice and transcript already reach the user automatically."""
+
+
+def _resample_pcm16(samples: np.ndarray, src_rate: int, dst_rate: int = 16000) -> bytes:
+    """Resample 1D int16 mono PCM samples to little-endian int16 bytes at dst_rate."""
+    mono = np.asarray(samples).reshape(-1)
+    if mono.size == 0:
+        return b""
+    if src_rate <= 0 or src_rate == dst_rate:
+        return mono.astype("<i2", copy=False).tobytes()
+    output_count = max(1, int(round(mono.size * float(dst_rate) / float(src_rate))))
+    src_positions = np.arange(mono.size, dtype=np.float64) / float(src_rate)
+    dst_positions = np.arange(output_count, dtype=np.float64) / float(dst_rate)
+    resampled = np.interp(dst_positions, src_positions, mono.astype(np.float64))
+    return np.clip(np.round(resampled), -32768, 32767).astype("<i2").tobytes()
+
+
+def _put_drop_oldest(queue: asyncio.Queue, item: Any) -> None:
+    """Enqueue an item without blocking; drop the oldest entry if the queue is full."""
+    if queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
+class GeminiLiveSession:
+    """Manages a live Gemini WebSocket session in a dedicated daemon thread with asyncio."""
+
+    INPUT_SAMPLE_RATE = 16000
+    OUTPUT_SAMPLE_RATE = 24000
+    INPUT_CHANNELS = 1
+    OUTPUT_CHANNELS = 1
+    VIDEO_FPS = 1.0
+    VIDEO_KEEPALIVE_SEC = 4.0
+    MAX_PLAYBACK_BUFFER_BYTES = OUTPUT_SAMPLE_RATE * 2 * 10  # 10s of 24kHz mono PCM16
+
+    def __init__(
+        self,
+        os_executor: OSExecutor,
+        safety: SafetyGuard,
+        *,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        screen: Optional[ScreenCapture] = None,
+        on_transcript: Optional[Callable[[str, str], None]] = None,
+        on_state: Optional[Callable[[bool, bool], None]] = None,
+        on_step: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        client_factory: Optional[Callable[[str], Any]] = None,
+        audio_enabled: bool = True,
+        video_enabled: bool = True,
+        video_interval: float = 1.0,
+        video_keepalive: float = 4.0,
+    ):
+        self.os_executor = os_executor
+        self.safety = safety
+        self.api_key = api_key if api_key is not None else config.GEMINI_API_KEY
+        self.model = model or config.GEMINI_LIVE_MODEL
+        self.screen = screen or ScreenCapture(
+            max_edge=1024,
+            jpeg_quality=65,
+            diff_threshold=2.2,
+        )
+        self.on_transcript = on_transcript
+        self.on_state = on_state
+        self.on_step = on_step
+        self.on_error = on_error
+        self._client_factory = client_factory
+        self.audio_enabled = bool(audio_enabled)
+        self.video_enabled = bool(video_enabled)
+        self.video_interval = max(0.05, float(video_interval))
+        self.video_keepalive = max(0.2, float(video_keepalive))
+
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._session: Any = None
+        self._stop_event = threading.Event()
+        self._ready_event = threading.Event()
+        self._async_stop: Optional[asyncio.Event] = None
+        self._send_lock: Optional[asyncio.Lock] = None
+        self._tool_lock: Optional[asyncio.Lock] = None
+        self._active = False
+        self._muted = False
+        self._sent_mute_end = False
+
+        self._speaker_queue: Optional[asyncio.Queue] = None
+        self._mic_queue: Optional[asyncio.Queue] = None
+        self._playback_lock = threading.Lock()
+        self._playback_buffer = bytearray()
+        self._pending_texts: List[str] = []
+
+        self._input_transcript_buf: List[str] = []
+        self._output_transcript_buf: List[str] = []
+        self._cancelled_tool_ids: Set[str] = set()
+        self._tool_tasks: Set[asyncio.Task] = set()
+        self._interruption_count = 0
+
+    @property
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    @property
+    def is_muted(self) -> bool:
+        with self._lock:
+            return self._muted
+
+    @property
+    def speaker_queue(self) -> Optional[asyncio.Queue]:
+        return self._speaker_queue
+
+    def wait_until_ready(self, timeout: float = 5.0) -> bool:
+        """Wait for the live session WebSocket connection to become ready."""
+        return self._ready_event.wait(timeout)
+
+    def _emit_transcript(self, role: str, text: str) -> None:
+        cleaned = str(text or "").strip()
+        if cleaned and self.on_transcript:
+            try:
+                self.on_transcript(role, cleaned)
+            except Exception:
+                pass
+
+    def _emit_state(self, active: bool, muted: bool) -> None:
+        if self.on_state:
+            try:
+                self.on_state(bool(active), bool(muted))
+            except Exception:
+                pass
+
+    def _emit_step(self, text: str) -> None:
+        cleaned = str(text or "").strip()
+        if cleaned and self.on_step:
+            try:
+                self.on_step(cleaned)
+            except Exception:
+                pass
+
+    def _emit_error(self, text: str) -> None:
+        cleaned = str(text or "").strip()
+        if cleaned and self.on_error:
+            try:
+                self.on_error(cleaned)
+            except Exception:
+                pass
+
+    def _build_system_instruction(self) -> str:
+        if self.safety.confirm_sensitive:
+            rule = (
+                "Before clicking final Send on a message/email, deleting files, or submitting a payment/order, "
+                "pause and ask the user verbally for brief confirmation unless they already explicitly confirmed."
+            )
+        else:
+            rule = (
+                "Sensitive confirmation is OFF; you may complete messaging tasks directly, "
+                "but still never enter passwords, OTPs, or payment details."
+            )
+        return LIVE_SYSTEM_PROMPT_TEMPLATE.format(safety_rule=rule)
+
+    def _build_tools(self) -> List[Any]:
+        from google.genai import types
+
+        declarations = [
+            types.FunctionDeclaration(
+                name=item["name"],
+                description=item["description"],
+                parameters_json_schema=item["parameters"],
+                behavior=types.Behavior.NON_BLOCKING,
+            )
+            for item in TOOL_DECLARATIONS
+        ]
+        return [types.Tool(function_declarations=declarations)]
+
+    def _build_live_config(self) -> Any:
+        from google.genai import types
+
+        return types.LiveConnectConfig(
+            response_modalities=[types.Modality.AUDIO],
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            context_window_compression=types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            tools=self._build_tools(),
+            system_instruction=types.Content(
+                parts=[types.Part(text=self._build_system_instruction())]
+            ),
+        )
+
+    def _get_client(self) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory(self.api_key)
+        from google import genai
+
+        return genai.Client(api_key=self.api_key)
+
+    def start(self) -> bool:
+        """Start the Gemini Live session in a dedicated daemon thread (non-blocking)."""
+        with self._lock:
+            if self._active and self._thread and self._thread.is_alive():
+                return True
+            if not self.api_key and self._client_factory is None:
+                missing_key = True
+            else:
+                missing_key = False
+                self._stop_event.clear()
+                self._ready_event.clear()
+                self._active = True
+                self._muted = False
+                self._sent_mute_end = False
+                self._pending_texts.clear()
+                self._input_transcript_buf.clear()
+                self._output_transcript_buf.clear()
+                self._cancelled_tool_ids.clear()
+                self._interruption_count = 0
+                with self._playback_lock:
+                    self._playback_buffer.clear()
+                self._thread = threading.Thread(
+                    target=self._thread_main,
+                    name="flux-gemini-live",
+                    daemon=True,
+                )
+                thread = self._thread
+
+        if missing_key:
+            self._emit_error("Gemini API key is not configured. Open API Keys and enter GEMINI_API_KEY.")
+            self._emit_state(False, False)
+            return False
+
+        self._emit_state(True, False)
+        thread.start()
+        return True
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """Stop the live session cleanly, flush speaker audio immediately, and join the thread."""
+        with self._lock:
+            was_active = self._active
+            self._stop_event.set()
+            self._active = False
+            self._muted = False
+            self._pending_texts.clear()
+            loop = self._loop
+            async_stop = self._async_stop
+            thread = self._thread
+
+        self._clear_speaker_queue()
+
+        if loop is not None and not loop.is_closed():
+            def _signal_stop() -> None:
+                self._drain_speaker_queue_nowait()
+                if async_stop is not None:
+                    async_stop.set()
+                for task in list(self._tool_tasks):
+                    task.cancel()
+
+            try:
+                loop.call_soon_threadsafe(_signal_stop)
+            except RuntimeError:
+                pass
+
+        if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=max(0.1, float(timeout)))
+
+        with self._lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
+
+        if was_active:
+            self._emit_state(False, False)
+
+    def set_muted(self, muted: bool) -> None:
+        """Mute or unmute microphone audio streaming. Sends audio_stream_end=True once on mute."""
+        target = bool(muted)
+        should_send_end = False
+        with self._lock:
+            prev = self._muted
+            self._muted = target
+            active = self._active
+            loop = self._loop
+            session = self._session
+            if target and not prev and active and not self._sent_mute_end:
+                self._sent_mute_end = True
+                should_send_end = True
+            elif not target:
+                self._sent_mute_end = False
+
+        if should_send_end and loop is not None and not loop.is_closed() and session is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(self._send_audio_stream_end(session), loop)
+            except RuntimeError:
+                pass
+
+        self._emit_state(active, target if active else False)
+
+    def send_text(self, text: str) -> bool:
+        """Send a real-time user text message into the active Gemini Live session."""
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            if not self._active or self._stop_event.is_set():
+                return False
+            loop = self._loop
+            session = self._session
+            if loop is None or loop.is_closed() or session is None:
+                self._pending_texts.append(cleaned)
+                return True
+
+        try:
+            asyncio.run_coroutine_threadsafe(self._send_text_async(session, cleaned), loop)
+            return True
+        except RuntimeError:
+            return False
+
+    def _drain_speaker_queue_nowait(self) -> None:
+        queue = self._speaker_queue
+        if queue is None:
+            return
+        while True:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+    def _clear_speaker_queue(self) -> None:
+        """Immediately flush both the playback buffer and async speaker queue."""
+        with self._playback_lock:
+            self._playback_buffer.clear()
+
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self._drain_speaker_queue_nowait()
+            return
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is loop:
+            self._drain_speaker_queue_nowait()
+        else:
+            try:
+                loop.call_soon_threadsafe(self._drain_speaker_queue_nowait)
+            except RuntimeError:
+                self._drain_speaker_queue_nowait()
+
+    def _enqueue_speaker_audio(self, raw_data: Any) -> None:
+        if self._speaker_queue is None:
+            return
+        if isinstance(raw_data, (bytes, bytearray, memoryview)):
+            chunk = bytes(raw_data)
+        elif isinstance(raw_data, str):
+            try:
+                chunk = base64.b64decode(raw_data)
+            except Exception:
+                return
+        else:
+            return
+        if chunk:
+            _put_drop_oldest(self._speaker_queue, chunk)
+
+    def _flush_input_transcript(self) -> None:
+        if not self._input_transcript_buf:
+            return
+        text = "".join(self._input_transcript_buf).strip()
+        self._input_transcript_buf.clear()
+        if text:
+            self._emit_transcript("user", text)
+
+    def _flush_output_transcript(self) -> None:
+        if not self._output_transcript_buf:
+            return
+        text = "".join(self._output_transcript_buf).strip()
+        self._output_transcript_buf.clear()
+        if text:
+            self._emit_transcript("flux", text)
+
+    async def _send_realtime(self, session: Any, **kwargs: Any) -> None:
+        if self._async_stop is not None and self._async_stop.is_set():
+            return
+        lock = self._send_lock
+        if lock is not None:
+            async with lock:
+                await session.send_realtime_input(**kwargs)
+        else:
+            await session.send_realtime_input(**kwargs)
+
+    async def _send_text_async(self, session: Any, text: str) -> None:
+        try:
+            await self._send_realtime(session, text=text)
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._emit_error(f"Live text send failed: {exc}")
+
+    async def _send_audio_stream_end(self, session: Any) -> None:
+        try:
+            await self._send_realtime(session, audio_stream_end=True)
+        except Exception:
+            pass
+
+    async def _send_tool_response(self, session: Any, function_responses: List[Any]) -> None:
+        if not function_responses:
+            return
+        lock = self._send_lock
+        if lock is not None:
+            async with lock:
+                await session.send_tool_response(function_responses=function_responses)
+        else:
+            await session.send_tool_response(function_responses=function_responses)
+
+    async def _video_stream_loop(self, session: Any) -> None:
+        """Stream ~1 FPS primary desktop JPEG frames on visual change or 4s keepalive."""
+        if not self.video_enabled:
+            return
+
+        from google.genai import types
+
+        try:
+            self.screen.reset_diff()
+        except Exception:
+            pass
+
+        last_sent_at = 0.0
+        while self._async_stop is not None and not self._async_stop.is_set() and not self.safety.is_aborted:
+            started = time.monotonic()
+            try:
+                frame = await asyncio.to_thread(self.screen.capture)
+                now = time.monotonic()
+                should_send = (
+                    last_sent_at == 0.0
+                    or bool(frame.changed)
+                    or (now - last_sent_at) >= self.video_keepalive
+                )
+                if should_send and frame.jpeg_bytes and not self._async_stop.is_set():
+                    await self._send_realtime(
+                        session,
+                        video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
+                    )
+                    last_sent_at = now
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Keep live audio running even if one screen capture fails (e.g. UAC desktop).
+                pass
+
+            elapsed = time.monotonic() - started
+            wait_for = max(0.02, self.video_interval - elapsed)
+            try:
+                await asyncio.wait_for(self._async_stop.wait(), timeout=wait_for)
+                break
+            except asyncio.TimeoutError:
+                continue
+
+    async def _mic_input_loop(self, session: Any) -> None:
+        """Stream 16kHz 16-bit mono PCM microphone audio; send audio_stream_end=True once on mute."""
+        if not self.audio_enabled:
+            return
+
+        from google.genai import types
+
+        try:
+            import sounddevice as sd
+        except ImportError:
+            self._emit_error("Live microphone requires sounddevice.")
+            return
+
+        loop = asyncio.get_running_loop()
+        mic_queue = self._mic_queue
+        if mic_queue is None:
+            return
+
+        try:
+            device = sd.default.device[0]
+            if device is None or device < 0:
+                raise RuntimeError("No default microphone input device found.")
+            info = sd.query_devices(device, "input")
+            if int(info.get("max_input_channels", 0)) < 1:
+                raise RuntimeError("Default audio device has no microphone input.")
+            native_rate = int(info.get("default_samplerate") or self.INPUT_SAMPLE_RATE)
+            blocksize = max(160, int(round(native_rate * 0.1)))
+        except Exception as exc:
+            self._emit_error(f"Live microphone unavailable (text + vision still active): {exc}")
+            return
+
+        def _audio_callback(indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+            if self._stop_event.is_set() or self.is_muted:
+                return
+            pcm_bytes = _resample_pcm16(indata, native_rate, self.INPUT_SAMPLE_RATE)
+            if pcm_bytes and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_put_drop_oldest, mic_queue, pcm_bytes)
+                except RuntimeError:
+                    pass
+
+        stream = None
+        try:
+            stream = sd.InputStream(
+                samplerate=native_rate,
+                device=device,
+                channels=self.INPUT_CHANNELS,
+                dtype="int16",
+                blocksize=blocksize,
+                callback=_audio_callback,
+            )
+            stream.start()
+        except Exception as exc:
+            self._emit_error(f"Could not open microphone stream: {exc}")
+            return
+
+        was_streaming = False
+        try:
+            while self._async_stop is not None and not self._async_stop.is_set() and not self.safety.is_aborted:
+                if self.is_muted:
+                    while True:
+                        try:
+                            mic_queue.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                    send_end = False
+                    with self._lock:
+                        if was_streaming and not self._sent_mute_end:
+                            self._sent_mute_end = True
+                            send_end = True
+                    if send_end:
+                        await self._send_audio_stream_end(session)
+                    was_streaming = False
+                    try:
+                        await asyncio.wait_for(self._async_stop.wait(), timeout=0.05)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+
+                try:
+                    chunk = await asyncio.wait_for(mic_queue.get(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    continue
+
+                if self.is_muted or self._async_stop.is_set():
+                    continue
+
+                await self._send_realtime(
+                    session,
+                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
+                )
+                was_streaming = True
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+    async def _speaker_output_loop(self) -> None:
+        """Play 24kHz 16-bit mono PCM audio from _speaker_queue with instant barge-in flush."""
+        if not self.audio_enabled:
+            return
+
+        try:
+            import sounddevice as sd
+        except ImportError:
+            self._emit_error("Live speaker output requires sounddevice.")
+            return
+
+        speaker_queue = self._speaker_queue
+        if speaker_queue is None:
+            return
+
+        def _output_callback(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+            needed_bytes = frames * 2
+            with self._playback_lock:
+                available = len(self._playback_buffer)
+                if available >= needed_bytes:
+                    raw = bytes(self._playback_buffer[:needed_bytes])
+                    del self._playback_buffer[:needed_bytes]
+                elif available > 0:
+                    raw = bytes(self._playback_buffer) + (b"\x00" * (needed_bytes - available))
+                    self._playback_buffer.clear()
+                else:
+                    raw = b"\x00" * needed_bytes
+            outdata[:, 0] = np.frombuffer(raw, dtype="<i2")
+
+        stream = None
+        try:
+            stream = sd.OutputStream(
+                samplerate=self.OUTPUT_SAMPLE_RATE,
+                channels=self.OUTPUT_CHANNELS,
+                dtype="int16",
+                blocksize=480,  # 20ms blocks at 24kHz for snappy interruption cut-off
+                callback=_output_callback,
+            )
+            stream.start()
+        except Exception as exc:
+            self._emit_error(f"Could not open speaker output stream: {exc}")
+            return
+
+        try:
+            while self._async_stop is not None and not self._async_stop.is_set():
+                try:
+                    chunk = await asyncio.wait_for(speaker_queue.get(), timeout=0.1)
+                except asyncio.TimeoutError:
+                    continue
+                if not chunk or self._async_stop.is_set():
+                    continue
+                # Ensure even byte alignment for 16-bit PCM
+                if len(chunk) % 2 == 1:
+                    chunk = chunk[:-1]
+                if not chunk:
+                    continue
+                with self._playback_lock:
+                    self._playback_buffer.extend(chunk)
+                    excess = len(self._playback_buffer) - self.MAX_PLAYBACK_BUFFER_BYTES
+                    if excess > 0:
+                        excess += excess % 2
+                        del self._playback_buffer[:excess]
+        except asyncio.CancelledError:
+            raise
+        finally:
+            with self._playback_lock:
+                self._playback_buffer.clear()
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _spawn_tool_calls(self, session: Any, calls: List[Any]) -> None:
+        task = asyncio.create_task(self._execute_tool_calls(session, calls))
+        self._tool_tasks.add(task)
+        task.add_done_callback(self._tool_tasks.discard)
+
+    async def _execute_tool_calls(self, session: Any, calls: List[Any]) -> None:
+        from google.genai import types
+
+        lock = self._tool_lock
+        if lock is None:
+            return
+
+        async with lock:
+            for call in calls:
+                if self._async_stop is not None and self._async_stop.is_set():
+                    return
+                call_id = getattr(call, "id", None)
+                if call_id is not None and str(call_id) in self._cancelled_tool_ids:
+                    self._cancelled_tool_ids.discard(str(call_id))
+                    continue
+
+                name = str(getattr(call, "name", "") or "").strip()
+                raw_args = getattr(call, "args", None)
+                args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                if not name:
+                    continue
+
+                try:
+                    result = await asyncio.to_thread(self.os_executor.execute, name, args)
+                except AbortRequested as exc:
+                    self._emit_error(str(exc))
+                    if self._async_stop is not None:
+                        self._async_stop.set()
+                    return
+                except Exception as exc:
+                    result = {"ok": False, "action": name, "error": str(exc)}
+
+                if isinstance(result, dict):
+                    if result.get("ok"):
+                        summary = str(result.get("detail") or f"{name} succeeded")
+                        if name == "list_windows":
+                            summary = f"Listed {len(result.get('windows', []))} windows"
+                        self._emit_step(summary)
+                    else:
+                        self._emit_step(f"{name} failed: {result.get('error', 'unknown error')}")
+                else:
+                    result = {"ok": True, "result": str(result)}
+
+                if call_id is not None and str(call_id) in self._cancelled_tool_ids:
+                    self._cancelled_tool_ids.discard(str(call_id))
+                    continue
+
+                if self._async_stop is not None and self._async_stop.is_set():
+                    return
+
+                fn_response = types.FunctionResponse(
+                    id=call_id,
+                    name=name,
+                    response=result,
+                )
+                try:
+                    await self._send_tool_response(session, [fn_response])
+                except Exception as exc:
+                    if not self._stop_event.is_set():
+                        self._emit_error(f"Live tool response send failed: {exc}")
+
+    async def _receive_loop(self, session: Any) -> None:
+        """Process all incoming Gemini Live events (audio, transcripts, interruptions, tool calls)."""
+        try:
+            while self._async_stop is not None and not self._async_stop.is_set() and not self.safety.is_aborted:
+                got_any = False
+                saw_turn_complete = False
+                async for response in session.receive():
+                    got_any = True
+                    if self._async_stop.is_set() or self.safety.is_aborted:
+                        break
+
+                    # 1. Handle tool call cancellations
+                    cancellation = getattr(response, "tool_call_cancellation", None)
+                    if cancellation is not None:
+                        ids = getattr(cancellation, "ids", None) or []
+                        for cid in ids:
+                            self._cancelled_tool_ids.add(str(cid))
+
+                    # 2. Handle server_content — process ALL parts and fields in every event
+                    content = getattr(response, "server_content", None)
+                    if content is not None:
+                        if getattr(content, "interrupted", None) is True:
+                            self._interruption_count += 1
+                            self._clear_speaker_queue()
+                            self._flush_output_transcript()
+
+                        in_tr = getattr(content, "input_transcription", None)
+                        in_text = getattr(in_tr, "text", None) if in_tr is not None else None
+                        if in_text:
+                            if self._output_transcript_buf:
+                                self._flush_output_transcript()
+                            self._input_transcript_buf.append(str(in_text))
+
+                        model_turn = getattr(content, "model_turn", None)
+                        parts = getattr(model_turn, "parts", None) if model_turn is not None else None
+                        if parts:
+                            if self._input_transcript_buf:
+                                self._flush_input_transcript()
+                            for part in parts:
+                                inline = getattr(part, "inline_data", None)
+                                if inline is not None and getattr(inline, "data", None):
+                                    self._enqueue_speaker_audio(inline.data)
+
+                        out_tr = getattr(content, "output_transcription", None)
+                        out_text = getattr(out_tr, "text", None) if out_tr is not None else None
+                        if out_text:
+                            if self._input_transcript_buf:
+                                self._flush_input_transcript()
+                            self._output_transcript_buf.append(str(out_text))
+
+                        if getattr(content, "turn_complete", False):
+                            saw_turn_complete = True
+                            self._flush_input_transcript()
+                            self._flush_output_transcript()
+                        elif getattr(content, "generation_complete", False):
+                            self._flush_input_transcript()
+                            self._flush_output_transcript()
+
+                    # 3. Handle asynchronous tool calls (NON_BLOCKING)
+                    tool_call = getattr(response, "tool_call", None)
+                    fn_calls = getattr(tool_call, "function_calls", None) if tool_call is not None else None
+                    if fn_calls:
+                        self._flush_input_transcript()
+                        self._spawn_tool_calls(session, list(fn_calls))
+
+                # google-genai AsyncSession.receive() exits after turn_complete; re-enter for next turn,
+                # or exit cleanly on EOF (no messages or stream closed without turn_complete).
+                if not got_any or not saw_turn_complete:
+                    break
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._flush_input_transcript()
+            self._flush_output_transcript()
+            pending = list(self._tool_tasks)
+            if pending:
+                if (self._async_stop is not None and self._async_stop.is_set()) or self.safety.is_aborted:
+                    for task in pending:
+                        task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_session(self) -> None:
+        self._async_stop = asyncio.Event()
+        self._send_lock = asyncio.Lock()
+        self._tool_lock = asyncio.Lock()
+        self._speaker_queue = asyncio.Queue(maxsize=256)
+        self._mic_queue = asyncio.Queue(maxsize=64)
+
+        if self._stop_event.is_set():
+            self._async_stop.set()
+            return
+
+        live_config = self._build_live_config()
+        client = self._get_client()
+
+        async with client.aio.live.connect(model=self.model, config=live_config) as session:
+            with self._lock:
+                self._session = session
+                queued_texts = list(self._pending_texts)
+                self._pending_texts.clear()
+            self._ready_event.set()
+
+            for text in queued_texts:
+                if self._async_stop.is_set():
+                    break
+                await self._send_text_async(session, text)
+
+            receive_task = asyncio.create_task(self._receive_loop(session))
+            stop_wait_task = asyncio.create_task(self._async_stop.wait())
+            bg_tasks: List[asyncio.Task] = []
+            if self.video_enabled:
+                bg_tasks.append(asyncio.create_task(self._video_stream_loop(session)))
+            if self.audio_enabled:
+                bg_tasks.append(asyncio.create_task(self._mic_input_loop(session)))
+                bg_tasks.append(asyncio.create_task(self._speaker_output_loop()))
+
+            try:
+                done, _ = await asyncio.wait(
+                    {receive_task, stop_wait_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                self._async_stop.set()
+                if receive_task in done and not receive_task.cancelled():
+                    exc = receive_task.exception()
+                    if exc is not None:
+                        raise exc
+            finally:
+                self._async_stop.set()
+                for task in [stop_wait_task, receive_task, *bg_tasks]:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stop_wait_task, receive_task, *bg_tasks, return_exceptions=True)
+                with self._lock:
+                    self._session = None
+
+    def _thread_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        with self._lock:
+            self._loop = loop
+        try:
+            loop.run_until_complete(self._run_session())
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._emit_error(f"Gemini Live session ended: {exc}")
+        finally:
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            except Exception:
+                pass
+            finally:
+                loop.close()
+
+            with self._lock:
+                self._loop = None
+                self._session = None
+                was_active = self._active
+                self._active = False
+                self._muted = False
+                stopped_explicitly = self._stop_event.is_set()
+
+            if stopped_explicitly or self.audio_enabled:
+                self._clear_speaker_queue()
+            if was_active:
+                self._emit_state(False, False)

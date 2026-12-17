@@ -4,6 +4,7 @@ import type { FluxStatus } from "../shared/types";
 
 interface FluxOrbProps {
   status: FluxStatus;
+  liveActive?: boolean;
   onExpand: () => void;
   onMoveBy: (dx: number, dy: number) => void;
 }
@@ -19,7 +20,7 @@ const TOOLTIP_BY_STATUS: Record<FluxStatus, string> = {
   offline: "FLUX — Offline (click to open)",
 };
 
-export function FluxOrb({ status, onExpand, onMoveBy }: FluxOrbProps) {
+export function FluxOrb({ status, liveActive = false, onExpand, onMoveBy }: FluxOrbProps) {
   const dragState = useRef<{
     active: boolean;
     moved: boolean;
@@ -92,7 +93,7 @@ export function FluxOrb({ status, onExpand, onMoveBy }: FluxOrbProps) {
   const orbState =
     status === "thinking" || status === "working" || status === "connecting"
       ? "working"
-      : status === "listening"
+      : liveActive || status === "listening"
         ? "listening"
         : status === "paused" || status === "offline"
           ? "paused"
@@ -104,7 +105,7 @@ export function FluxOrb({ status, onExpand, onMoveBy }: FluxOrbProps) {
     <button
       type="button"
       className={`orb-panel orb-panel--${orbState}`}
-      aria-label={TOOLTIP_BY_STATUS[status]}
+      aria-label={liveActive ? "FLUX — Live Mode Active (click to open)" : TOOLTIP_BY_STATUS[status]}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}

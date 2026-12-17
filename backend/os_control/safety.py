@@ -35,7 +35,7 @@ BLOCKED_HOTKEYS = {
 class SafetyGuard:
     """Guards every OS action with an interruptible abort flag and mouse-takeover detection."""
 
-    MOUSE_TAKEOVER_PX = 180
+    MOUSE_TAKEOVER_PX = 240
 
     def __init__(
         self,

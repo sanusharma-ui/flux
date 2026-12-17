@@ -38,6 +38,8 @@ export interface FluxSnapshot {
   connected: boolean;
   paused: boolean;
   telegramConnected: boolean;
+  liveActive: boolean;
+  liveMuted: boolean;
   expanded: boolean;
   auraActive: boolean;
   auraPreview: boolean;
@@ -53,6 +55,17 @@ export interface ActionPoint {
   timestamp: number;
 }
 
+export interface GuidanceHighlight {
+  id: string;
+  x: number; // 0..1000 normalized center X
+  y: number; // 0..1000 normalized center Y
+  width: number; // 0..1000 normalized width
+  height: number; // 0..1000 normalized height
+  label: string;
+  duration: number;
+  timestamp: number;
+}
+
 export type VisionProvider = "auto" | "nvidia" | "gemini";
 
 export interface BackendConfig {
@@ -64,6 +77,8 @@ export interface BackendConfig {
   geminiLiveModel: string;
   groqApiKey: string;
   groqModel: string;
+  whisperModel: string;
+  whisperLanguage: string;
   openweatherApiKey: string;
   defaultCity: string;
   mouseTakeoverGuard: boolean;
@@ -90,6 +105,8 @@ export interface FluxBridgeApi {
   getSnapshot: () => Promise<FluxSnapshot>;
   sendChat: (text: string) => Promise<boolean>;
   triggerAction: (action: "listen" | "weather" | "telegram" | "settings") => Promise<boolean>;
+  toggleLive: () => Promise<void>;
+  setLiveMuted: (muted: boolean) => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   emergencyStop: () => Promise<void>;
   terminateApp: () => Promise<void>;
@@ -102,10 +119,13 @@ export interface FluxBridgeApi {
   getBackendConfig: () => Promise<BackendConfig | null>;
   saveBackendConfig: (values: Partial<BackendConfig>) => Promise<SaveConfigResult>;
   testBackendKeys: () => Promise<KeysTestResult>;
+  listNvidiaModels: (apiKey?: string) => Promise<string[]>;
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
   onFocusComposer: (listener: () => void) => () => void;
   onSpeechReply: (listener: (text: string) => void) => () => void;
   onActionPoint: (listener: (point: ActionPoint) => void) => () => void;
+  onGuidanceHighlight: (listener: (highlight: GuidanceHighlight) => void) => () => void;
+  onGuidanceClear: (listener: () => void) => () => void;
 }
 
 declare global {

@@ -231,7 +231,9 @@ class WindowsController:
             mi=MOUSEINPUT(dx=ax, dy=ay, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0),
         )
         self._send_inputs([inp])
-        self.safety.record_agent_cursor(px, py)
+        # Record the actual OS cursor position after SendInput to avoid false mouse-takeover aborts.
+        actual_x, actual_y = self.get_cursor_pos()
+        self.safety.record_agent_cursor(actual_x, actual_y)
 
     def move(self, nx: float, ny: float) -> Tuple[int, int]:
         nx = self.safety.validate_norm_coord(nx, "x")

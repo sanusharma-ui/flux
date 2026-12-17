@@ -64,7 +64,8 @@ class HybridRouterTests(unittest.TestCase):
         groq = MagicMock(spec=GroqService)
         router = HybridRouter(groq)
         self.assertEqual(router.classify("open chrome", has_gemini=False, has_groq=True), "chat")
-        self.assertEqual(router.classify("hello", has_gemini=True, has_groq=False), "pc_control")
+        self.assertEqual(router.classify("hello", has_gemini=True, has_groq=False), "chat")
+        self.assertEqual(router.classify("open notepad", has_gemini=True, has_groq=False), "pc_control")
 
 
 class GeminiVisionAgentTests(unittest.TestCase):

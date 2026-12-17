@@ -1,10 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { ActionPoint, FluxBridgeApi, FluxSettings, FluxSnapshot } from "../src/shared/types";
+import type { ActionPoint, FluxBridgeApi, FluxSettings, FluxSnapshot, GuidanceHighlight } from "../src/shared/types";
 
 const api: FluxBridgeApi = {
   getSnapshot: () => ipcRenderer.invoke("flux:get-snapshot"),
   sendChat: (text: string) => ipcRenderer.invoke("flux:send-chat", text),
   triggerAction: (action) => ipcRenderer.invoke("flux:action", action),
+  toggleLive: () => ipcRenderer.invoke("flux:toggle-live"),
+  setLiveMuted: (muted: boolean) => ipcRenderer.invoke("flux:set-live-muted", muted),
   setPaused: (paused: boolean) => ipcRenderer.invoke("flux:set-paused", paused),
   emergencyStop: () => ipcRenderer.invoke("flux:emergency-stop"),
   terminateApp: () => ipcRenderer.invoke("flux:terminate"),
@@ -17,6 +19,7 @@ const api: FluxBridgeApi = {
   getBackendConfig: () => ipcRenderer.invoke("flux:get-backend-config"),
   saveBackendConfig: (values) => ipcRenderer.invoke("flux:save-backend-config", values),
   testBackendKeys: () => ipcRenderer.invoke("flux:test-backend-keys"),
+  listNvidiaModels: (apiKey?: string) => ipcRenderer.invoke("flux:list-nvidia-models", apiKey),
   onSnapshot: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, snapshot: FluxSnapshot) => listener(snapshot);
     ipcRenderer.on("flux:snapshot", wrapped);
@@ -36,6 +39,16 @@ const api: FluxBridgeApi = {
     const wrapped = (_event: Electron.IpcRendererEvent, point: ActionPoint) => listener(point);
     ipcRenderer.on("flux:action-point", wrapped);
     return () => ipcRenderer.removeListener("flux:action-point", wrapped);
+  },
+  onGuidanceHighlight: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, highlight: GuidanceHighlight) => listener(highlight);
+    ipcRenderer.on("flux:guidance-highlight", wrapped);
+    return () => ipcRenderer.removeListener("flux:guidance-highlight", wrapped);
+  },
+  onGuidanceClear: (listener) => {
+    const wrapped = () => listener();
+    ipcRenderer.on("flux:guidance-clear", wrapped);
+    return () => ipcRenderer.removeListener("flux:guidance-clear", wrapped);
   },
 };
 

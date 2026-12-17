@@ -41,7 +41,6 @@ class FluxAgent:
             safety=self.safety,
         )
         self.groq = groq or GroqService()
-        self.router = router or HybridRouter(self.groq)
         self.on_step = on_step
         self.vision_provider = (vision_provider or config.VISION_PROVIDER or "auto").strip().lower()
         self.vision = vision or GeminiVisionAgent(
@@ -66,7 +65,61 @@ class FluxAgent:
             model=config.NVIDIA_MODEL,
             endpoint=config.NVIDIA_API_URL,
         )
+        self.router = router or HybridRouter(
+            self.groq,
+            fallback_classifier=self._classify_text_fallback,
+        )
         self._pending: Dict[str, Dict[str, object]] = {}
+
+    def _ask_gemini_text(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+        if not self.vision.api_key:
+            return "Gemini API key is not configured."
+        try:
+            from google.genai import types
+            client = self.vision._get_client()
+            sys_text = system_prompt or (
+                "You are FLUX, a concise, helpful Windows PC assistant. "
+                "Reply naturally in the same language the user uses (English, Hindi, Hinglish, etc.)."
+            )
+            resp = client.models.generate_content(
+                model=self.vision.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=sys_text,
+                    temperature=0.25,
+                ),
+            )
+            txt = (getattr(resp, "text", None) or "").strip()
+            return txt or "Gemini returned an empty response."
+        except Exception as exc:
+            return f"Gemini is unavailable: {exc}"
+
+    def _classify_text_fallback(self, prompt: str, system_prompt: str) -> str:
+        if self.vision.api_key:
+            res = self._ask_gemini_text(prompt, system_prompt=system_prompt)
+            if not is_ai_error(res):
+                return res
+        if self.nvidia_chat.api_key:
+            return self.nvidia_chat.ask(prompt, system_prompt=system_prompt, max_tokens=256)
+        return ""
+
+    def _handle_pure_chat(self, request: str) -> str:
+        """Pure text chat (ZERO mouse/keyboard tools, ZERO screenshots)."""
+        if self.groq.api_key:
+            reply = self.groq.ask(request)
+            if not is_ai_error(reply):
+                return reply
+        if self.vision_provider == "nvidia" and self.nvidia_chat.api_key:
+            reply = self.nvidia_chat.ask(request, max_tokens=768)
+            if not is_ai_error(reply):
+                return reply
+        if self.vision.api_key:
+            reply = self._ask_gemini_text(request)
+            if not is_ai_error(reply):
+                return reply
+        if self.nvidia_chat.api_key:
+            return self.nvidia_chat.ask(request, max_tokens=768)
+        return "No working AI provider available for chat. Check API Keys."
 
     def abort(self, reason: str = "Stopped by user.") -> None:
         self.safety.abort(reason)
@@ -151,14 +204,7 @@ class FluxAgent:
 
             if mode == "chat":
                 self._pending.pop(context, None)
-                if has_groq:
-                    reply = self.groq.ask(request)
-                    if not is_ai_error(reply) or not self.nvidia_chat.api_key:
-                        return reply
-                    self._emit_step("Groq unavailable — using NVIDIA NIM...")
-                if self.nvidia_chat.api_key:
-                    return self.nvidia_chat.ask(request)
-                return self._run_vision_with_failover(request, "").reply
+                return self._handle_pure_chat(request)
 
             prior_context = ""
             effective_goal = request

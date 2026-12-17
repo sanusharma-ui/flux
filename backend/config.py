@@ -15,22 +15,34 @@ if VISION_PROVIDER not in {"auto", "nvidia", "gemini"}:
 
 # NVIDIA NIM (OpenAI-compatible Vision + Chat via build.nvidia.com)
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "").strip()
-NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "meta/llama-4-maverick-17b-128e-instruct").strip()
+NVIDIA_MODEL = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b").strip()
 NVIDIA_API_URL = os.getenv(
     "NVIDIA_API_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
 ).rstrip("/")
 
 # Gemini (Screen Vision + Phase 4 Live Audio/Video Stream)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
-# Groq (Fast Multilingual Chat & Quota Saver)
+# Background continuous wake-word loop (off by default so Whisper doesn't compete with chat; Listen 6s always works)
+WAKE_WORD_ENABLED = os.getenv("WAKE_WORD_ENABLED", "false").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+
+# Groq (Fast Multilingual Chat & Quota Saver + Fast whisper-large-v3 Audio API)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 GROQ_API_URL = os.getenv(
     "GROQ_API_URL", "https://api.groq.com/openai/v1/chat/completions"
 ).rstrip("/")
+GROQ_AUDIO_URL = os.getenv(
+    "GROQ_AUDIO_URL", "https://api.groq.com/openai/v1/audio/transcriptions"
+).rstrip("/")
+
+# Desktop Voice Recognition (whisper-large-v3 via Groq API if key set, else local faster-whisper)
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3").strip()
+WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "").strip()
 
 # Windows OS Control Safety
 FLUX_MOUSE_TAKEOVER_GUARD = os.getenv("FLUX_MOUSE_TAKEOVER_GUARD", "true").strip().lower() in {

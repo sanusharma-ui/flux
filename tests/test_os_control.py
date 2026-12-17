@@ -108,16 +108,23 @@ class OSExecutorTests(unittest.TestCase):
         ctrl.get_active_window.return_value = {"title": "Notepad", "hwnd": 2}
         ctrl.wait.return_value = 0.2
         points = []
+        highlights = []
+        clears = []
         executor = OSExecutor(
             controller=ctrl,
             safety=guard,
             on_action_point=lambda x, y, tool: points.append((x, y, tool)),
+            on_highlight=lambda payload: highlights.append(payload),
+            on_clear_highlights=lambda: clears.append(True),
         )
-        return executor, ctrl, guard, points
+        return executor, ctrl, guard, points, highlights, clears
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
-        executor, ctrl, _guard, points = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 14)
+        executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
+        self.assertEqual(len(TOOL_DECLARATIONS), 16)
+        declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
+        self.assertIn("highlight_screen", declared_names)
+        self.assertIn("clear_highlights", declared_names)
 
         res = executor.execute("click", {"x": 500, "y": 500})
         self.assertTrue(res["ok"])
@@ -138,6 +145,50 @@ class OSExecutorTests(unittest.TestCase):
         bad = executor.execute("rm_rf_system", {})
         self.assertFalse(bad["ok"])
         self.assertIn("Unknown OS tool", bad["error"])
+
+    def test_highlight_screen_normal_clamping_and_clear_highlights(self):
+        executor, ctrl, _guard, _points, highlights, clears = self._mock_executor()
+
+        # Normal highlight with defaults
+        res = executor.execute("highlight_screen", {"x": 420, "y": 310, "label": "Click Dark Mode"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(highlights), 1)
+        payload = highlights[-1]
+        self.assertEqual(payload["x"], 420.0)
+        self.assertEqual(payload["y"], 310.0)
+        self.assertEqual(payload["label"], "Click Dark Mode")
+        self.assertEqual(payload["width"], 110.0)
+        self.assertEqual(payload["height"], 55.0)
+        self.assertEqual(payload["duration"], 6.0)
+        ctrl.click.assert_not_called()
+
+        # Clamping width [30..500], height [24..400], duration [2..15]
+        res_lo = executor.execute(
+            "highlight_screen",
+            {"x": 100, "y": 200, "label": "Too small", "width": 5, "height": 4, "duration": 0.5},
+        )
+        self.assertTrue(res_lo["ok"], res_lo)
+        self.assertEqual(highlights[-1]["width"], 30.0)
+        self.assertEqual(highlights[-1]["height"], 24.0)
+        self.assertEqual(highlights[-1]["duration"], 2.0)
+
+        res_hi = executor.execute(
+            "highlight_screen",
+            {"x": 900, "y": 800, "label": "Too big", "width": 999, "height": 999, "duration": 99},
+        )
+        self.assertTrue(res_hi["ok"], res_hi)
+        self.assertEqual(highlights[-1]["width"], 500.0)
+        self.assertEqual(highlights[-1]["height"], 400.0)
+        self.assertEqual(highlights[-1]["duration"], 15.0)
+
+        # Out-of-range x/y rejected
+        bad = executor.execute("highlight_screen", {"x": 1200, "y": 500, "label": "Bad"})
+        self.assertFalse(bad["ok"])
+
+        # Clear highlights
+        cleared = executor.execute("clear_highlights", {})
+        self.assertTrue(cleared["ok"], cleared)
+        self.assertEqual(len(clears), 1)
 
     def test_controller_rejects_shell_chars_and_unsafe_urls(self):
         guard = SafetyGuard(mouse_takeover_enabled=False)

@@ -9,10 +9,21 @@ export interface PythonBridgeCallbacks {
   onMessage: (role: MessageRole, text: string) => void;
   onState: (status: FluxStatus) => void;
   onTelegramState: (connected: boolean) => void;
+  onLiveState: (active: boolean, muted: boolean) => void;
   onActionPoint: (x: number, y: number, tool: string) => void;
+  onGuidanceHighlight: (highlight: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    label: string;
+    duration: number;
+  }) => void;
+  onGuidanceClear: () => void;
   onConfigData: (config: BackendConfig) => void;
   onConfigSaved: (result: SaveConfigResult) => void;
   onKeysTestResult: (result: KeysTestResult) => void;
+  onNvidiaModels: (models: string[]) => void;
   onDisconnect: (reason: string) => void;
 }
 
@@ -66,6 +77,8 @@ export class PythonBridge {
           this.callbacks.onState(status);
         } else if (event.type === "telegram_state" && typeof event.connected === "boolean") {
           this.callbacks.onTelegramState(event.connected);
+        } else if (event.type === "live_state" && typeof event.active === "boolean") {
+          this.callbacks.onLiveState(event.active, Boolean(event.muted));
         } else if (
           event.type === "action_point" &&
           typeof event.x === "number" &&
@@ -73,6 +86,21 @@ export class PythonBridge {
           typeof event.tool === "string"
         ) {
           this.callbacks.onActionPoint(event.x, event.y, event.tool);
+        } else if (
+          event.type === "guidance_highlight" &&
+          typeof event.x === "number" &&
+          typeof event.y === "number"
+        ) {
+          this.callbacks.onGuidanceHighlight({
+            x: event.x,
+            y: event.y,
+            width: typeof event.width === "number" && Number.isFinite(event.width) ? event.width : 120,
+            height: typeof event.height === "number" && Number.isFinite(event.height) ? event.height : 60,
+            label: typeof event.label === "string" ? event.label : "",
+            duration: typeof event.duration === "number" && Number.isFinite(event.duration) ? event.duration : 6,
+          });
+        } else if (event.type === "guidance_clear") {
+          this.callbacks.onGuidanceClear();
         } else if (event.type === "config_data" && event.config && typeof event.config === "object") {
           this.callbacks.onConfigData(event.config as BackendConfig);
         } else if (event.type === "config_saved") {
@@ -88,6 +116,11 @@ export class PythonBridge {
             groq: typeof event.groq === "string" ? event.groq : undefined,
             detail: typeof event.detail === "string" ? event.detail : "",
           });
+        } else if (event.type === "nvidia_models") {
+          const models = Array.isArray(event.models)
+            ? event.models.filter((m): m is string => typeof m === "string")
+            : [];
+          this.callbacks.onNvidiaModels(models);
         }
       } catch {
         // Ignore malformed stdout lines from child process.

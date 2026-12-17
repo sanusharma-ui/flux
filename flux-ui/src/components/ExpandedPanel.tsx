@@ -9,6 +9,8 @@ interface ExpandedPanelProps {
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   onSendChat: (text: string) => void;
   onAction: (action: "listen" | "weather" | "telegram" | "settings") => void;
+  onToggleLive: () => void;
+  onToggleLiveMute: () => void;
   onTogglePause: () => void;
   onEmergencyStop: () => void;
   onToggleAuraPreview: () => void;
@@ -42,6 +44,8 @@ export function ExpandedPanel({
   composerRef,
   onSendChat,
   onAction,
+  onToggleLive,
+  onToggleLiveMute,
   onTogglePause,
   onEmergencyStop,
   onToggleAuraPreview,
@@ -77,7 +81,9 @@ export function ExpandedPanel({
     }
   };
 
-  const meta = STATUS_META[snapshot.status];
+  const meta = snapshot.liveActive
+    ? { label: "Live", tone: "amber" as const }
+    : STATUS_META[snapshot.status];
   const isListening = snapshot.status === "listening";
 
   return (
@@ -86,7 +92,7 @@ export function ExpandedPanel({
       <header className="panel-header">
         <div className="header-left">
           <span className="wordmark">FLUX</span>
-          <span className={`status-chip status-chip--${meta.tone}`}>
+          <span className={`status-chip status-chip--${meta.tone} ${snapshot.liveActive ? "status-chip--live" : ""}`}>
             <span className="status-chip-dot" />
             {meta.label}
           </span>
@@ -209,6 +215,18 @@ export function ExpandedPanel({
             <div className="chip-strip" role="toolbar" aria-label="Quick actions">
               <button
                 type="button"
+                className={`quick-chip ${snapshot.liveActive ? "is-amber is-live" : ""}`}
+                onClick={onToggleLive}
+                disabled={(!snapshot.liveActive && snapshot.paused) || !snapshot.connected}
+                title="Toggle Skydive Live Video + Voice Mode"
+                aria-pressed={snapshot.liveActive}
+              >
+                <span className={`chip-dot ${snapshot.liveActive ? "is-live" : ""}`} />
+                {snapshot.liveActive ? "Live ON" : "Live"}
+              </button>
+
+              <button
+                type="button"
                 className={`quick-chip ${isListening ? "is-amber" : ""}`}
                 onClick={() => onAction("listen")}
                 disabled={snapshot.paused || !snapshot.connected}
@@ -249,20 +267,48 @@ export function ExpandedPanel({
             </div>
 
             <div className="input-shell">
-              <button
-                type="button"
-                className={`input-icon-btn ${isListening ? "is-listening" : ""}`}
-                onClick={() => onAction("listen")}
-                disabled={snapshot.paused || !snapshot.connected}
-                title="Voice input (Listen 6s)"
-                aria-label="Start 6-second voice input"
-              >
-                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <rect x="6.5" y="2.2" width="5" height="8.4" rx="2.5" />
-                  <path d="M4.2 8.8a4.8 4.8 0 0 0 9.6 0" />
-                  <path d="M9 13.6v2.2M6.8 15.8h4.4" />
-                </svg>
-              </button>
+              {snapshot.liveActive ? (
+                <button
+                  type="button"
+                  className={`input-icon-btn ${snapshot.liveMuted ? "is-muted" : "is-live-mic"}`}
+                  onClick={onToggleLiveMute}
+                  disabled={snapshot.paused || !snapshot.connected}
+                  title={snapshot.liveMuted ? "Unmute Live microphone" : "Mute Live microphone"}
+                  aria-label={snapshot.liveMuted ? "Unmute Live microphone" : "Mute Live microphone"}
+                  aria-pressed={snapshot.liveMuted}
+                >
+                  {snapshot.liveMuted ? (
+                    <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="M6.5 4.7a2.5 2.5 0 0 1 5 0v3.5" />
+                      <path d="M6.5 8.1a2.5 2.5 0 0 0 3.7 2.2" />
+                      <path d="M4.2 8.8a4.8 4.8 0 0 0 7.6 3.9" />
+                      <path d="M9 13.6v2.2M6.8 15.8h4.4" />
+                      <path d="M2.6 2.6l12.8 12.8" />
+                    </svg>
+                  ) : (
+                    <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <rect x="6.5" y="2.2" width="5" height="8.4" rx="2.5" />
+                      <path d="M4.2 8.8a4.8 4.8 0 0 0 9.6 0" />
+                      <path d="M9 13.6v2.2M6.8 15.8h4.4" />
+                    </svg>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`input-icon-btn ${isListening ? "is-listening" : ""}`}
+                  onClick={() => onAction("listen")}
+                  disabled={snapshot.paused || !snapshot.connected}
+                  title="Voice input (Listen 6s)"
+                  aria-label="Start 6-second voice input"
+                >
+                  <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <rect x="6.5" y="2.2" width="5" height="8.4" rx="2.5" />
+                    <path d="M4.2 8.8a4.8 4.8 0 0 0 9.6 0" />
+                    <path d="M9 13.6v2.2M6.8 15.8h4.4" />
+                  </svg>
+                </button>
+              )}
 
               <textarea
                 ref={composerRef}
@@ -271,7 +317,13 @@ export function ExpandedPanel({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder={snapshot.paused ? "Paused — click Resume..." : "Ask FLUX..."}
+                placeholder={
+                  snapshot.paused
+                    ? "Paused — click Resume..."
+                    : snapshot.liveActive
+                      ? "Live active — speak or type..."
+                      : "Ask FLUX..."
+                }
                 disabled={snapshot.paused}
                 aria-label="Message FLUX"
               />

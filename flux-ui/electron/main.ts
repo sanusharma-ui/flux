@@ -24,6 +24,8 @@ let status: FluxStatus = "connecting";
 let connected = false;
 let paused = false;
 let telegramConnected = false;
+let liveActive = false;
+let liveMuted = false;
 let auraPreview = false;
 let quitting = false;
 let messages: ChatMessage[] = [];
@@ -31,6 +33,7 @@ let cachedBackendConfig: BackendConfig | null = null;
 let pendingConfigResolvers: Array<(cfg: BackendConfig | null) => void> = [];
 let pendingSaveResolvers: Array<(res: SaveConfigResult) => void> = [];
 let pendingTestResolvers: Array<(res: KeysTestResult) => void> = [];
+let pendingNvidiaModelResolvers: Array<(models: string[]) => void> = [];
 
 let store: SettingsStore;
 let windows: WindowManager;
@@ -38,6 +41,7 @@ let backend: PythonBridge;
 let tray: FluxTray;
 
 function isAuraActive(): boolean {
+  if (liveActive) return true;
   const settings = store.get();
   if (!settings.screenAuraEnabled) return false;
   if (auraPreview) return true;
@@ -50,6 +54,8 @@ function buildSnapshot(): FluxSnapshot {
     connected,
     paused,
     telegramConnected,
+    liveActive,
+    liveMuted,
     expanded: windows ? windows.isExpanded() : false,
     auraActive: isAuraActive(),
     auraPreview,
@@ -73,7 +79,7 @@ function pushMessage(role: MessageRole, text: string): void {
     { id: randomUUID(), role, text: clean, timestamp: Date.now() },
   ];
   syncAll();
-  if (role === "flux" && windows?.hud && !windows.hud.isDestroyed()) {
+  if (role === "flux" && !liveActive && windows?.hud && !windows.hud.isDestroyed()) {
     windows.hud.webContents.send("flux:speech-reply", clean);
   }
 }
@@ -81,6 +87,9 @@ function pushMessage(role: MessageRole, text: string): void {
 async function terminateFlux(): Promise<void> {
   if (quitting) return;
   quitting = true;
+  liveActive = false;
+  liveMuted = false;
+  windows?.broadcast("flux:guidance-clear", undefined);
   globalShortcut.unregisterAll();
   windows?.setAuraVisible(false);
   tray?.destroy();
@@ -91,8 +100,11 @@ async function terminateFlux(): Promise<void> {
 
 function emergencyStop(): void {
   paused = true;
+  liveActive = false;
+  liveMuted = false;
   auraPreview = false;
   status = "paused";
+  windows?.broadcast("flux:guidance-clear", undefined);
   if (connected) {
     backend.send({ type: "abort" });
   } else {
@@ -104,8 +116,11 @@ function emergencyStop(): void {
 function setPausedState(nextPaused: boolean): void {
   paused = nextPaused;
   if (nextPaused) {
+    liveActive = false;
+    liveMuted = false;
     auraPreview = false;
     status = "paused";
+    windows?.broadcast("flux:guidance-clear", undefined);
     backend.send({ type: "pause" });
   } else {
     status = connected ? "idle" : "offline";
@@ -138,6 +153,22 @@ function registerIpc(): void {
       return false;
     }
     return backend.send({ type: action });
+  });
+
+  ipcMain.handle("flux:toggle-live", () => {
+    if (!connected) {
+      pushMessage("system", "Backend is offline.");
+      return;
+    }
+    backend.send({ type: "live_toggle" });
+  });
+
+  ipcMain.handle("flux:set-live-muted", (_event, muted: unknown) => {
+    if (!connected) return;
+    const nextMuted = Boolean(muted);
+    liveMuted = nextMuted;
+    backend.send({ type: "live_mute", muted: nextMuted });
+    syncAll();
   });
 
   ipcMain.handle("flux:set-paused", (_event, nextPaused: unknown) => {
@@ -242,6 +273,21 @@ function registerIpc(): void {
       }
     });
   });
+
+  ipcMain.handle("flux:list-nvidia-models", (_event, apiKey: unknown) => {
+    if (!connected) return [];
+    return new Promise<string[]>((resolve) => {
+      const timer = setTimeout(() => resolve([]), 15000);
+      pendingNvidiaModelResolvers.push((models) => {
+        clearTimeout(timer);
+        resolve(models);
+      });
+      if (!backend.send({ type: "list_nvidia_models", apiKey: typeof apiKey === "string" ? apiKey : "" })) {
+        clearTimeout(timer);
+        resolve([]);
+      }
+    });
+  });
 }
 
 function registerShortcuts(): void {
@@ -282,6 +328,15 @@ app.whenReady().then(() => {
       telegramConnected = isConnected;
       syncAll();
     },
+    onLiveState: (active, muted) => {
+      const wasActive = liveActive;
+      liveActive = active;
+      liveMuted = active ? muted : false;
+      if (wasActive && !active) {
+        windows?.broadcast("flux:guidance-clear", undefined);
+      }
+      syncAll();
+    },
     onActionPoint: (x, y, tool) => {
       windows?.broadcast("flux:action-point", {
         id: randomUUID(),
@@ -290,6 +345,21 @@ app.whenReady().then(() => {
         tool,
         timestamp: Date.now(),
       });
+    },
+    onGuidanceHighlight: ({ x, y, width, height, label, duration }) => {
+      windows?.broadcast("flux:guidance-highlight", {
+        id: randomUUID(),
+        x,
+        y,
+        width,
+        height,
+        label,
+        duration,
+        timestamp: Date.now(),
+      });
+    },
+    onGuidanceClear: () => {
+      windows?.broadcast("flux:guidance-clear", undefined);
     },
     onConfigData: (cfg) => {
       cachedBackendConfig = cfg;
@@ -304,10 +374,17 @@ app.whenReady().then(() => {
       const resolvers = pendingTestResolvers.splice(0);
       for (const resolve of resolvers) resolve(res);
     },
+    onNvidiaModels: (models) => {
+      const resolvers = pendingNvidiaModelResolvers.splice(0);
+      for (const resolve of resolvers) resolve(models);
+    },
     onDisconnect: (reason) => {
       connected = false;
       telegramConnected = false;
+      liveActive = false;
+      liveMuted = false;
       status = "offline";
+      windows?.broadcast("flux:guidance-clear", undefined);
       pushMessage("system", reason);
     },
   });

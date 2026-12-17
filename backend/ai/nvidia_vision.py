@@ -11,6 +11,54 @@ from backend.ai.gemini_vision import ASK_USER_TOOL, VISION_SYSTEM_PROMPT_TEMPLAT
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS
 
 
+VISION_MODEL_HINTS = ("vl", "vision", "vlm", "multimodal", "maverick", "scout", "gemma-3", "gemma-4", "kimi", "phi-4-multimodal", "deepseek-v4")
+
+
+def list_nvidia_models(api_key: str, endpoint: Optional[str] = None, vision_only: bool = True) -> List[str]:
+    """Query NVIDIA NIM's live /v1/models endpoint so retired (410) model IDs are never guessed."""
+    key = (api_key or "").strip()
+    if not key:
+        return []
+    base = (endpoint or config.NVIDIA_API_URL).rstrip("/")
+    if base.endswith("/chat/completions"):
+        models_url = base[: -len("/chat/completions")] + "/models"
+    else:
+        models_url = base + "/models"
+    try:
+        res = requests.get(
+            models_url,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=(8, 20),
+        )
+        res.raise_for_status()
+        data = res.json()
+        raw_ids = [
+            str(item.get("id", "")).strip()
+            for item in (data.get("data") or [])
+            if isinstance(item, dict) and item.get("id")
+        ]
+    except Exception:
+        return []
+
+    if not vision_only:
+        return raw_ids[:40]
+
+    preferred = [m for m in raw_ids if any(hint in m.lower() for hint in VISION_MODEL_HINTS)]
+    # Sort preferred models so nemotron / qwen / llama / deepseek vision models appear first.
+    def _rank(model_id: str) -> tuple[int, str]:
+        low = model_id.lower()
+        if "nemotron" in low and "vl" in low:
+            return (0, low)
+        if "qwen" in low and "vl" in low:
+            return (1, low)
+        if "llama-4" in low or "vision" in low:
+            return (2, low)
+        return (3, low)
+
+    preferred.sort(key=_rank)
+    return (preferred or raw_ids)[:16]
+
+
 class NvidiaChatService:
     """Lightweight text-only client for NVIDIA NIM (fallback when Groq is unset/unavailable)."""
 
@@ -53,8 +101,8 @@ class NvidiaChatService:
             )
             if response.status_code in {401, 403}:
                 return "NVIDIA API key was rejected. Check NVIDIA_API_KEY."
-            if response.status_code == 404:
-                return f"NVIDIA model '{self.model}' was not found. Check NVIDIA_MODEL."
+            if response.status_code in {404, 410}:
+                return f"NVIDIA model '{self.model}' is retired/unavailable (HTTP {response.status_code}). Click 'Fetch Live Models' to pick an active model."
             if response.status_code in {429, 502, 503, 504}:
                 return f"NVIDIA is temporarily unavailable (HTTP {response.status_code})."
             response.raise_for_status()
@@ -65,6 +113,9 @@ class NvidiaChatService:
             if isinstance(content, list):
                 content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict)).strip()
             if not isinstance(content, str) or not content.strip():
+                reasoning = msg.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning.strip():
+                    return reasoning.strip().splitlines()[-1][:200]
                 return "NVIDIA returned an empty or invalid response."
             return content.strip()
         except requests.RequestException as exc:
@@ -160,7 +211,7 @@ class NvidiaVisionAgent:
             "tools": self._build_openai_tools(),
             "tool_choice": "auto",
             "temperature": 0.1,
-            "max_tokens": 1024,
+            "max_tokens": 1536,
         }
         response = self._http_post(
             self.endpoint,
@@ -173,8 +224,10 @@ class NvidiaVisionAgent:
         )
         if response.status_code in {401, 403}:
             raise PermissionError("NVIDIA API key was rejected (401/403). Check NVIDIA_API_KEY.")
-        if response.status_code == 404:
-            raise LookupError(f"NVIDIA model '{self.model}' was not found (404). Check NVIDIA_MODEL.")
+        if response.status_code in {404, 410}:
+            raise ConnectionError(
+                f"NVIDIA model '{self.model}' is retired or unavailable (HTTP {response.status_code}). Click 'Fetch Live Models' to pick an active model."
+            )
         if response.status_code in {429, 502, 503, 504}:
             raise ConnectionError(f"HTTP {response.status_code}: NVIDIA model temporarily unavailable or rate limited.")
         response.raise_for_status()
@@ -249,10 +302,7 @@ class NvidiaVisionAgent:
         lowered = msg.lower()
         if isinstance(exc, PermissionError) or "401" in lowered or "403" in lowered:
             return (msg, False)
-        if isinstance(exc, LookupError) or "404" in lowered:
-            return (msg, False)
-        if isinstance(exc, ConnectionError) or any(tok in lowered for tok in ("429", "502", "503", "504", "rate limit", "temporarily unavailable", "timeout")):
-            return (f"NVIDIA NIM temporarily unavailable: {msg}", True)
+        # Allow automatic failover to Gemini on retired/unavailable/rate-limited NVIDIA models.
         return (f"NVIDIA NIM error: {msg}", True)
 
     @staticmethod

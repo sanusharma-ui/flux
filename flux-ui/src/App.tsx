@@ -10,6 +10,8 @@ const INITIAL_SNAPSHOT: FluxSnapshot = {
   connected: false,
   paused: false,
   telegramConnected: false,
+  liveActive: false,
+  liveMuted: false,
   expanded: false,
   auraActive: false,
   auraPreview: false,
@@ -43,6 +45,7 @@ export function App() {
     });
 
     const offSnap = window.fluxApi.onSnapshot((next) => {
+      if (next.liveActive) stopSpeaking();
       setSnapshot(next);
     });
 
@@ -67,6 +70,7 @@ export function App() {
       <ScreenAuraOverlay
         status={snapshot.status}
         auraPreview={snapshot.auraPreview}
+        liveActive={snapshot.liveActive}
         theme={snapshot.settings.auraTheme}
       />
     );
@@ -102,6 +106,8 @@ export function App() {
           composerRef={composerRef}
           onSendChat={(text) => void window.fluxApi?.sendChat(text)}
           onAction={(action) => void window.fluxApi?.triggerAction(action)}
+          onToggleLive={() => void window.fluxApi?.toggleLive()}
+          onToggleLiveMute={() => void window.fluxApi?.setLiveMuted(!snapshot.liveMuted)}
           onTogglePause={handleTogglePause}
           onEmergencyStop={handleEmergencyStop}
           onToggleAuraPreview={() => void window.fluxApi?.setAuraPreview(!snapshot.auraPreview)}
@@ -113,6 +119,7 @@ export function App() {
       ) : (
         <FluxOrb
           status={snapshot.status}
+          liveActive={snapshot.liveActive}
           onExpand={handleExpand}
           onMoveBy={(dx, dy) => void window.fluxApi?.moveWindow(dx, dy)}
         />

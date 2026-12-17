@@ -11,6 +11,7 @@ from PyQt5.QtCore import QObject, QThread, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from backend import config
+from backend.ai import GeminiLiveSession
 from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, WindowsController
 from backend.services.agent import FluxAgent
 from backend.services.groq_service import GroqService, is_ai_error
@@ -67,13 +68,18 @@ class Runtime(QObject):
 
     def __init__(self, emit):
         super().__init__()
-        self.emit = emit
+        self._raw_emit = emit
+        self._emit_lock = threading.Lock()
         self.jobs = set()
         self.busy = False
         self.paused = False
         self.active_job_id = 0
         self.closing = False
         self.telegram = None
+        self.live_session = None
+        self.live_active = False
+        self.live_muted = False
+        self._live_lock = threading.Lock()
         self.reload()
         self.wake_detected_signal.connect(self.wake_detected)
         self.wake_error_signal.connect(self.wake_error)
@@ -82,9 +88,16 @@ class Runtime(QObject):
         if config.TELEGRAM_ENABLED:
             self.toggle_telegram()
         self.emit({"type": "ready"})
-        self.wake_listener.start()
+        if config.WAKE_WORD_ENABLED:
+            self.wake_listener.start()
+
+    def emit(self, event):
+        with self._emit_lock:
+            self._raw_emit(event)
 
     def reload(self):
+        if self.live_session is not None or self.live_active:
+            self.stop_live(emit_message=False)
         self.safety = SafetyGuard(
             mouse_takeover_enabled=config.FLUX_MOUSE_TAKEOVER_GUARD,
             confirm_sensitive=config.FLUX_CONFIRM_SENSITIVE,
@@ -95,6 +108,8 @@ class Runtime(QObject):
             controller=self.controller,
             safety=self.safety,
             on_action_point=self._emit_action_point,
+            on_highlight=self._emit_guidance_highlight,
+            on_clear_highlights=self._emit_guidance_clear,
         )
         self.groq = GroqService()
         self.agent = FluxAgent(
@@ -108,6 +123,24 @@ class Runtime(QObject):
     def _emit_action_point(self, nx, ny, tool):
         if not self.closing and not self.safety.is_aborted:
             self.emit({"type": "action_point", "x": round(float(nx), 2), "y": round(float(ny), 2), "tool": str(tool)})
+
+    def _emit_guidance_highlight(self, payload):
+        if not self.closing and not self.safety.is_aborted and isinstance(payload, dict):
+            self.emit({
+                "type": "guidance_highlight",
+                "x": round(float(payload.get("x", 500)), 2),
+                "y": round(float(payload.get("y", 500)), 2),
+                "width": round(float(payload.get("width", 110)), 2),
+                "height": round(float(payload.get("height", 55)), 2),
+                "label": str(payload.get("label", "")),
+                "duration": round(float(payload.get("duration", 6)), 2),
+            })
+
+    def _emit_guidance_clear(self):
+        self.emit({"type": "guidance_clear"})
+
+    def _emit_live_state(self, active, muted):
+        self.emit({"type": "live_state", "active": bool(active), "muted": bool(muted) if active else False})
 
     def _emit_step(self, text):
         if not self.closing and not self.safety.is_aborted:
@@ -126,6 +159,14 @@ class Runtime(QObject):
         job = Job(action)
         self.jobs.add(job)
         job.done.connect(lambda result, error: self._on_job_done(job_id, callback, result, error))
+        job.finished.connect(lambda: self.finished(job))
+        job.start()
+
+    def _detached_job(self, action, callback):
+        """Run a background helper (like listing models) without clobbering active_job_id or busy."""
+        job = Job(action)
+        self.jobs.add(job)
+        job.done.connect(callback)
         job.finished.connect(lambda: self.finished(job))
         job.start()
 
@@ -165,8 +206,8 @@ class Runtime(QObject):
         self.command(text)
 
     def wake_detected(self, transcript):
-        if self.closing or self.busy or self.paused:
-            if not self.paused:
+        if self.closing or self.busy or self.paused or self.live_active:
+            if not self.paused and not self.live_active:
                 self.wake_listener.resume()
             return
         self.message(f"Wake word detected: {transcript}", "system")
@@ -178,6 +219,133 @@ class Runtime(QObject):
         if not self.closing:
             self.message(f"Wake-word microphone: {error}")
 
+    def _create_live_session(self):
+        return GeminiLiveSession(
+            os_executor=self.os_executor,
+            safety=self.safety,
+            api_key=config.GEMINI_API_KEY,
+            model=config.GEMINI_LIVE_MODEL,
+            on_transcript=self._on_live_transcript,
+            on_state=self._on_live_state,
+            on_step=self._emit_step,
+            on_error=self._on_live_error,
+        )
+
+    def _on_live_transcript(self, role, text):
+        if not self.closing and text:
+            self.message(text, role if role in {"user", "flux", "system"} else "flux")
+
+    def _on_live_error(self, text):
+        if not self.closing and text:
+            self.message(text, "system")
+
+    def _on_live_state(self, active, muted):
+        with self._live_lock:
+            prev_active = self.live_active
+            prev_muted = self.live_muted
+            self.live_active = bool(active)
+            self.live_muted = bool(muted) if self.live_active else False
+            if not self.live_active:
+                self.live_session = None
+            cur_active = self.live_active
+            cur_muted = self.live_muted
+
+        if not self.closing and (cur_active != prev_active or cur_muted != prev_muted):
+            self._emit_live_state(cur_active, cur_muted)
+            if prev_active and not cur_active:
+                self._emit_guidance_clear()
+                if not self.paused and not self.busy:
+                    self.wake_listener.resume()
+                    self.state("idle")
+
+    def start_live(self):
+        if self.closing:
+            return
+        if self.live_session and self.live_session.is_active:
+            self._emit_live_state(True, self.live_muted)
+            return
+        if self.paused:
+            self._emit_live_state(False, False)
+            self.message("FLUX is paused. Click Resume to start Live Mode.")
+            return
+        if self.busy:
+            self._emit_live_state(False, False)
+            self.message("FLUX is busy. Wait for the current task or press Stop before starting Live Mode.")
+            return
+
+        self.wake_listener.pause()
+        self.safety.reset()
+        session = self._create_live_session()
+        with self._live_lock:
+            self.live_session = session
+
+        if session.start():
+            need_emit = False
+            with self._live_lock:
+                if not self.live_active or self.live_muted:
+                    self.live_active = True
+                    self.live_muted = False
+                    need_emit = True
+            if need_emit:
+                self._emit_live_state(True, False)
+            self.state("listening")
+            self.message("Live Mode active (screen + voice).", "system")
+        else:
+            with self._live_lock:
+                self.live_session = None
+                self.live_active = False
+                self.live_muted = False
+            self._emit_live_state(False, False)
+            if not self.paused and not self.closing:
+                self.wake_listener.resume()
+
+    def stop_live(self, emit_message=False):
+        with self._live_lock:
+            session = self.live_session
+            was_active = self.live_active or bool(session and session.is_active)
+            self.live_session = None
+            self.live_active = False
+            self.live_muted = False
+
+        if session is not None:
+            try:
+                session.stop()
+            except Exception:
+                pass
+
+        self._emit_guidance_clear()
+        self._emit_live_state(False, False)
+        if not self.closing and not self.paused and not self.busy:
+            self.wake_listener.resume()
+            self.state("idle")
+        if emit_message and was_active and not self.closing:
+            self.message("Live Mode stopped.", "system")
+
+    def toggle_live(self):
+        if self.live_active or (self.live_session and self.live_session.is_active):
+            self.stop_live(emit_message=True)
+        else:
+            self.start_live()
+
+    def set_live_muted(self, muted):
+        target = bool(muted)
+        with self._live_lock:
+            session = self.live_session
+            active = self.live_active and bool(session and session.is_active)
+        if active and session is not None:
+            session.set_muted(target)
+            need_emit = False
+            with self._live_lock:
+                if self.live_active and self.live_muted != target:
+                    self.live_muted = target
+                    need_emit = True
+            if need_emit:
+                self._emit_live_state(True, target)
+        else:
+            with self._live_lock:
+                self.live_muted = False
+            self._emit_live_state(False, False)
+
     def request(self, request):
         if not isinstance(request, dict):
             return
@@ -185,6 +353,7 @@ class Runtime(QObject):
         if kind == "shutdown":
             self.closing = True
             self.safety.abort("Shutting down FLUX.")
+            self.stop_live(emit_message=False)
             self.shutdown()
             return
         if kind == "abort":
@@ -192,12 +361,14 @@ class Runtime(QObject):
             self.safety.abort("FLUX halted by emergency stop.")
             self.busy = False
             self.paused = True
+            self.stop_live(emit_message=False)
             self.wake_listener.pause()
             self.state("paused")
             self.message("FLUX halted by emergency stop. Click Resume when ready.")
             return
         if kind == "pause":
             self.paused = True
+            self.stop_live(emit_message=False)
             self.wake_listener.pause()
             if not self.busy:
                 self.state("paused")
@@ -211,8 +382,27 @@ class Runtime(QObject):
                 self.state("idle")
             self.message("FLUX resumed.")
             return
+        if kind == "live_stop":
+            self.stop_live(emit_message=True)
+            return
+        if kind == "live_mute":
+            self.set_live_muted(bool(request.get("muted", False)))
+            return
+        if kind == "live_toggle":
+            self.toggle_live()
+            return
+        if kind == "live_start":
+            self.start_live()
+            return
         if kind == "status":
-            self.emit({"type": "status", "paused": self.paused, "busy": self.busy, "telegram": bool(self.telegram)})
+            self.emit({
+                "type": "status",
+                "paused": self.paused,
+                "busy": self.busy,
+                "telegram": bool(self.telegram),
+                "live": self.live_active,
+                "liveMuted": self.live_muted,
+            })
             return
         if kind == "get_config":
             self.emit({"type": "config_data", "config": self._current_config_payload()})
@@ -229,6 +419,17 @@ class Runtime(QObject):
             self.busy = True
             self.state("thinking")
             self.job(self._run_keys_test, self._finish_keys_test)
+            return
+        if kind == "list_nvidia_models":
+            key = str(request.get("apiKey") or config.NVIDIA_API_KEY).strip()
+            self._detached_job(
+                lambda: self._fetch_nvidia_models(key),
+                lambda result, error: self.emit({
+                    "type": "nvidia_models",
+                    "models": result if isinstance(result, list) else [],
+                    "error": str(error or ""),
+                }),
+            )
             return
         if self.closing or self.busy:
             self.message("FLUX is busy. Please wait for the current task or press Stop.")
@@ -255,8 +456,15 @@ class Runtime(QObject):
         if kind == "chat":
             text = request.get("text")
             if isinstance(text, str) and text.strip() and len(text) <= 4000:
-                self.command(text.strip())
+                cleaned = text.strip()
+                if self.live_session and self.live_session.is_active:
+                    self.live_session.send_text(cleaned)
+                else:
+                    self.command(cleaned)
         elif kind == "listen":
+            if self.live_session and self.live_session.is_active:
+                self.message("Live Mode is already listening on your microphone.", "system")
+                return
             self.wake_listener.pause()
             self.busy = True
             self.state("listening")
@@ -318,6 +526,8 @@ class Runtime(QObject):
             "geminiLiveModel": config.GEMINI_LIVE_MODEL,
             "groqApiKey": config.GROQ_API_KEY,
             "groqModel": config.GROQ_MODEL,
+            "whisperModel": config.WHISPER_MODEL,
+            "whisperLanguage": config.WHISPER_LANGUAGE,
             "openweatherApiKey": config.OPENWEATHER_API_KEY,
             "defaultCity": config.DEFAULT_CITY,
             "mouseTakeoverGuard": bool(config.FLUX_MOUSE_TAKEOVER_GUARD),
@@ -337,6 +547,8 @@ class Runtime(QObject):
             "geminiLiveModel": "GEMINI_LIVE_MODEL",
             "groqApiKey": "GROQ_API_KEY",
             "groqModel": "GROQ_MODEL",
+            "whisperModel": "WHISPER_MODEL",
+            "whisperLanguage": "WHISPER_LANGUAGE",
             "openweatherApiKey": "OPENWEATHER_API_KEY",
             "defaultCity": "DEFAULT_CITY",
             "mouseTakeoverGuard": "FLUX_MOUSE_TAKEOVER_GUARD",
@@ -355,13 +567,15 @@ class Runtime(QObject):
                 if env_key == "VISION_PROVIDER":
                     val = val.lower() if val.lower() in {"auto", "nvidia", "gemini"} else "auto"
                 elif env_key == "NVIDIA_MODEL" and not val:
-                    val = "meta/llama-4-maverick-17b-128e-instruct"
+                    val = "nvidia/nemotron-3.5-super-vl-120b-a12b"
                 elif env_key == "GEMINI_MODEL" and not val:
-                    val = "gemini-3.8-flash"
+                    val = "gemini-3.1-flash-lite"
                 elif env_key == "GEMINI_LIVE_MODEL" and not val:
                     val = "gemini-3.8-live"
                 elif env_key == "GROQ_MODEL" and not val:
                     val = "llama-3.3-70b-versatile"
+                elif env_key == "WHISPER_MODEL" and not val:
+                    val = "whisper-large-v3"
                 elif env_key == "DEFAULT_CITY" and not val:
                     val = "Nagpur"
                 updates[env_key] = val
@@ -397,8 +611,12 @@ class Runtime(QObject):
         self.emit({"type": "config_saved", "ok": True, "message": "API keys saved and activated."})
         self.message("API keys saved and activated.", "system")
 
+    def _fetch_nvidia_models(self, api_key):
+        from backend.ai import list_nvidia_models
+        return list_nvidia_models(api_key, endpoint=config.NVIDIA_API_URL, vision_only=True)
+
     def _run_keys_test(self):
-        from backend.ai import NvidiaChatService
+        from backend.ai import NvidiaChatService, list_nvidia_models
 
         results = {}
         # Test NVIDIA NIM
@@ -407,8 +625,18 @@ class Runtime(QObject):
                 api_key=config.NVIDIA_API_KEY,
                 model=config.NVIDIA_MODEL,
                 endpoint=config.NVIDIA_API_URL,
-            ).ask("Reply with OK", system_prompt="Reply only OK.", max_tokens=16)
-            results["nvidia"] = "OK" if not is_ai_error(reply) else reply[:140]
+            ).ask("Say hi in one word.", system_prompt="Reply briefly.", max_tokens=256)
+            if not is_ai_error(reply):
+                results["nvidia"] = "OK"
+            else:
+                if "410" in reply or "404" in reply:
+                    live = list_nvidia_models(config.NVIDIA_API_KEY, endpoint=config.NVIDIA_API_URL, vision_only=True)
+                    if live:
+                        results["nvidia"] = f"Model retired — try: {', '.join(live[:3])}"
+                    else:
+                        results["nvidia"] = reply[:140]
+                else:
+                    results["nvidia"] = reply[:140]
         else:
             results["nvidia"] = "Not set"
 
@@ -459,11 +687,15 @@ class Runtime(QObject):
 
     def shutdown(self):
         self.wake_listener.stop()
+        if self.live_session is not None or self.live_active:
+            self.stop_live(emit_message=False)
         if self.telegram:
             self.telegram.stop()
         if self.jobs or self.telegram:
             return
-        QApplication.instance().quit()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
 
 def main():

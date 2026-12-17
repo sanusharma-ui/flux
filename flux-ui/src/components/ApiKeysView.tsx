@@ -8,27 +8,33 @@ interface ApiKeysViewProps {
 }
 
 const NVIDIA_PRESETS: { id: string; short: string }[] = [
-  { id: "meta/llama-4-maverick-17b-128e-instruct", short: "Llama 4 Maverick (Best)" },
-  { id: "meta/llama-4-scout-17b-16e-instruct", short: "Llama 4 Scout (Fast)" },
   { id: "nvidia/nemotron-3.5-super-vl-120b-a12b", short: "Nemotron 3.5 VL" },
+  { id: "nvidia/nemotron-3-nano-vl-8b", short: "Nemotron Nano VL" },
+  { id: "deepseek-ai/deepseek-v4.1-flash", short: "DeepSeek V4.1" },
 ];
 
-const GEMINI_PRESETS = ["gemini-3.8-flash", "gemini-3.5-flash-lite"];
+const GEMINI_PRESETS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
+const WHISPER_PRESETS = ["whisper-large-v3", "whisper-large-v3-turbo", "base"];
 
 export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiKeysViewProps) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [liveNvidiaModels, setLiveNvidiaModels] = useState<string[]>([]);
   const [showKeys, setShowKeys] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ text: string; tone: "ok" | "err" | "muted" } | null>(null);
 
   const [visionProvider, setVisionProvider] = useState<VisionProvider>("auto");
   const [nvidiaApiKey, setNvidiaApiKey] = useState("");
-  const [nvidiaModel, setNvidiaModel] = useState("meta/llama-4-maverick-17b-128e-instruct");
+  const [nvidiaModel, setNvidiaModel] = useState("nvidia/nemotron-3.5-super-vl-120b-a12b");
   const [geminiApiKey, setGeminiApiKey] = useState("");
   const [geminiModel, setGeminiModel] = useState("gemini-3.8-flash");
+  const [geminiLiveModel, setGeminiLiveModel] = useState("gemini-3.8-live");
   const [groqApiKey, setGroqApiKey] = useState("");
   const [groqModel, setGroqModel] = useState("llama-3.3-70b-versatile");
+  const [whisperModel, setWhisperModel] = useState("whisper-large-v3");
+  const [whisperLanguage, setWhisperLanguage] = useState("");
   const [defaultCity, setDefaultCity] = useState("Nagpur");
   const [mouseTakeoverGuard, setMouseTakeoverGuard] = useState(true);
   const [confirmSensitive, setConfirmSensitive] = useState(true);
@@ -40,11 +46,14 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
       if (cfg) {
         setVisionProvider(cfg.visionProvider || "auto");
         setNvidiaApiKey(cfg.nvidiaApiKey || "");
-        setNvidiaModel(cfg.nvidiaModel || "meta/llama-4-maverick-17b-128e-instruct");
+        setNvidiaModel(cfg.nvidiaModel || "nvidia/nemotron-3.5-super-vl-120b-a12b");
         setGeminiApiKey(cfg.geminiApiKey || "");
         setGeminiModel(cfg.geminiModel || "gemini-3.8-flash");
+        setGeminiLiveModel(cfg.geminiLiveModel || "gemini-3.8-live");
         setGroqApiKey(cfg.groqApiKey || "");
         setGroqModel(cfg.groqModel || "llama-3.3-70b-versatile");
+        setWhisperModel(cfg.whisperModel || "whisper-large-v3");
+        setWhisperLanguage(cfg.whisperLanguage || "");
         setDefaultCity(cfg.defaultCity || "Nagpur");
         setMouseTakeoverGuard(Boolean(cfg.mouseTakeoverGuard));
         setConfirmSensitive(Boolean(cfg.confirmSensitive));
@@ -59,11 +68,14 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
   const currentPayload = () => ({
     visionProvider,
     nvidiaApiKey: nvidiaApiKey.trim(),
-    nvidiaModel: nvidiaModel.trim() || "meta/llama-4-maverick-17b-128e-instruct",
+    nvidiaModel: nvidiaModel.trim() || "nvidia/nemotron-3.5-super-vl-120b-a12b",
     geminiApiKey: geminiApiKey.trim(),
     geminiModel: geminiModel.trim() || "gemini-3.8-flash",
+    geminiLiveModel: geminiLiveModel.trim() || "gemini-3.8-live",
     groqApiKey: groqApiKey.trim(),
     groqModel: groqModel.trim() || "llama-3.3-70b-versatile",
+    whisperModel: whisperModel.trim() || "whisper-large-v3",
+    whisperLanguage: whisperLanguage.trim(),
     defaultCity: defaultCity.trim() || "Nagpur",
     mouseTakeoverGuard,
     confirmSensitive,
@@ -90,6 +102,25 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
       text: res.detail || (res.ok ? "Keys verified!" : "Key check failed."),
       tone: res.ok ? "ok" : "err",
     });
+  };
+
+  const handleFetchNvidiaModels = async () => {
+    const key = nvidiaApiKey.trim();
+    if (!key) {
+      setStatusMsg({ text: "Paste your NVIDIA API key first.", tone: "err" });
+      return;
+    }
+    setFetchingModels(true);
+    setStatusMsg({ text: "Fetching live models from NVIDIA NIM...", tone: "muted" });
+    const models = await window.fluxApi.listNvidiaModels(key);
+    setFetchingModels(false);
+    if (models.length > 0) {
+      setLiveNvidiaModels(models);
+      setNvidiaModel(models[0]);
+      setStatusMsg({ text: `Found ${models.length} live NVIDIA models — selected ${models[0]}`, tone: "ok" });
+    } else {
+      setStatusMsg({ text: "Could not fetch NVIDIA models. Check your key or internet.", tone: "err" });
+    }
   };
 
   return (
@@ -155,27 +186,47 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
           <div className="keys-field">
             <span className="keys-label-row">
               <span>NVIDIA Vision Model</span>
+              <button
+                type="button"
+                className="keys-preset is-active"
+                disabled={!connected || fetchingModels}
+                onClick={() => void handleFetchNvidiaModels()}
+              >
+                {fetchingModels ? "Loading..." : "Fetch Live Models"}
+              </button>
             </span>
             <input
               type="text"
               className="keys-input"
               value={nvidiaModel}
               onChange={(e) => setNvidiaModel(e.target.value)}
-              placeholder="meta/llama-4-maverick-17b-128e-instruct"
+              placeholder="nvidia/nemotron-3.5-super-vl-120b-a12b"
               spellCheck={false}
             />
             <div className="keys-preset-row">
-              {NVIDIA_PRESETS.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`keys-preset ${nvidiaModel === preset.id ? "is-active" : ""}`}
-                  onClick={() => setNvidiaModel(preset.id)}
-                  title={preset.id}
-                >
-                  {preset.short}
-                </button>
-              ))}
+              {liveNvidiaModels.length > 0
+                ? liveNvidiaModels.slice(0, 6).map((modelId) => (
+                    <button
+                      key={modelId}
+                      type="button"
+                      className={`keys-preset ${nvidiaModel === modelId ? "is-active" : ""}`}
+                      onClick={() => setNvidiaModel(modelId)}
+                      title={modelId}
+                    >
+                      {modelId.split("/").pop() || modelId}
+                    </button>
+                  ))
+                : NVIDIA_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`keys-preset ${nvidiaModel === preset.id ? "is-active" : ""}`}
+                      onClick={() => setNvidiaModel(preset.id)}
+                      title={preset.id}
+                    >
+                      {preset.short}
+                    </button>
+                  ))}
             </div>
           </div>
 
@@ -224,6 +275,20 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
             </div>
           </div>
 
+          <label className="keys-field">
+            <span className="keys-label-row">
+              <span>Gemini Live Model</span>
+            </span>
+            <input
+              type="text"
+              className="keys-input"
+              value={geminiLiveModel}
+              onChange={(e) => setGeminiLiveModel(e.target.value)}
+              placeholder="gemini-3.8-live"
+              spellCheck={false}
+            />
+          </label>
+
           {/* Groq */}
           <label className="keys-field">
             <span className="keys-label-row">
@@ -256,6 +321,33 @@ export function ApiKeysView({ connected, onClose, onOpenAdvancedTelegram }: ApiK
               spellCheck={false}
             />
           </label>
+
+          {/* Voice Model (Whisper) */}
+          <div className="keys-field">
+            <span className="keys-label-row">
+              <span>Voice Model (Whisper)</span>
+            </span>
+            <input
+              type="text"
+              className="keys-input"
+              value={whisperModel}
+              onChange={(e) => setWhisperModel(e.target.value)}
+              placeholder="whisper-large-v3"
+              spellCheck={false}
+            />
+            <div className="keys-preset-row">
+              {WHISPER_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`keys-preset ${whisperModel === preset ? "is-active" : ""}`}
+                  onClick={() => setWhisperModel(preset)}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
 
           <label className="keys-field">
             <span className="keys-label-row">
