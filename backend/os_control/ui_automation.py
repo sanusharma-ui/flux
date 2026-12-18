@@ -210,6 +210,12 @@ QUERY_ALIASES: Dict[str, Tuple[str, ...]] = {
     "maximize": ("maximize", "restore"),
     "mute": ("mute", "mute (m)", "unmute"),
     "fullscreen": ("full screen", "full screen (f)", "fullscreen"),
+    "login": ("log in", "login", "sign in", "signin"),
+    "log in": ("log in", "login", "sign in", "signin"),
+    "sign in": ("sign in", "signin", "log in", "login"),
+    "signin": ("sign in", "signin", "log in", "login"),
+    "signup": ("sign up", "signup", "create account", "register"),
+    "sign up": ("sign up", "signup", "create account", "register"),
 }
 
 _INPUT_HINT_WORDS = frozenset({
@@ -279,6 +285,14 @@ if os.name == "nt":
     _user32.GetForegroundWindow.restype = wintypes.HWND
     _user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     _user32.GetSystemMetrics.restype = ctypes.c_int
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
 
     # Pre-built COM vtable method prototypes
     _PROTO_RELEASE = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
@@ -745,6 +759,52 @@ class UIAutomationInspector:
     def _scan_foreground_elements(self, timeout_s: float) -> List[Dict[str, Any]]:
         return [_compact_element(e) for e in self._scan_raw(timeout_s=timeout_s)]
 
+    @staticmethod
+    def _find_main_sibling_hwnd(fg_hwnd: int, screen_w: int, screen_h: int) -> int:
+        """When a small floating popup (e.g. Chrome Google One-Tap) is foreground, return the main window of the same PID."""
+        if os.name != "nt" or _user32 is None or not fg_hwnd:
+            return 0
+        try:
+            fg_rect = wintypes.RECT()
+            if not _user32.GetWindowRect(fg_hwnd, ctypes.byref(fg_rect)):
+                return 0
+            fg_area = max(0, fg_rect.right - fg_rect.left) * max(0, fg_rect.bottom - fg_rect.top)
+            screen_area = max(1, screen_w * screen_h)
+            if fg_area >= screen_area * 0.40:
+                return 0  # Foreground is already a full/large window.
+
+            fg_pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+            if not fg_pid.value:
+                return 0
+
+            best_hwnd = 0
+            best_area = fg_area
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(cand, _lparam):
+                nonlocal best_hwnd, best_area
+                if int(cand) == int(fg_hwnd):
+                    return True
+                if not _user32.IsWindowVisible(cand) or _user32.IsIconic(cand):
+                    return True
+                cpid = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(cand, ctypes.byref(cpid))
+                if int(cpid.value) != int(fg_pid.value):
+                    return True
+                r = wintypes.RECT()
+                if _user32.GetWindowRect(cand, ctypes.byref(r)):
+                    area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                    if area > best_area:
+                        best_area = area
+                        best_hwnd = int(cand)
+                return True
+
+            _user32.EnumWindows(_enum_cb, 0)
+            return best_hwnd
+        except Exception:
+            return 0
+
     def _scan_raw(self, timeout_s: float) -> List[Dict[str, Any]]:
         if self._element_provider is not None:
             try:
@@ -756,13 +816,23 @@ class UIAutomationInspector:
         if os.name != "nt" or _ole32 is None or _user32 is None:
             return []
 
-        deadline = time.monotonic() + max(0.05, float(timeout_s))
         screen_w, screen_h = _get_primary_screen_size(self._screen_size)
-
-        hwnd = _user32.GetForegroundWindow()
+        hwnd = int(_user32.GetForegroundWindow() or 0)
         if not hwnd:
             return []
 
+        results = self._scan_hwnd(hwnd, timeout_s=timeout_s, screen_w=screen_w, screen_h=screen_h)
+        # If foreground is a tiny floating popup (e.g. Google One-Tap "Continue as ..."), also scan
+        # the owning app's main window so buttons behind the popup (e.g. "Log in") remain clickable.
+        if len(results) <= 8:
+            sibling = self._find_main_sibling_hwnd(hwnd, screen_w, screen_h)
+            if sibling:
+                sib_results = self._scan_hwnd(sibling, timeout_s=max(0.45, timeout_s * 0.8), screen_w=screen_w, screen_h=screen_h)
+                results.extend(sib_results)
+        return results
+
+    def _scan_hwnd(self, hwnd: int, *, timeout_s: float, screen_w: int, screen_h: int) -> List[Dict[str, Any]]:
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
         results: List[Dict[str, Any]] = []
         seen_keys: List[Tuple[str, str, int, int]] = []
 

@@ -223,6 +223,68 @@ class GroundedExecutorTests(unittest.TestCase):
         self.assertIn("Don't save", res.get("visible_buttons", []))
         self.assertIn("Save", res.get("visible_buttons", []))
 
+    def test_scroll_accepts_partial_browser_title_and_rejects_wrong_app(self):
+        executor, ctrl, _points, _snap = self._make_executor([])
+        ctrl.get_active_window.return_value = {
+            "title": "(5) Arijit Singh Best Songs - YouTube - Google Chrome",
+            "hwnd": 77,
+        }
+        ctrl.scroll.return_value = -6
+
+        ok1 = executor.execute("scroll", {"target_window": "YouTube", "x": 500, "y": 500, "amount": -6})
+        self.assertTrue(ok1["ok"], ok1)
+        ok2 = executor.execute("scroll", {"target_window": "YouTube - Google Chrome", "x": 500, "y": 500, "amount": -6})
+        self.assertTrue(ok2["ok"], ok2)
+
+        bad = executor.execute("scroll", {"target_window": "File Explorer", "x": 500, "y": 500, "amount": -6})
+        self.assertFalse(bad["ok"])
+        self.assertIn("YouTube - Google Chrome", bad["error"])
+
+    def test_same_process_sibling_window_click_allowed_while_other_app_blocked(self):
+        from backend.os_control import SafetyViolation
+
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.get_screen_size = MagicMock(return_value=(1920, 1080))
+        # Chrome main window (hwnd=500, pid=24844) while Chrome Google One-Tap popup (hwnd=1312606, pid=24844) is foreground
+        ctrl._window_at_pixel = MagicMock(return_value={
+            "hwnd": 500,
+            "foreground": 1312606,
+            "pid": 24844,
+            "foreground_pid": 24844,
+            "title": "ChatGPT - Google Chrome",
+        })
+        ctrl.validate_pointer_target(800, 120)  # Must succeed
+
+        # Different process (pid=9999) is still blocked
+        ctrl._window_at_pixel.return_value["pid"] = 9999
+        with self.assertRaisesRegex(SafetyViolation, "outside the foreground"):
+            ctrl.validate_pointer_target(800, 120)
+
+    def test_click_element_falls_back_to_ocr_when_uia_misses_target(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = MagicMock(spec=WindowsController)
+        ctrl.safety = safety
+        ctrl.get_active_window.return_value = {"title": "ChatGPT - Google Chrome", "hwnd": 77}
+        ctrl.click.return_value = (1536, 108)
+
+        # UIA only sees the tiny One-Tap popup (missing "Log in")
+        inspector = UIAutomationInspector(
+            element_provider=lambda _t: [
+                {"name": "Continue as Sanu", "control_type": "Button", "x": 849, "y": 287, "width": 200, "height": 40},
+            ]
+        )
+        ocr = WindowsOcrGrounder(
+            ocr_provider=lambda _img: [{"text": "Log in", "x": 770, "y": 85, "w": 60, "h": 30}]
+        )
+        screen = ScreenCapture(max_edge=640, grabber=lambda: Image.new("RGB", (1000, 1000), (15, 15, 15)))
+        executor = OSExecutor(controller=ctrl, safety=safety, ui_inspector=inspector, ocr_grounder=ocr, screen=screen)
+
+        res = executor.execute("click_element", {"query": "Log in"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["element_name"], "Log in")
+        self.assertEqual(res["control_type"], "Text (OCR)")
+        ctrl.click.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

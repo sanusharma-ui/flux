@@ -46,6 +46,7 @@ CORE RULES:
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
    - NEVER call `open_app` twice for the same app: after calling `open_app`, wait briefly or call `list_windows`/`focus_window` instead of launching a second duplicate window.
    - CLOSING APPS & SAVE DIALOGS: After pressing `Alt+F4` (`hotkey(["alt", "f4"])`), if a Save / Don't save / Cancel dialog appears (check `visible_buttons` or the screen), DO NOT keep pressing `Alt+F4` or switching windows. Either click the exact button label (`click_element("Don't save")` / `click_element("Save")`) if the user already told you, or ask the user briefly whether to Save or Don't save.
+   - POPUP / ONE-TAP GUARD: If a floating popup (like Google "Continue as ..." or a notification bubble) appears over a page when the user asked to click a specific button (e.g. "Log in"), click the EXACT button the user requested — do NOT click a different popup button unless the user asks for it, and NEVER say "logged in" until you visually confirm the logged-in page.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
    - HONEST VERIFICATION: After a visual action, inspect the fresh frame and relevant UI or focus state to confirm the intended outcome. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
    - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
@@ -124,8 +125,8 @@ class GeminiLiveSession:
         self.api_key = api_key if api_key is not None else config.GEMINI_API_KEY
         self.model = model or config.GEMINI_LIVE_MODEL
         self.screen = screen or ScreenCapture(
-            max_edge=1024,
-            jpeg_quality=65,
+            max_edge=1280,
+            jpeg_quality=78,
             diff_threshold=2.2,
         )
         self.on_transcript = on_transcript

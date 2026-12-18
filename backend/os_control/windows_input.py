@@ -298,10 +298,15 @@ class WindowsController:
                     max(0, min(1000, int(round((r.right / max(1, sw - 1)) * 1000)))),
                     max(0, min(1000, int(round((r.bottom / max(1, sh - 1)) * 1000)))),
                 )
+        fg_hwnd = int(api.GetForegroundWindow() or 0)
+        fg_pid = wintypes.DWORD(0)
+        if fg_hwnd:
+            api.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
         result: Dict[str, object] = {
             "hwnd": int(root or 0),
-            "foreground": int(api.GetForegroundWindow() or 0),
+            "foreground": fg_hwnd,
             "pid": int(pid.value),
+            "foreground_pid": int(fg_pid.value),
             "title": title.value,
         }
         if rect_norm is not None:
@@ -315,6 +320,7 @@ class WindowsController:
         hit = self._window_at_pixel(px, py)
         ui_pid = os.environ.get("FLUX_UI_PID", "")
         reason = ""
+        same_process = bool(hit.get("pid") and hit.get("foreground_pid") and hit["pid"] == hit["foreground_pid"])
         if ui_pid and str(hit["pid"]) == ui_pid:
             rect_norm = hit.get("rect_norm")
             box_hint = ""
@@ -324,7 +330,7 @@ class WindowsController:
                 f"Target is the FLUX interface{box_hint}. "
                 "Focus the user's intended app and click an unobstructed area outside the HUD, or use a keyboard shortcut."
             )
-        elif not hit["hwnd"] or hit["hwnd"] != hit["foreground"]:
+        elif not hit["hwnd"] or (hit["hwnd"] != hit["foreground"] and not same_process):
             reason = "Target point is outside the foreground window or covered by another window. Focus the intended app and inspect again."
         trace("OS", "pointer_target", reason or "Target belongs to foreground window", level="warn" if reason else "info",
               meta={"x": nx, "y": ny, **hit, "accepted": not bool(reason)})

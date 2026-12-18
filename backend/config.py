@@ -5,7 +5,6 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
-
 APP_NAME = os.getenv("ASSISTANT_NAME", "FLUX")
 
 # Vision provider priority: "auto" (Gemini -> NVIDIA failover), "nvidia" (NVIDIA first), "gemini" (Gemini first)

@@ -3,8 +3,10 @@
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
+from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
-from backend.os_control.ui_automation import UIAutomationInspector
+from backend.os_control.screen import ScreenCapture
+from backend.os_control.ui_automation import UIAutomationInspector, score_element_match
 from backend.os_control.windows_input import WindowsController
 from backend.telemetry import trace
 
@@ -77,14 +79,14 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "scroll",
-        "description": "Hover inside the intended scrollable content pane and send wheel input. Positive amount scrolls up, negative scrolls down. Choose x,y from the latest screen, away from overlays and toolbars. Verify content movement afterward; input delivery alone does not prove scrolling.",
+        "description": "Hover inside the intended scrollable content pane and send wheel input. Positive amount scrolls up, negative scrolls down (use -5 to -8 for a noticeable scroll down on YouTube/web pages). Choose x,y in the main content area (away from FLUX HUD, overlays, and toolbars). Verify content movement afterward.",
         "parameters": {
             "type": "object",
             "properties": {
-                "amount": {"type": "integer", "description": "Wheel notches (-25 to 25). Positive = up, negative = down."},
-                "target_window": {"type": "string", "description": "Exact title of the intended foreground app window from list_windows. Focus it first; never select FLUX chat as the task target."},
-                "x": {"type": "number", "description": "Normalized X inside target scrollable pane."},
-                "y": {"type": "number", "description": "Normalized Y inside target scrollable pane."},
+                "amount": {"type": "integer", "description": "Wheel notches (-25 to 25). Positive = up, negative = down (e.g. -6 to scroll down)."},
+                "target_window": {"type": "string", "description": "Title (or distinctive app/site name like 'YouTube', 'Instagram', 'Chrome') of the intended foreground window. Focus it first; never select FLUX chat."},
+                "x": {"type": "number", "description": "Normalized X inside target scrollable pane (e.g. 500)."},
+                "y": {"type": "number", "description": "Normalized Y inside target scrollable pane (e.g. 500)."},
             },
             "required": ["amount", "x", "y", "target_window"],
         },
@@ -293,6 +295,8 @@ class OSExecutor:
         on_highlight: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_clear_highlights: Optional[Callable[[], None]] = None,
         ui_inspector: Optional[UIAutomationInspector] = None,
+        ocr_grounder: Optional[WindowsOcrGrounder] = None,
+        screen: Optional[ScreenCapture] = None,
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
         self.controller = controller or WindowsController(safety=self.safety)
@@ -300,10 +304,48 @@ class OSExecutor:
         self.on_highlight = on_highlight
         self.on_clear_highlights = on_clear_highlights
         self.ui_inspector = ui_inspector or UIAutomationInspector()
+        self._ocr_grounder = ocr_grounder
+        self._screen = screen
         self.grounding: Optional[GroundingSnapshot] = None
         # Set after any pointer action: later click_id calls in the same batch must be re-verified
         # strictly because the screen may have changed since the element map was built.
         self._grounding_dirty = False
+
+    def _resolve_via_ocr(self, query: str) -> Optional[Dict[str, Any]]:
+        """Fallback: locate an unambiguous visible text label on screen via Windows WinRT OCR."""
+        # Skip OCR in mocked/unit-test environments unless an explicit ocr_grounder was injected.
+        if self._ocr_grounder is None and getattr(self.ui_inspector, "_element_provider", None) is not None:
+            return None
+        grounder = self._ocr_grounder or WindowsOcrGrounder(timeout_s=2.0)
+        screen = self._screen or ScreenCapture()
+        try:
+            img = screen._grab_pil()
+            ocr_elements = grounder.scan_image(img)
+        except Exception:
+            return None
+        if not ocr_elements:
+            return None
+
+        ranked = []
+        for el in ocr_elements:
+            sc = score_element_match(el, query, control_type="")
+            if sc >= 55.0:
+                ranked.append((sc, el))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if not ranked:
+            return None
+        best_score, best = ranked[0]
+        for sc, cand in ranked[1:]:
+            if best_score - sc >= 8.0:
+                break
+            if abs(int(cand["x"]) - int(best["x"])) > 15 or abs(int(cand["y"]) - int(best["y"])) > 15:
+                return None  # Ambiguous OCR matches
+        return {
+            "name": str(best["name"]),
+            "control_type": "Text (OCR)",
+            "x": int(best["x"]),
+            "y": int(best["y"]),
+        }
 
     def set_grounding(self, snapshot: Optional[GroundingSnapshot]) -> None:
         """Bind the numbered element map that the model saw on the latest screenshot."""
@@ -433,14 +475,32 @@ class OSExecutor:
             elif name == "scroll":
                 target_window = str(params.get("target_window", "")).strip()
                 active_title = str(self.controller.get_active_window().get("title", "")).strip()
-                if not target_window or target_window.casefold() != active_title.casefold():
-                    raise SafetyViolation("Scroll target_window must match the intended foreground window title. Use list_windows and focus_window, then inspect the content pane.")
+                if not target_window or not active_title:
+                    raise SafetyViolation(
+                        f"Scroll target_window must match the intended foreground window title (current foreground: {active_title!r}). "
+                        "Use list_windows and focus_window, then inspect the content pane."
+                    )
+                tw_l = target_window.casefold()
+                act_l = active_title.casefold()
+                # Allow exact match, substring match (e.g. "YouTube" in "(3) Song - YouTube - Google Chrome"),
+                # or all meaningful words matching so notification counts / Unicode dashes don't break scrolling.
+                tw_words = [w for w in tw_l.replace("-", " ").replace("|", " ").split() if len(w) >= 2]
+                matches_active = (
+                    tw_l == act_l
+                    or (len(tw_l) >= 3 and tw_l in act_l)
+                    or (bool(tw_words) and all(w in act_l for w in tw_words))
+                )
+                if not matches_active:
+                    raise SafetyViolation(
+                        f"Scroll target_window {target_window!r} does not match the foreground window {active_title!r}. "
+                        f"Call focus_window({target_window!r}) first or pass target_window={active_title!r}."
+                    )
                 amount = int(params["amount"])
                 nx = params.get("x")
                 ny = params.get("y")
                 if nx is None or ny is None or amount == 0:
                     raise SafetyViolation("Choose x,y inside the scrollable pane and a nonzero amount; no scroll input sent.")
-                trace("OS", "scroll_attempt", "Sending wheel input to target pane", meta={"x": nx, "y": ny, "amount": amount, "active_window": self.controller.get_active_window().get("title", "")})
+                trace("OS", "scroll_attempt", "Sending wheel input to target pane", meta={"x": nx, "y": ny, "amount": amount, "active_window": active_title})
                 if nx is not None and ny is not None:
                     self._notify_point(nx, ny, name)
                 moved = self.controller.scroll(amount, nx=nx, ny=ny)
@@ -578,6 +638,12 @@ class OSExecutor:
                 clicks = max(1, min(3, int(1 if raw_clicks is None else raw_clicks)))
                 before_window = self.controller.get_active_window()
                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                matched_via_ocr = False
+                if match is None:
+                    ocr_match = self._resolve_via_ocr(query)
+                    if ocr_match is not None:
+                        match = ocr_match
+                        matched_via_ocr = True
                 if match is None:
                     raw_avail = self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=12)
                     if not raw_avail:
@@ -612,10 +678,11 @@ class OSExecutor:
                 after_window = self.controller.get_active_window()
                 if before_window.get("hwnd") != after_window.get("hwnd"):
                     raise SafetyViolation("Foreground window changed while resolving the target; inspect the screen again.")
-                refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
-                final_window = self.controller.get_active_window()
-                if final_window.get("hwnd") != before_window.get("hwnd") or refreshed != match:
-                    raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
+                if not matched_via_ocr:
+                    refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                    final_window = self.controller.get_active_window()
+                    if final_window.get("hwnd") != before_window.get("hwnd") or refreshed != match:
+                        raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                 nx, ny = match["x"], match["y"]
                 self._notify_point(nx, ny, "click_element")
                 px, py = self.controller.click(nx, ny, button="left", clicks=clicks)
