@@ -1,17 +1,31 @@
 # FLUX Desktop Command HUD
 
-FLUX is a Windows desktop assistant inspired by Skydive. Its Electron/React HUD connects to a Python runtime for chat, voice, screen observation and mouse/keyboard control. Gemini and NVIDIA vision providers can operate desktop apps; Groq provides chat and optional voice transcription. FLUX is an independent project, not the OpenAI Skydive product.
+FLUX is a Windows desktop AI assistant inspired by Skydive. Its Electron/React HUD connects to a Python runtime for multilingual chat (English, Hindi, Hinglish), voice, real-time Gemini Live audio/video interaction, and autonomous mouse/keyboard PC control. Gemini and NVIDIA NIM vision providers operate desktop and web apps with automatic failover; Groq provides fast chat and optional cloud voice transcription. FLUX is an independent open-source project, not the OpenAI Skydive product.
+
+## Features
+
+- **Real-Time Live Mode (`gemini-3.8-live`)**: Bidirectional voice + live desktop video stream with non-blocking OS tool calling, barge-in interruption, and Skydive-style visual spotlight guidance (`highlight_screen`).
+- **High-Accuracy Grounded PC Control**:
+  - **Set-of-Mark (SoM) Visual Grounding**: Annotates interactive controls with numbered `[1]`, `[2]`, `[3]` badges and sends a structured element table so the vision model acts via `click_id` / `type_into_id` with pre-click hit-test verification.
+  - **Multi-Layer Perception**: Deep two-lane Windows UI Automation (prioritizing browser/Electron page content and scanning behind floating popups), zero-install **Windows Built-in WinRT OCR** fallback, `zoom_region` 4× high-resolution inspection, and an optional **Chrome/Edge CDP Bridge** (`FLUX_CDP_PORT=9222`) for direct DOM + URL grounding.
+  - **App Knowledge Playbooks & Episodic Memory**: Curated semantic navigation guides (Instagram, YouTube, WhatsApp, Gmail, Spotify, VS Code, Notepad, Windows Settings, File Explorer, GitHub, browsers) plus local SQLite workflow memory (`~/.flux/episodic_memory.sqlite3`) that scrubs sensitive patterns and improves repeat tasks over time.
+- **Safety Guardrails & Diagnostics**: Emergency Stop, Pause/Resume, Mouse Takeover Guard (`FLUX_MOUSE_TAKEOVER_GUARD`), password-field typing block, sensitive-action confirmation (`FLUX_CONFIRM_SENSITIVE`), click-through overlay filtering, and a Live Activity Monitor with PDF diagnostic export.
 
 ## Setup
 
-Install Python and Node.js 22.12+ (or Node.js 24 LTS), then from Windows PowerShell:
+Install Python 3.10+ and Node.js 22.12+ (or Node.js 24 LTS) on Windows, then from PowerShell:
 
 ```powershell
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Edit `.env` with your own provider keys and models, or configure them through **API Keys** in the HUD. Set `GEMINI_API_KEY` or `NVIDIA_API_KEY` for vision-based PC control; Gemini Live mode requires a Gemini key and a configured Live-compatible model. `GROQ_API_KEY` enables Groq chat and cloud voice transcription. Model availability and account access depend on the provider. Environment variables take precedence over `.env`. Keep keys private and never commit `.env`.
+Edit `.env` with your provider keys and models, or configure them through **API Keys** in the HUD:
+- Set `GEMINI_API_KEY` or `NVIDIA_API_KEY` for vision-based PC control (both together enable automatic failover).
+- **Live Mode** requires `GEMINI_API_KEY` and a configured Live-compatible model (`GEMINI_LIVE_MODEL`).
+- `GROQ_API_KEY` enables fast Groq chat and cloud voice transcription (`whisper-large-v3`); without it, voice falls back to local `faster-whisper`.
+
+Environment variables take precedence over `.env`. Keep API keys private and never commit `.env`.
 
 Start FLUX with:
 
@@ -19,39 +33,43 @@ Start FLUX with:
 python main.py
 ```
 
-The launcher installs missing npm dependencies and builds the Electron UI when needed. This can require internet access. `python app.py` runs the same launcher. Rebuild/restart after changing the UI or Electron source.
+The launcher installs missing npm dependencies and builds the Electron UI automatically when needed (`python app.py` runs the same launcher). Rebuild/restart after changing Electron or React source files.
 
 ## Using FLUX
 
-Expand the HUD and type a request, use **Listen (6s)**, or start **Live** for Gemini audio/video interaction. The optional wake-word listener is disabled by default; set `WAKE_WORD_ENABLED=true` to enable it. Voice uses Groq when configured, otherwise local faster-whisper; local models may need a first-time download. Spoken audio and screen images sent to a configured cloud provider leave your computer.
+- Expand the HUD to type a request, click **Listen (6s)** for voice input, or click **Live** for continuous real-time audio/video control.
+- The optional background wake-word listener is disabled by default; set `WAKE_WORD_ENABLED=true` to enable it.
+- Spoken audio and screen captures sent to cloud providers leave your computer.
+- **Optional Browser DOM Grounding (Chrome/Edge CDP)**: Launch Chrome or Edge with `--remote-debugging-port=9222` (or set `FLUX_CDP_PORT`) to enable direct DOM element + URL grounding on web apps. When disabled, FLUX automatically falls back to Deep Windows UIA + WinRT OCR.
 
-The HUD also provides Pause/Resume, Emergency Stop, Screen Aura, settings and a Live Activity Monitor. Mouse takeover can interrupt agent actions when `FLUX_MOUSE_TAKEOVER_GUARD=true`. Pause or stop the agent if it acts on the wrong target.
+## Desktop Control Notes
 
-## Desktop control
+- `click_id`, `type_into_id`, and `click_element` verify target visibility and foreground window state before clicking, and block typing into password fields.
+- Pointer actions ignore click-through transparent overlays (such as Screen Aura), allow same-process sibling clicks when browser popups appear, and block clicks targeting the FLUX HUD itself.
+- `scroll` accepts exact or partial foreground window titles (e.g. `"YouTube"` for `"(5) Video - YouTube - Google Chrome"`) and rejects unrelated windows.
+- FLUX operates on the primary display; observe actions and confirm important results. Sensitive-action confirmation is guided by agent instructions and should not be treated as a complete enforcement boundary.
 
-The vision agent observes the primary screen, uses Windows UI Automation to find named controls, and can fall back to mouse coordinates or keyboard input. Screenshots are resized and sent to the configured vision provider. Some apps expose incomplete accessibility information; visual targeting can still fail, especially on small controls or custom interfaces.
+## Optional Services
 
-- Named clicks reject close matches and recheck the target before clicking. Pointer actions check the foreground window and reject targets covered by another window or the FLUX interface when launched through Electron.
-- Scrolling requires the exact foreground window title and coordinates inside the intended content area. Wheel input delivery alone does not prove the content moved; check the result in the app.
-- The Live Activity Monitor records action attempts, pointer target checks, failures and visual feedback. A screen-change score is only a hint, not proof that the intended action succeeded.
-- FLUX operates on the primary display; app, window and multi-monitor coverage is not guaranteed. Observe actions and confirm important results. Sensitive-action confirmation is requested by agent instructions and should not be treated as a complete enforcement boundary.
+- **Weather**: Set `OPENWEATHER_API_KEY` and `DEFAULT_CITY`.
+- **Telegram Remote Control**: Set `TELEGRAM_ENABLED=true`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_USER_IDS`. An empty allowlist is for initial `/id` pairing only; add your user ID before issuing remote tasks. Optional voice dependencies are in `requirements-telegram.txt`.
 
-## Optional services
+## Validation & Tests
 
-Weather uses `OPENWEATHER_API_KEY` and `DEFAULT_CITY`. Telegram can be enabled with `TELEGRAM_ENABLED`, `TELEGRAM_BOT_TOKEN` and `TELEGRAM_ALLOWED_USER_IDS`. An empty allowlist is for initial `/id` pairing only; add your own user ID before issuing remote tasks. Telegram voice dependencies are listed in `requirements-telegram.txt`.
+Use the **Live Activity Monitor** in the HUD to inspect provider routing, grounding counts, pointer checks, and export Diagnostic PDF reports.
 
-## Troubleshooting and validation
-
-Use the Live Activity Monitor to inspect provider, input, window-target and scroll verification events. If a window cannot be targeted, focus the intended app and retry with a clear request. A Windows native window-shape workaround is included for a possible white strip when the transparent HUD loses focus; it trims the outer shadow and requires live verification on your system.
-
-Relevant checks from the project root:
+Run the full Python test suite and UI typecheck from the project root:
 
 ```powershell
-python -m unittest discover -s tests -p test_os_control.py
-python -m unittest discover -s tests -p test_hybrid_brain.py
-python -m unittest discover -s tests -p test_live_session.py
+python -m unittest discover -s tests -p "test_*.py"
 cd flux-ui
 npm.cmd run typecheck
 ```
 
-These tests do not establish real-world click accuracy, provider availability, or successful operation in every app. Verify changes in an actual Windows session.
+Automated unit tests verify grounding, safety checks, hybrid routing, and live session behavior, but do not replace live testing in an actual Windows session.
+
+## License
+
+Copyright (C) 2026 [Sanu Sharma](https://github.com/sanusharma-ui) (`sanusharma-ui`)
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for details.
