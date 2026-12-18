@@ -462,6 +462,29 @@ class OSExecutor:
                     raise SafetyViolation("hotkey 'keys' must be a list of strings.")
                 combo = self.controller.hotkey([str(k) for k in keys])
                 detail = f"Pressed {'+'.join(combo)}"
+                # After close shortcuts (Alt+F4 / Ctrl+W), check if a Save / Don't save dialog popped up
+                # so the model sees the exact dialog button labels immediately instead of retrying Alt+F4.
+                combo_set = frozenset(combo)
+                if combo_set in {frozenset({"alt", "f4"}), frozenset({"ctrl", "w"})}:
+                    self.safety.sleep_interruptible(0.25)
+                    try:
+                        btns = self.ui_inspector.find_ui_elements(control_type="Button", limit=8, timeout_s=0.35)
+                    except Exception:
+                        btns = []
+                    btn_names = [str(b.get("name", "")).strip() for b in btns if str(b.get("name", "")).strip()]
+                    prompt_tokens = ("save", "don't save", "dont save", "discard", "cancel")
+                    if any(any(tok in bn.lower() for tok in prompt_tokens) for bn in btn_names):
+                        detail += f" (confirmation dialog visible — buttons: {', '.join(btn_names[:6])})"
+                        self.safety.log_action(name, detail, ok=True)
+                        trace("OS", name, detail, level="ok", meta={"tool": name, "dialog_buttons": btn_names[:6]})
+                        return {
+                            "ok": True,
+                            "action": name,
+                            "detail": detail,
+                            "dialog_detected": True,
+                            "visible_buttons": btn_names[:6],
+                            "active_window": self.controller.get_active_window().get("title", ""),
+                        }
 
             elif name == "open_app":
                 launched = self.controller.open_app(str(params["name"]))

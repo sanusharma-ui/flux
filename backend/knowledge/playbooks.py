@@ -167,6 +167,20 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
         ),
         shortcuts=("Ctrl+L focuses path bar", "Ctrl+F focuses search", "Alt+Up goes to parent folder"),
     ),
+    AppPlaybook(
+        id="notepad",
+        title="Windows Notepad",
+        triggers=("notepad",),
+        launch="Check open windows first for Notepad; call open_app('Notepad') ONCE only if not open.",
+        landmarks=(
+            "Top tabs + menu bar (File, Edit, View); Center: main text editor area.",
+            "When closing unsaved text with Alt+F4, a confirmation popup appears with 'Save', 'Don't save', and 'Cancel' buttons.",
+        ),
+        shortcuts=("Ctrl+N new tab", "Ctrl+S save", "Alt+F4 close window"),
+        blockers=(
+            "On Save / Don't save / Cancel popup, do NOT repeat Alt+F4 — click 'Don't save' / 'Save' via click_id or click_element, or ask the user.",
+        ),
+    ),
 )
 
 

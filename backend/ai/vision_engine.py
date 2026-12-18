@@ -78,7 +78,8 @@ CORE RULES:
    - LAST RESORT: Use grid-guided `click(x, y)` using the 0..1000 coordinate grid (`100` to `900`) on the frame edges.
 3. MULTI-STEP COMPLETION & VERIFICATION:
    - Break compound goals (e.g. "Instagram kholo aur meri profile me jaao") into clear steps and finish EVERY part — do NOT stop halfway after only opening the app or website.
-   - Prefer fast, reliable tools and shortcuts: `open_app` for desktop apps, `open_url` for websites, `focus_window` for already-open apps, `/` on YouTube, `Ctrl+L` in browsers, `Ctrl+F` to find text.
+   - Prefer fast, reliable tools and shortcuts: `open_app` for desktop apps, `open_url` for websites, `focus_window` for already-open apps, `/` on YouTube, `Ctrl+L` in browsers, `Ctrl+F` to find text. Never call `open_app` twice for the same app.
+   - CLOSING APPS & SAVE DIALOGS: After `Alt+F4`, if a `Save` / `Don't save` / `Cancel` dialog appears (see `visible_buttons` or screenshot), do NOT keep pressing `Alt+F4` — either click the exact button if the user specified, or call `ask_user` to ask whether to Save or Don't save.
    - After a click, app launch, or window change, observe the fresh screenshot before dependent actions. Do not batch typing after an unverified click or app launch.
    - Read `Last action verification` carefully. If it warns `NO VISUAL CHANGE`, do NOT repeat the exact same click blindly — check for popups/modals, focus the right window, call `zoom_region(x, y)`, scroll, or try another element/shortcut.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.

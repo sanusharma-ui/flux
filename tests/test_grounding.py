@@ -196,6 +196,33 @@ class GroundedExecutorTests(unittest.TestCase):
             with self.assertRaisesRegex(SafetyViolation, r"FLUX interface.*covering x=390\.\.590, y=260\.\.730"):
                 ctrl.validate_pointer_target(433, 532)
 
+    def test_type_text_sends_one_char_per_send_input_call(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = WindowsController(safety=safety)
+        sent_batches = []
+        ctrl._send_inputs = lambda items: sent_batches.append(len(items))
+        safety.sleep_interruptible = lambda _s: None
+
+        count = ctrl.type_text("Hello!", press_enter=False)
+        self.assertEqual(count, 6)
+        # Each ASCII char is exactly 1 keydown + 1 keyup (2 INPUT structs) in its own SendInput call.
+        self.assertEqual(sent_batches, [2, 2, 2, 2, 2, 2])
+
+    def test_alt_f4_reports_save_confirmation_dialog_buttons(self):
+        elements = [
+            {"name": "Save", "control_type": "Button", "x": 450, "y": 470, "width": 80, "height": 32},
+            {"name": "Don't save", "control_type": "Button", "x": 579, "y": 470, "width": 95, "height": 32},
+            {"name": "Cancel", "control_type": "Button", "x": 690, "y": 470, "width": 80, "height": 32},
+        ]
+        executor, ctrl, _points, _snap = self._make_executor(elements)
+        ctrl.hotkey.return_value = ["alt", "f4"]
+
+        res = executor.execute("hotkey", {"keys": ["alt", "f4"]})
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res.get("dialog_detected"))
+        self.assertIn("Don't save", res.get("visible_buttons", []))
+        self.assertIn("Save", res.get("visible_buttons", []))
+
 
 if __name__ == "__main__":
     unittest.main()

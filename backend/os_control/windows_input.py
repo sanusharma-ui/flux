@@ -471,29 +471,47 @@ class WindowsController:
         encoded = text.encode("utf-16-le")
         code_units = [int.from_bytes(encoded[i:i + 2], "little") for i in range(0, len(encoded), 2)]
 
-        # Send in small batches so abort_event can interrupt mid-typing if needed.
-        batch: List[INPUT] = []
-        for idx, unit in enumerate(code_units):
+        # Send one character (keydown + keyup) per SendInput call with brief pacing.
+        # Windows 11 Notepad (WinUI 3 RichEdit) and Electron/UWP inputs drop characters when
+        # many KEYEVENTF_UNICODE events are blasted in a single 0ms SendInput burst.
+        char_delay = 0.002 if len(code_units) > 120 else 0.004
+        idx = 0
+        while idx < len(code_units):
+            self.safety.check()
+            unit = code_units[idx]
             if unit == 0x000A:  # newline -> Enter
-                if batch:
-                    self._send_inputs(batch)
-                    batch.clear()
                 self.press_key("enter")
+                self.safety.sleep_interruptible(0.015)
+                idx += 1
                 continue
             if unit == 0x000D:
+                idx += 1
                 continue
-            batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)))
-            batch.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)))
-            if len(batch) >= 64:
-                self.safety.check()
-                self._send_inputs(batch)
-                batch.clear()
-        if batch:
-            self.safety.check()
-            self._send_inputs(batch)
+
+            # Keep UTF-16 surrogate pairs together in one SendInput call so emoji stay intact.
+            if 0xD800 <= unit <= 0xDBFF and idx + 1 < len(code_units) and 0xDC00 <= code_units[idx + 1] <= 0xDFFF:
+                low = code_units[idx + 1]
+                pair_events = [
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=low, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=low, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
+                ]
+                self._send_inputs(pair_events)
+                idx += 2
+            else:
+                char_events = [
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=0, wScan=unit, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=0)),
+                ]
+                self._send_inputs(char_events)
+                idx += 1
+
+            if idx < len(code_units):
+                self.safety.sleep_interruptible(char_delay)
 
         if press_enter:
-            self.safety.sleep_interruptible(0.015)
+            self.safety.sleep_interruptible(0.025)
             self.press_key("enter")
         return len(text)
 
@@ -612,6 +630,24 @@ class WindowsController:
                     partial = lnk
         return partial
 
+    def _wait_for_launched_window(self, before_hwnds: set[int], before_fg: int, timeout_s: float = 2.0) -> None:
+        """Wait briefly until a newly launched app window appears or takes foreground focus.
+
+        Prevents the vision model from seeing a still-loading desktop and calling open_app a second time.
+        """
+        if not self.user32:
+            return
+        import time as _time
+        deadline = _time.monotonic() + max(0.2, float(timeout_s))
+        while _time.monotonic() < deadline:
+            self.safety.sleep_interruptible(0.15)
+            cur_fg = int(self.get_active_window().get("hwnd") or 0)
+            if cur_fg and cur_fg != before_fg:
+                return
+            cur_hwnds = {int(w["hwnd"]) for w in self.list_windows(limit=60)}
+            if cur_hwnds - before_hwnds:
+                return
+
     def open_app(self, name: str) -> str:
         self.safety.check()
         clean = name.strip()
@@ -620,6 +656,9 @@ class WindowsController:
         if any(ch in clean for ch in (";", "&", "|", "`", "$", "\n", "\r")):
             raise SafetyViolation("Application name contains disallowed shell characters.")
 
+        before_hwnds = {int(w["hwnd"]) for w in self.list_windows(limit=60)} if self.user32 else set()
+        before_fg = int(self.get_active_window().get("hwnd") or 0) if self.user32 else 0
+
         key = clean.lower()
         # 1. Try known aliases / URI protocols
         if key in APP_ALIASES:
@@ -627,8 +666,10 @@ class WindowsController:
                 try:
                     if target.endswith(":"):
                         os.startfile(target)
+                        self._wait_for_launched_window(before_hwnds, before_fg)
                         return clean
                     subprocess.Popen([target], close_fds=True)
+                    self._wait_for_launched_window(before_hwnds, before_fg)
                     return clean
                 except OSError:
                     continue
@@ -637,11 +678,13 @@ class WindowsController:
         shortcut = self._find_start_menu_shortcut(clean)
         if shortcut is not None:
             os.startfile(str(shortcut))
+            self._wait_for_launched_window(before_hwnds, before_fg)
             return shortcut.stem
 
         # 3. Try direct executable name (without shell=True)
         try:
             subprocess.Popen([clean], close_fds=True)
+            self._wait_for_launched_window(before_hwnds, before_fg)
             return clean
         except OSError as exc:
             raise RuntimeError(f"Could not launch app {clean!r}: {exc}") from exc
