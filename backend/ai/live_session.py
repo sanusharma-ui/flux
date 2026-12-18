@@ -35,7 +35,7 @@ _VISUAL_MUTATION_TOOLS = {
 
 
 LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
-Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection, inspect the correct app/pane again rather than repeating coordinates.
+Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection (especially if the FLUX HUD covers those coordinates), NEVER repeat the same coordinates — immediately pick an unobstructed spot outside the reported HUD box or use a keyboard shortcut (e.g. `press_key("space")` / `press_key("k")` to pause/play video, `press_key("m")` to mute, `press_key("escape")` to close a video/modal).
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 
 CORE RULES:
@@ -911,6 +911,17 @@ class GeminiLiveSession:
             return
 
         async with lock:
+            try:
+                await self._execute_tool_calls_locked(session, calls)
+            finally:
+                # Clear recorded cursor once FLUX finishes a tool turn so normal user mouse movement
+                # while Live Mode is idle does not trigger a false mouse_takeover on the next command.
+                self.safety.clear_agent_cursor()
+
+    async def _execute_tool_calls_locked(self, session: Any, calls: List[Any]) -> None:
+        from google.genai import types
+
+        if True:
             for call in calls:
                 if self._async_stop is not None and self._async_stop.is_set():
                     return

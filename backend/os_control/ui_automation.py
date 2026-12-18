@@ -915,7 +915,7 @@ class UIAutomationInspector:
         query: str = "",
         control_type: str = "",
         limit: int = 25,
-        timeout_s: float = 0.45,
+        timeout_s: float = 0.85,
     ) -> List[Dict[str, Any]]:
         """Inspect active foreground window and return matching visible interactive elements."""
         cap = max(1, min(100, int(limit)))

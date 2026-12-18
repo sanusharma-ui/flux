@@ -222,15 +222,91 @@ class WindowsController:
         api.GetForegroundWindow.restype = wintypes.HWND
         api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         api.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        api.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        api.GetWindowLongW.restype = ctypes.c_long
+        api.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        api.GetWindow.restype = wintypes.HWND
+        api.IsWindowVisible.argtypes = [wintypes.HWND]
+        api.IsWindowVisible.restype = wintypes.BOOL
+        api.IsIconic.argtypes = [wintypes.HWND]
+        api.IsIconic.restype = wintypes.BOOL
+        api.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        api.GetWindowRect.restype = wintypes.BOOL
+
+        GWL_EXSTYLE = -20
+        WS_EX_TRANSPARENT = 0x00000020
+        GW_HWNDNEXT = 2
+        DWMWA_CLOAKED = 14
+
+        dwmapi = None
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi")
+            dwmapi.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+            ]
+            dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        except Exception:
+            dwmapi = None
+
+        def _is_click_through(hwnd: int) -> bool:
+            if not hwnd:
+                return False
+            exstyle = int(api.GetWindowLongW(hwnd, GWL_EXSTYLE))
+            return bool(exstyle & WS_EX_TRANSPARENT)
+
+        def _is_cloaked(hwnd: int) -> bool:
+            if not hwnd or dwmapi is None:
+                return False
+            cloaked = wintypes.DWORD(0)
+            hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            return hr == 0 and cloaked.value != 0
+
         child = api.WindowFromPoint(wintypes.POINT(px, py))
         root = api.GetAncestor(child, 2) if child else None
+
+        # WindowFromPoint returns click-through WS_EX_TRANSPARENT overlays from other processes
+        # (such as FLUX's fullscreen Screen Aura window) even though real SendInput clicks pass
+        # straight through them. Walk Z-order downward to the first real clickable window at (px, py).
+        if root and _is_click_through(int(root)):
+            cand = api.GetWindow(root, GW_HWNDNEXT)
+            resolved = None
+            steps = 0
+            while cand and steps < 200:
+                steps += 1
+                if api.IsWindowVisible(cand) and not api.IsIconic(cand) and not _is_click_through(int(cand)) and not _is_cloaked(int(cand)):
+                    r = wintypes.RECT()
+                    if api.GetWindowRect(cand, ctypes.byref(r)):
+                        if r.left <= px < r.right and r.top <= py < r.bottom:
+                            resolved = cand
+                            break
+                cand = api.GetWindow(cand, GW_HWNDNEXT)
+            if resolved:
+                root = resolved
+
         pid = wintypes.DWORD()
         title = ctypes.create_unicode_buffer(512)
+        rect_norm: Optional[Tuple[int, int, int, int]] = None
         if root:
             api.GetWindowThreadProcessId(root, ctypes.byref(pid))
             api.GetWindowTextW(root, title, len(title))
-        return {"hwnd": int(root or 0), "foreground": int(api.GetForegroundWindow() or 0),
-                "pid": int(pid.value), "title": title.value}
+            r = wintypes.RECT()
+            if api.GetWindowRect(root, ctypes.byref(r)):
+                sw, sh = self.get_screen_size()
+                rect_norm = (
+                    max(0, min(1000, int(round((r.left / max(1, sw - 1)) * 1000)))),
+                    max(0, min(1000, int(round((r.top / max(1, sh - 1)) * 1000)))),
+                    max(0, min(1000, int(round((r.right / max(1, sw - 1)) * 1000)))),
+                    max(0, min(1000, int(round((r.bottom / max(1, sh - 1)) * 1000)))),
+                )
+        result: Dict[str, object] = {
+            "hwnd": int(root or 0),
+            "foreground": int(api.GetForegroundWindow() or 0),
+            "pid": int(pid.value),
+            "title": title.value,
+        }
+        if rect_norm is not None:
+            result["rect_norm"] = rect_norm
+        return result
 
     def validate_pointer_target(self, nx: float, ny: float) -> None:
         nx = self.safety.validate_norm_coord(nx, "x")
@@ -240,7 +316,14 @@ class WindowsController:
         ui_pid = os.environ.get("FLUX_UI_PID", "")
         reason = ""
         if ui_pid and str(hit["pid"]) == ui_pid:
-            reason = "Target is the FLUX interface. Focus the user's intended app and inspect its content area."
+            rect_norm = hit.get("rect_norm")
+            box_hint = ""
+            if isinstance(rect_norm, tuple) and len(rect_norm) == 4:
+                box_hint = f" (covering x={rect_norm[0]}..{rect_norm[2]}, y={rect_norm[1]}..{rect_norm[3]})"
+            reason = (
+                f"Target is the FLUX interface{box_hint}. "
+                "Focus the user's intended app and click an unobstructed area outside the HUD, or use a keyboard shortcut."
+            )
         elif not hit["hwnd"] or hit["hwnd"] != hit["foreground"]:
             reason = "Target point is outside the foreground window or covered by another window. Focus the intended app and inspect again."
         trace("OS", "pointer_target", reason or "Target belongs to foreground window", level="warn" if reason else "info",

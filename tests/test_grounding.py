@@ -179,6 +179,23 @@ class GroundedExecutorTests(unittest.TestCase):
         self.assertFalse(pw_res["ok"])
         self.assertIn("password", pw_res["error"].lower())
 
+    def test_pointer_target_reports_flux_hud_bounds_when_occluded(self):
+        from unittest.mock import patch
+        from backend.os_control import SafetyViolation
+
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.get_screen_size = MagicMock(return_value=(1920, 1080))
+        ctrl._window_at_pixel = MagicMock(return_value={
+            "hwnd": 919318,
+            "foreground": 131718,
+            "pid": 32712,
+            "title": "",
+            "rect_norm": (390, 260, 590, 730),
+        })
+        with patch.dict("os.environ", {"FLUX_UI_PID": "32712"}):
+            with self.assertRaisesRegex(SafetyViolation, r"FLUX interface.*covering x=390\.\.590, y=260\.\.730"):
+                ctrl.validate_pointer_target(433, 532)
+
 
 if __name__ == "__main__":
     unittest.main()
