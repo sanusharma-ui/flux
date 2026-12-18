@@ -1,7 +1,8 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from backend.os_control.grounding import GroundedElement, GroundingSnapshot
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
 from backend.os_control.ui_automation import UIAutomationInspector
 from backend.os_control.windows_input import WindowsController
@@ -237,7 +238,48 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
 ]
 
 
+# Extra tools available to the screenshot-based vision engine, which shows the model a numbered
+# Set-of-Mark element map every step. (Gemini Live keeps the base TOOL_DECLARATIONS.)
+GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
+    {
+        "name": "click_id",
+        "description": (
+            "MOST ACCURATE way to click. Click the UI element tagged with number [id] on the latest screenshot / "
+            "UI element table. FLUX re-checks that this element is still under the pointer before clicking."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Element number from the latest UI element table."},
+                "button": {"type": "string", "enum": ["left", "right"]},
+                "clicks": {"type": "integer", "description": "1 (default) or 2 for double-click."},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "type_into_id",
+        "description": (
+            "Click the input/search/message field tagged [id], optionally clear it, then type text. "
+            "Refuses password fields."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Element number of the text field."},
+                "text": {"type": "string", "description": "Exact text to type."},
+                "press_enter": {"type": "boolean", "description": "Press Enter after typing."},
+                "clear_first": {"type": "boolean", "description": "Select-all and delete existing text first."},
+            },
+            "required": ["id", "text"],
+        },
+    },
+]
+
+_GROUNDING_MAX_AGE_S = 60.0
+_TEXT_INPUT_TYPES = frozenset({"Edit", "ComboBox", "Document"})
 _FOCUSED_ELEMENT_TOOLS = frozenset({"click", "double_click", "type_text", "press_key"})
+_NON_MUTATING_TOOLS = frozenset({"list_windows", "find_ui_elements", "wait", "highlight_screen", "clear_highlights"})
 
 
 class OSExecutor:
@@ -258,6 +300,81 @@ class OSExecutor:
         self.on_highlight = on_highlight
         self.on_clear_highlights = on_clear_highlights
         self.ui_inspector = ui_inspector or UIAutomationInspector()
+        self.grounding: Optional[GroundingSnapshot] = None
+        # Set after any pointer action: later click_id calls in the same batch must be re-verified
+        # strictly because the screen may have changed since the element map was built.
+        self._grounding_dirty = False
+
+    def set_grounding(self, snapshot: Optional[GroundingSnapshot]) -> None:
+        """Bind the numbered element map that the model saw on the latest screenshot."""
+        self.grounding = snapshot
+        self._grounding_dirty = False
+
+    @staticmethod
+    def _label_matches(target: GroundedElement, node: Dict[str, Any]) -> bool:
+        want = target.name.strip().casefold()
+        if not want:
+            return False
+        for key in ("name", "help", "automation_id"):
+            if str(node.get(key, "") or "").strip().casefold() == want:
+                return True
+        # Unnamed inputs are labelled with their control type ("Edit") by the scanner.
+        return want == target.control_type.casefold() and str(node.get("control_type", "")) == target.control_type
+
+    def _resolve_grounded(self, raw_id: Any) -> Tuple[GroundedElement, float, float, str]:
+        """Map an element number to fresh, verified click coordinates or raise SafetyViolation."""
+        snap = self.grounding
+        if snap is None or not len(snap):
+            raise SafetyViolation("No numbered element map for the current screen. Use click_element or click(x, y).")
+        if isinstance(raw_id, bool):
+            raise SafetyViolation("id must be an element number.")
+        el = snap.get(raw_id)
+        if el is None:
+            raise SafetyViolation(f"Element [{raw_id}] is not in the latest UI element table (valid 1..{len(snap)}).")
+        if snap.age_s() > _GROUNDING_MAX_AGE_S:
+            raise SafetyViolation("Element map is stale; re-observe the screen before clicking by id.")
+        active = self.controller.get_active_window()
+        if snap.hwnd and int(active.get("hwnd") or 0) != snap.hwnd:
+            raise SafetyViolation(
+                "Foreground window changed since the element map was built; re-observe before clicking by id."
+            )
+
+        nx, ny = float(el.x), float(el.y)
+        # 1) Exact hit-test: is the intended element really the topmost thing at that pixel?
+        chain = self.ui_inspector.elements_at_point(nx, ny) if hasattr(self.ui_inspector, "elements_at_point") else []
+        if chain:
+            if any(self._label_matches(el, node) for node in chain):
+                return el, nx, ny, "verified by hit-test"
+            found = next((str(n.get("name") or n.get("control_type") or "") for n in chain if n.get("name")), "")
+            raise SafetyViolation(
+                f"Element [{el.id}] {el.name!r} is no longer under its expected position"
+                + (f" (found {found!r} there)" if found else "")
+                + ". A popup may cover it or the page changed; re-observe."
+            )
+
+        # 2) Hit-test unavailable: fall back to a fresh scan, allowing small layout shifts.
+        fresh: List[Dict[str, Any]] = []
+        scan = getattr(self.ui_inspector, "scan_elements", None)
+        if callable(scan):
+            try:
+                fresh = scan(timeout_s=0.6) or []
+            except Exception:
+                fresh = []
+        if fresh:
+            same = [
+                e for e in fresh
+                if str(e.get("name", "")).strip().casefold() == el.name.strip().casefold()
+                and str(e.get("control_type", "")) == el.control_type
+            ]
+            if same:
+                best = min(same, key=lambda e: (float(e["x"]) - nx) ** 2 + (float(e["y"]) - ny) ** 2)
+                dist = ((float(best["x"]) - nx) ** 2 + (float(best["y"]) - ny) ** 2) ** 0.5
+                if dist <= 40.0:
+                    return el, float(best["x"]), float(best["y"]), "verified by rescan"
+            raise SafetyViolation(f"Element [{el.id}] {el.name!r} is no longer visible where expected; re-observe.")
+        if self._grounding_dirty:
+            raise SafetyViolation("Screen may have changed after the previous action; re-observe before clicking by id.")
+        return el, nx, ny, "unverified (UI Automation unavailable)"
 
     def _safe_focused_element(self, timeout_s: float = 0.12) -> Optional[Dict[str, Any]]:
         try:
@@ -280,6 +397,8 @@ class OSExecutor:
 
         try:
             self.safety.check()
+            if name not in _NON_MUTATING_TOOLS and name not in {"click_id", "type_into_id"}:
+                self._grounding_dirty = True
             if name == "click":
                 nx, ny = params["x"], params["y"]
                 button = str(params.get("button", "left"))
@@ -471,7 +590,8 @@ class OSExecutor:
                 if before_window.get("hwnd") != after_window.get("hwnd"):
                     raise SafetyViolation("Foreground window changed while resolving the target; inspect the screen again.")
                 refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
-                if refreshed != match:
+                final_window = self.controller.get_active_window()
+                if final_window.get("hwnd") != before_window.get("hwnd") or refreshed != match:
                     raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                 nx, ny = match["x"], match["y"]
                 self._notify_point(nx, ny, "click_element")
@@ -506,6 +626,53 @@ class OSExecutor:
                     "active_window": self.controller.get_active_window().get("title", ""),
                     "focused_element": fe,
                 }
+
+            elif name in {"click_id", "type_into_id"}:
+                el, nx, ny, how = self._resolve_grounded(params.get("id"))
+                if name == "type_into_id":
+                    text = str(params["text"])
+                    if el.is_password:
+                        raise SafetyViolation("Refusing to type into a password field. Ask the user to enter it themselves.")
+                    button, clicks = "left", 1
+                else:
+                    button = str(params.get("button", "left") or "left").strip().lower()
+                    if button not in {"left", "right"}:
+                        raise SafetyViolation("click_id button must be 'left' or 'right'.")
+                    raw_clicks = params.get("clicks", 1)
+                    clicks = max(1, min(2, int(1 if raw_clicks is None else raw_clicks)))
+                self._grounding_dirty = True
+                self._notify_point(nx, ny, name)
+                px, py = self.controller.click(nx, ny, button=button, clicks=clicks)
+                detail = f"Clicked [{el.id}] {el.name!r} ({el.control_type}) at ({nx:g}, {ny:g}) [{how}]"
+                if name == "type_into_id":
+                    self.safety.sleep_interruptible(0.12)
+                    if bool(params.get("clear_first", False)):
+                        self.controller.hotkey(["ctrl", "a"])
+                        self.controller.press_key("backspace")
+                    count = self.controller.type_text(text, press_enter=bool(params.get("press_enter", False)))
+                    detail += f", typed {count} chars" + (" + Enter" if params.get("press_enter") else "")
+                fe = self._safe_focused_element(timeout_s=0.12)
+                if name == "type_into_id" and el.control_type not in _TEXT_INPUT_TYPES and fe is not None \
+                        and str(fe.get("control_type", "")) not in _TEXT_INPUT_TYPES:
+                    detail += " (warning: focused control is not a text field; verify the text landed correctly)"
+                self.safety.log_action(name, detail, ok=True)
+                trace("OS", name, detail, level="ok", meta={
+                    "tool": name, "element_id": el.id, "element_name": el.name,
+                    "control_type": el.control_type, "x": nx, "y": ny, "verification": how,
+                })
+                result_ok: Dict[str, Any] = {
+                    "ok": True,
+                    "action": name,
+                    "detail": detail,
+                    "x": nx,
+                    "y": ny,
+                    "element_name": el.name,
+                    "control_type": el.control_type,
+                    "active_window": self.controller.get_active_window().get("title", ""),
+                }
+                if fe is not None:
+                    result_ok["focused_element"] = fe
+                return result_ok
 
             else:
                 raise SafetyViolation(f"Unknown OS tool: {tool_name!r}")

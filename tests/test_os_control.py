@@ -297,17 +297,39 @@ class OSExecutorTests(unittest.TestCase):
     def test_scroll_wheel_direction_and_rejected_input(self):
         ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
         ctrl.user32 = MagicMock()
-        ctrl.move = MagicMock()
+        ctrl.move = MagicMock(return_value=(400, 600))
+        ctrl.get_cursor_pos = MagicMock(return_value=(400, 600))
         ctrl.validate_pointer_target = MagicMock()
         ctrl.user32.SendInput.return_value = 1
         self.assertEqual(ctrl.scroll(-3, 400, 600), -3)
         ctrl.move.assert_called_once_with(400, 600)
+        self.assertEqual(ctrl.user32.SendInput.call_count, 3)
         events = ctrl.user32.SendInput.call_args.args[1]
         import ctypes
-        self.assertEqual(ctypes.c_int32(events[0].mi.mouseData).value, -360)
+        self.assertEqual(ctypes.c_int32(events[0].mi.mouseData).value, -120)
         ctrl.user32.SendInput.return_value = 0
         with self.assertRaisesRegex(RuntimeError, "accepted 0/1"):
             ctrl.scroll(3, 400, 600)
+
+    def test_click_stops_if_cursor_moves_after_positioning(self):
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.validate_pointer_target = MagicMock()
+        ctrl.move = MagicMock(return_value=(500, 500))
+        ctrl.get_cursor_pos = MagicMock(return_value=(510, 500))
+        ctrl._send_inputs = MagicMock()
+        with self.assertRaisesRegex(SafetyViolation, "Cursor moved"):
+            ctrl.click(500, 500)
+        ctrl._send_inputs.assert_not_called()
+
+    def test_scroll_stops_if_cursor_moves_between_notches(self):
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.validate_pointer_target = MagicMock()
+        ctrl.move = MagicMock(return_value=(500, 500))
+        ctrl.get_cursor_pos = MagicMock(side_effect=[(500, 500), (510, 500)])
+        ctrl._send_inputs = MagicMock()
+        with self.assertRaisesRegex(SafetyViolation, "Cursor moved"):
+            ctrl.scroll(-3, 500, 500)
+        self.assertEqual(ctrl._send_inputs.call_count, 1)
 
     def test_dispatches_text_hotkey_and_windows(self):
         executor, ctrl, *_ = self._mock_executor()
@@ -362,6 +384,18 @@ class OSExecutorTests(unittest.TestCase):
         result = executor.execute("click_element", {"query": "Open"})
         self.assertFalse(result["ok"])
         self.assertIn("target changed", result["error"])
+        ctrl.click.assert_not_called()
+
+    def test_named_click_rejects_window_change_during_second_scan(self):
+        executor, ctrl, *_ = self._mock_executor()
+        ctrl.get_active_window.side_effect = [
+            {"hwnd": 1, "title": "App"},
+            {"hwnd": 1, "title": "App"},
+            {"hwnd": 2, "title": "Other"},
+            {"hwnd": 2, "title": "Other"},
+        ]
+        result = executor.execute("click_element", {"query": "Search YouTube"})
+        self.assertFalse(result["ok"])
         ctrl.click.assert_not_called()
 
     def test_find_ui_elements_and_click_element_hit_miss_and_focused_element(self):

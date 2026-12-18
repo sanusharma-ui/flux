@@ -1,6 +1,6 @@
 """DPI-aware primary-display screen capture, normalized coordinate mapping, and frame diffing."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
 import time
@@ -27,6 +27,43 @@ class CapturedFrame:
     timestamp: float
     changed: bool
     diff_score: float
+    # Small grayscale copy of the raw (un-annotated) frame for local before/after verification.
+    gray: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+
+
+_GRAY_WIDTH = 480
+
+
+def _to_gray_small(img: Image.Image) -> np.ndarray:
+    w, h = img.size
+    gw = _GRAY_WIDTH
+    gh = max(1, int(round(h * (gw / float(max(1, w))))))
+    return np.asarray(img.resize((gw, gh), Image.Resampling.BILINEAR).convert("L"), dtype=np.float32)
+
+
+def region_diff(
+    before: Optional[np.ndarray],
+    after: Optional[np.ndarray],
+    nx: float,
+    ny: float,
+    radius: float = 60.0,
+) -> Optional[float]:
+    """Mean absolute grayscale difference in a box of `radius` (0..1000 units) around (nx, ny).
+
+    Returns None when either frame is missing or shapes differ (e.g. resolution changed).
+    """
+    if before is None or after is None or before.shape != after.shape:
+        return None
+    h, w = before.shape
+    cx = max(0.0, min(1000.0, float(nx))) / 1000.0 * (w - 1)
+    cy = max(0.0, min(1000.0, float(ny))) / 1000.0 * (h - 1)
+    rx = max(2.0, radius / 1000.0 * w)
+    ry = max(2.0, radius / 1000.0 * h)
+    x1, x2 = int(max(0, cx - rx)), int(min(w, cx + rx + 1))
+    y1, y2 = int(max(0, cy - ry)), int(min(h, cy + ry + 1))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return float(np.mean(np.abs(after[y1:y2, x1:x2] - before[y1:y2, x1:x2])))
 
 
 def norm_to_pixel(nx: float, ny: float, screen_width: int, screen_height: int) -> Tuple[int, int]:
@@ -164,7 +201,11 @@ class ScreenCapture:
     def reset_diff(self) -> None:
         self._prev_thumb = None
 
-    def capture(self, draw_grid: Optional[bool] = None) -> CapturedFrame:
+    def capture(
+        self,
+        draw_grid: Optional[bool] = None,
+        annotate: Optional[Callable[[Image.Image], Image.Image]] = None,
+    ) -> CapturedFrame:
         img = self._grab_pil()
         if img.mode != "RGB":
             img = img.convert("RGB")
@@ -181,6 +222,7 @@ class ScreenCapture:
             diff_score = float(np.mean(np.abs(thumb - self._prev_thumb)))
             changed = diff_score >= self.diff_threshold
         self._prev_thumb = thumb
+        gray = _to_gray_small(img)
 
         encoded = img
         if max(screen_w, screen_h) > self.max_edge:
@@ -191,6 +233,13 @@ class ScreenCapture:
         use_grid = self.draw_grid if draw_grid is None else bool(draw_grid)
         if use_grid:
             encoded = draw_coordinate_grid(encoded)
+        if annotate is not None:
+            try:
+                marked = annotate(encoded)
+                if isinstance(marked, Image.Image):
+                    encoded = marked.convert("RGB") if marked.mode != "RGB" else marked
+            except Exception:
+                pass
 
         buf = BytesIO()
         encoded.save(buf, format="JPEG", quality=self.jpeg_quality, optimize=False)
@@ -203,4 +252,81 @@ class ScreenCapture:
             timestamp=time.time(),
             changed=changed,
             diff_score=round(diff_score, 3),
+            gray=gray,
         )
+
+    def capture_zoom(
+        self,
+        nx: float,
+        ny: float,
+        width: float = 240.0,
+        height: float = 240.0,
+        out_edge: int = 900,
+    ) -> Tuple[bytes, Tuple[float, float, float, float]]:
+        """Capture a high-resolution crop centred on (nx, ny) with a fine grid labelled in GLOBAL 0..1000 coords.
+
+        Does not touch the change-detection state. Returns (jpeg_bytes, (x1, y1, x2, y2) normalized bounds).
+        """
+        img = self._grab_pil()
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        sw, sh = img.size
+        w = max(40.0, min(600.0, float(width)))
+        h = max(40.0, min(600.0, float(height)))
+        x1 = max(0.0, min(1000.0 - w, float(nx) - w / 2.0))
+        y1 = max(0.0, min(1000.0 - h, float(ny) - h / 2.0))
+        x2, y2 = x1 + w, y1 + h
+        box_px = (
+            int(round(x1 / 1000.0 * sw)),
+            int(round(y1 / 1000.0 * sh)),
+            max(int(round(x1 / 1000.0 * sw)) + 2, int(round(x2 / 1000.0 * sw))),
+            max(int(round(y1 / 1000.0 * sh)) + 2, int(round(y2 / 1000.0 * sh))),
+        )
+        crop = img.crop(box_px)
+        cw, ch = crop.size
+        scale = out_edge / float(max(cw, ch, 1))
+        crop = crop.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.Resampling.LANCZOS)
+        crop = _draw_zoom_grid(crop, (x1, y1, x2, y2))
+        buf = BytesIO()
+        crop.save(buf, format="JPEG", quality=88, optimize=False)
+        return buf.getvalue(), (round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1))
+
+
+def _nice_step(span: float) -> float:
+    for step in (5.0, 10.0, 20.0, 25.0, 50.0, 100.0):
+        if span / step <= 12:
+            return step
+    return 100.0
+
+
+def _draw_zoom_grid(img: Image.Image, bounds: Tuple[float, float, float, float]) -> Image.Image:
+    """Overlay grid lines labelled with global normalized coordinates on a zoomed crop."""
+    x1, y1, x2, y2 = bounds
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = _load_grid_font(12)
+    w, h = base.size
+    step_x = _nice_step(x2 - x1)
+    step_y = _nice_step(y2 - y1)
+
+    def _label(pos: Tuple[int, int], text: str) -> None:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        px, py = pos
+        draw.rectangle([px, py, px + tw + 6, py + th + 4], fill=(10, 14, 24, 210))
+        draw.text((px + 3 - bbox[0], py + 2 - bbox[1]), text, fill=(240, 252, 255, 255), font=font)
+
+    gx = (int(x1 // step_x) + 1) * step_x
+    while gx < x2:
+        px = int(round((gx - x1) / (x2 - x1) * (w - 1)))
+        draw.line([(px, 0), (px, h - 1)], fill=(255, 60, 200, 110), width=1)
+        _label((min(w - 40, px + 2), 2), str(int(gx)))
+        gx += step_x
+    gy = (int(y1 // step_y) + 1) * step_y
+    while gy < y2:
+        py = int(round((gy - y1) / (y2 - y1) * (h - 1)))
+        draw.line([(0, py), (w - 1, py)], fill=(255, 60, 200, 110), width=1)
+        _label((2, min(h - 18, py + 2)), str(int(gy)))
+        gy += step_y
+    return Image.alpha_composite(base, overlay).convert("RGB")

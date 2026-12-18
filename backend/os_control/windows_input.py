@@ -282,6 +282,12 @@ class WindowsController:
         self._move_pixel(px, py)
         return px, py
 
+    def _verify_cursor_at(self, px: int, py: int) -> None:
+        """Do not send pointer input if the cursor moved away from the intended pixel."""
+        x, y = self.get_cursor_pos()
+        if abs(x - px) > 2 or abs(y - py) > 2:
+            raise SafetyViolation("Cursor moved away from the target; inspect the screen and try again.")
+
     def click(self, nx: float, ny: float, button: str = "left", clicks: int = 1) -> Tuple[int, int]:
         btn = button.strip().lower()
         if btn not in {"left", "right", "middle"}:
@@ -291,6 +297,7 @@ class WindowsController:
         px, py = self.move(nx, ny)
         self.safety.sleep_interruptible(0.01)
         self.validate_pointer_target(nx, ny)
+        self._verify_cursor_at(px, py)
 
         down_flag, up_flag = {
             "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -349,18 +356,24 @@ class WindowsController:
             raise SafetyViolation("Scroll amount must be nonzero.")
         self.validate_pointer_target(nx, ny)
         if nx is not None and ny is not None:
-            self.move(nx, ny)
+            px, py = self.move(nx, ny)
             self.safety.sleep_interruptible(0.08)
         self.validate_pointer_target(nx, ny)
-        self.safety.check()
-        # Positive = scroll up, negative = scroll down; 1 notch = 120 WHEEL_DELTA.
+        # Deliver full wheel notches separately for compatibility with applications
+        # that do not support fractional wheel deltas.
         clamped = max(-25, min(25, int(amount)))
-        delta = clamped * 120
-        inp = INPUT(
-            type=INPUT_MOUSE,
-            mi=MOUSEINPUT(dx=0, dy=0, mouseData=ctypes.c_uint32(delta).value, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
-        )
-        self._send_inputs([inp])
+        delta = 120 if clamped > 0 else -120
+        for index in range(abs(clamped)):
+            self.safety.check()
+            self._verify_cursor_at(px, py)
+            self.validate_pointer_target(nx, ny)
+            inp = INPUT(
+                type=INPUT_MOUSE,
+                mi=MOUSEINPUT(dx=0, dy=0, mouseData=ctypes.c_uint32(delta).value, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
+            )
+            self._send_inputs([inp])
+            if index + 1 < abs(clamped):
+                self.safety.sleep_interruptible(0.025)
         return clamped
 
     def type_text(self, text: str, press_enter: bool = False) -> int:

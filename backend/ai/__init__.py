@@ -4,6 +4,7 @@ from backend.ai.gemini_vision import GeminiVisionAgent, VisionOutcome
 from backend.ai.live_session import GeminiLiveSession
 from backend.ai.nvidia_vision import NvidiaChatService, NvidiaVisionAgent, list_nvidia_models
 from backend.ai.router import HybridRouter
+from backend.ai.vision_engine import VisionControlEngine
 
 __all__ = [
     "GeminiLiveSession",
@@ -11,6 +12,7 @@ __all__ = [
     "HybridRouter",
     "NvidiaChatService",
     "NvidiaVisionAgent",
+    "VisionControlEngine",
     "VisionOutcome",
     "list_nvidia_models",
 ]

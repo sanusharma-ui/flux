@@ -32,6 +32,8 @@ UIA_NamePropertyId = 30005
 UIA_IsKeyboardFocusablePropertyId = 30009
 UIA_IsEnabledPropertyId = 30010
 UIA_AutomationIdPropertyId = 30011
+UIA_HelpTextPropertyId = 30013
+UIA_IsPasswordPropertyId = 30019
 UIA_IsOffscreenPropertyId = 30022
 
 # UIA ControlType ID -> human-readable name
@@ -301,6 +303,9 @@ if os.name == "nt":
     _PROTO_GET_BOOL = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))
     _PROTO_GET_BSTR = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
     _PROTO_GET_RECT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))
+    _PROTO_ELEM_FROM_POINT = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, wintypes.POINT, ctypes.POINTER(ctypes.c_void_p)
+    )
 else:
     _ole32 = None
     _oleaut32 = None
@@ -580,6 +585,8 @@ def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.
                 UIA_IsEnabledPropertyId,
                 UIA_IsKeyboardFocusablePropertyId,
                 UIA_AutomationIdPropertyId,
+                UIA_HelpTextPropertyId,
+                UIA_IsPasswordPropertyId,
             ):
                 add_prop(p_cache, prop_id)
         else:
@@ -618,6 +625,27 @@ def _extract_element_fields(
     return name, ct_name, auto_id, rect, offscreen, enabled, focusable
 
 
+def _extract_extra_fields(elem_ptr: ctypes.c_void_p, cached: bool) -> Tuple[str, bool]:
+    """Read (help_text, is_password). Help text often carries tooltips/ARIA descriptions of icon-only buttons."""
+    if cached:
+        # IUIAutomationElement::get_CachedHelpText = 63, get_CachedIsPassword = 67
+        help_text = _clean_label(_read_bstr_prop(elem_ptr, 63))
+        is_password = _read_bool_prop(elem_ptr, 67, False)
+    else:
+        # IUIAutomationElement::get_CurrentHelpText = 31, get_CurrentIsPassword = 35
+        help_text = _clean_label(_read_bstr_prop(elem_ptr, 31))
+        is_password = _read_bool_prop(elem_ptr, 35, False)
+    return help_text, is_password
+
+
+def _full_element(elem: Dict[str, Any]) -> Dict[str, Any]:
+    """Compact element plus optional rich metadata used by screen grounding."""
+    out = _compact_element(elem)
+    out["help"] = str(elem.get("help", "") or "")
+    out["is_password"] = bool(elem.get("is_password", False))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Public UIAutomationInspector class & convenience helpers
 # ---------------------------------------------------------------------------
@@ -630,22 +658,98 @@ class UIAutomationInspector:
     def __init__(
         self,
         screen_size: Optional[Tuple[int, int]] = None,
-        max_nodes: int = 450,
-        max_depth: int = 12,
+        max_nodes: int = 1600,
+        max_depth: int = 32,
         element_provider: Optional[Callable[[float], List[Dict[str, Any]]]] = None,
         focused_provider: Optional[Callable[[float], Optional[Dict[str, Any]]]] = None,
+        point_provider: Optional[Callable[[float, float], List[Dict[str, Any]]]] = None,
     ):
         self._screen_size = screen_size
         self.max_nodes = max(20, int(max_nodes))
         self.max_depth = max(1, int(max_depth))
         self._element_provider = element_provider
         self._focused_provider = focused_provider
+        self._point_provider = point_provider
+
+    def elements_at_point(self, nx: float, ny: float, max_ancestors: int = 7) -> List[Dict[str, Any]]:
+        """Hit-test the topmost UI element at normalized (nx, ny) and return it plus its ancestors.
+
+        Each entry: {name, help, automation_id, control_type}. Returns [] when unavailable (never raises).
+        Used to confirm, right before clicking, that the intended element is really under the pointer.
+        """
+        if self._point_provider is not None:
+            try:
+                return [dict(e) for e in (self._point_provider(nx, ny) or []) if isinstance(e, dict)]
+            except Exception:
+                return []
+        if os.name != "nt" or _ole32 is None:
+            return []
+        screen_w, screen_h = _get_primary_screen_size(self._screen_size)
+        px = int(round(max(0.0, min(1000.0, float(nx))) / 1000.0 * (screen_w - 1)))
+        py = int(round(max(0.0, min(1000.0, float(ny))) / 1000.0 * (screen_h - 1)))
+        chain: List[Dict[str, Any]] = []
+        try:
+            with _COMInitGuard():
+                p_uia, p_cache = _create_uia_and_cache()
+                _com_release(p_cache)
+                if not p_uia:
+                    return []
+                p_walker = ctypes.c_void_p()
+                p_elem = ctypes.c_void_p()
+                try:
+                    vt_uia = _vtable(p_uia)
+                    # IUIAutomation::ElementFromPoint is slot 7
+                    hr = _PROTO_ELEM_FROM_POINT(vt_uia[7])(p_uia, wintypes.POINT(px, py), ctypes.byref(p_elem))
+                    if hr < 0 or not p_elem.value:
+                        return []
+                    hr = _PROTO_OUT_PTR(vt_uia[14])(p_uia, ctypes.byref(p_walker))
+                    get_parent = _PROTO_WALK_ELEM(_vtable(p_walker)[3]) if hr >= 0 and p_walker.value else None
+                    for _ in range(max(1, int(max_ancestors))):
+                        name, ct_name, auto_id, _rect, _off, _en, _foc = _extract_element_fields(p_elem, cached=False)
+                        help_text, _pw = _extract_extra_fields(p_elem, cached=False)
+                        if ct_name == "Window":
+                            break
+                        chain.append({
+                            "name": name,
+                            "help": help_text,
+                            "automation_id": auto_id,
+                            "control_type": ct_name,
+                        })
+                        if get_parent is None:
+                            break
+                        parent = ctypes.c_void_p()
+                        hr_p = get_parent(p_walker, p_elem, ctypes.byref(parent))
+                        _com_release(p_elem)
+                        p_elem = parent
+                        if hr_p < 0 or not p_elem.value:
+                            break
+                finally:
+                    _com_release(p_elem)
+                    _com_release(p_walker)
+                    _com_release(p_uia)
+        except Exception:
+            return chain
+        return chain
+
+    def scan_elements(self, timeout_s: float = 0.9) -> List[Dict[str, Any]]:
+        """Return every visible interactive element of the foreground window with rich metadata.
+
+        Each dict has name, control_type, x, y, width, height (normalized 0..1000), help and is_password.
+        Never raises; returns [] when UI Automation is unavailable.
+        """
+        try:
+            return self._scan_raw(timeout_s=timeout_s)
+        except Exception:
+            return []
 
     def _scan_foreground_elements(self, timeout_s: float) -> List[Dict[str, Any]]:
+        return [_compact_element(e) for e in self._scan_raw(timeout_s=timeout_s)]
+
+    def _scan_raw(self, timeout_s: float) -> List[Dict[str, Any]]:
         if self._element_provider is not None:
             try:
                 raw = self._element_provider(timeout_s)
-                return [_compact_element(e) for e in raw if isinstance(e, dict)]
+                return [_full_element(e) for e in raw if isinstance(e, dict)]
             except Exception:
                 return []
 
@@ -670,7 +774,8 @@ class UIAutomationInspector:
 
                 p_walker = ctypes.c_void_p()
                 p_root = ctypes.c_void_p()
-                queue: deque[Tuple[ctypes.c_void_p, int]] = deque()
+                queue: deque[Tuple[ctypes.c_void_p, int, bool]] = deque()
+                content_queue: deque[Tuple[ctypes.c_void_p, int, bool]] = deque()
                 try:
                     vt_uia = _vtable(p_uia)
                     # IUIAutomation::ControlViewWalker is slot 14
@@ -701,21 +806,38 @@ class UIAutomationInspector:
                         get_first_child = _PROTO_WALK_ELEM(vt_walker[4])
                         get_next_sibling = _PROTO_WALK_ELEM(vt_walker[6])
 
-                    queue.append((p_root, 0))
+                    # Two-lane BFS: nodes inside a web/Electron "Document" (page content such as
+                    # Instagram/YouTube/WhatsApp buttons) get most of the time budget so they are
+                    # not starved by browser chrome (tabs, bookmarks), while app chrome still gets
+                    # a guaranteed share.
+                    queue.append((p_root, 0, False))
                     p_root = ctypes.c_void_p()  # ownership transferred to queue
                     visited = 0
+                    turn = 0
 
-                    while queue and visited < self.max_nodes:
+                    while (queue or content_queue) and visited < self.max_nodes:
                         if time.monotonic() >= deadline:
                             break
 
-                        elem_ptr, depth = queue.popleft()
+                        turn += 1
+                        if content_queue and (not queue or turn % 4 != 0):
+                            elem_ptr, depth, in_doc = content_queue.popleft()
+                        else:
+                            elem_ptr, depth, in_doc = queue.popleft()
                         visited += 1
                         try:
+                            descend = True
+                            child_in_doc = in_doc
                             if depth > 0:
                                 name, ct_name, auto_id, rect, offscreen, enabled, focusable = _extract_element_fields(
                                     elem_ptr, cached=use_cache
                                 )
+                                if ct_name == "Document":
+                                    child_in_doc = True
+                                # Offscreen subtrees (scrolled-away lists, hidden panels) are skipped
+                                # entirely so the node budget is spent on what the user can see.
+                                if offscreen:
+                                    descend = False
                                 is_candidate = ct_name in INTERACTIVE_CONTROL_TYPES or (
                                     ct_name in FOCUSABLE_EXTRA_TYPES and focusable
                                 )
@@ -723,7 +845,10 @@ class UIAutomationInspector:
                                     box = _rect_to_norm_box(rect, screen_w, screen_h)
                                     if box is not None:
                                         nx, ny, nw, nh = box
+                                        help_text, is_password = _extract_extra_fields(elem_ptr, cached=use_cache)
                                         label = name
+                                        if not label and help_text:
+                                            label = help_text
                                         if not label and auto_id:
                                             label = auto_id
                                         if not label and ct_name in {"Edit", "ComboBox", "Document"} and nw >= 15 and nh >= 10:
@@ -745,10 +870,14 @@ class UIAutomationInspector:
                                                     "y": ny,
                                                     "width": nw,
                                                     "height": nh,
+                                                    "help": help_text if help_text != label else "",
+                                                    "is_password": bool(is_password),
                                                 })
 
+                            pending = len(queue) + len(content_queue)
                             # Enqueue children for BFS if within depth & budget
-                            if depth < self.max_depth and (visited + len(queue)) < self.max_nodes and time.monotonic() < deadline:
+                            if descend and depth < self.max_depth and (visited + pending) < self.max_nodes and time.monotonic() < deadline:
+                                target_q = content_queue if child_in_doc else queue
                                 child = ctypes.c_void_p()
                                 if use_cache:
                                     hr_c = get_first_child(p_walker, elem_ptr, p_cache, ctypes.byref(child))
@@ -756,10 +885,10 @@ class UIAutomationInspector:
                                     hr_c = get_first_child(p_walker, elem_ptr, ctypes.byref(child))
 
                                 while hr_c >= 0 and child.value:
-                                    if time.monotonic() >= deadline or (visited + len(queue)) >= self.max_nodes:
+                                    if time.monotonic() >= deadline or (visited + len(queue) + len(content_queue)) >= self.max_nodes:
                                         _com_release(child)
                                         break
-                                    queue.append((child, depth + 1))
+                                    target_q.append((child, depth + 1, child_in_doc))
                                     next_sib = ctypes.c_void_p()
                                     if use_cache:
                                         hr_c = get_next_sibling(p_walker, child, p_cache, ctypes.byref(next_sib))
@@ -769,9 +898,9 @@ class UIAutomationInspector:
                         finally:
                             _com_release(elem_ptr)
                 finally:
-                    while queue:
-                        leftover, _ = queue.popleft()
-                        _com_release(leftover)
+                    for pending_q in (queue, content_queue):
+                        while pending_q:
+                            _com_release(pending_q.popleft()[0])
                     _com_release(p_root)
                     _com_release(p_walker)
                     _com_release(p_cache)

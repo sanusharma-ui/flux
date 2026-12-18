@@ -1,0 +1,184 @@
+"""Unit tests for Set-of-Mark grounding, click_id/type_into_id, OCR fallback, CDP bridge, and zoom/diff."""
+
+import unittest
+from unittest.mock import MagicMock
+
+from PIL import Image
+
+from backend.os_control import (
+    BrowserCdpBridge,
+    OSExecutor,
+    SafetyGuard,
+    ScreenCapture,
+    ScreenGrounder,
+    UIAutomationInspector,
+    WindowsController,
+    WindowsOcrGrounder,
+    region_diff,
+)
+from backend.os_control.grounding import draw_marks, select_elements
+
+
+class GroundingAndZoomTests(unittest.TestCase):
+    def test_select_elements_dedupes_nested_and_sorts_reading_order(self):
+        raw = [
+            {"name": "Profile", "control_type": "Hyperlink", "x": 45, "y": 615, "width": 120, "height": 42},
+            {"name": "Profile", "control_type": "Image", "x": 45, "y": 615, "width": 30, "height": 30},
+            {"name": "Home", "control_type": "Hyperlink", "x": 45, "y": 190, "width": 120, "height": 42},
+            {"name": "Search", "control_type": "Edit", "x": 480, "y": 55, "width": 300, "height": 32},
+        ]
+        selected = select_elements(raw, max_elements=20)
+        names = [e["name"] for e in selected]
+        self.assertEqual(names, ["Search", "Home", "Profile"])
+
+    def test_draw_marks_annotates_image_without_changing_dimensions(self):
+        inspector = UIAutomationInspector(
+            element_provider=lambda _t: [
+                {"name": "Profile", "control_type": "Hyperlink", "x": 50, "y": 600, "width": 100, "height": 40},
+                {"name": "Search", "control_type": "Edit", "x": 500, "y": 60, "width": 280, "height": 34},
+            ]
+        )
+        grounder = ScreenGrounder(inspector)
+        snap = grounder.ground(hwnd=42, window_title="Instagram - Google Chrome")
+        self.assertEqual(len(snap), 2)
+        self.assertIn("[1]", snap.to_prompt_table())
+        self.assertIn("Profile", snap.to_prompt_table())
+
+        img = Image.new("RGB", (640, 360), (20, 20, 28))
+        marked = draw_marks(img, snap.elements)
+        self.assertEqual(marked.size, img.size)
+        self.assertNotEqual(marked.tobytes(), img.tobytes())
+
+    def test_ocr_fallback_runs_only_when_uia_sparse_and_cdp_enriches_browsers(self):
+        sparse_inspector = UIAutomationInspector(element_provider=lambda _t: [])
+        ocr_calls = {"n": 0}
+
+        def fake_ocr(_img):
+            ocr_calls["n"] += 1
+            return [{"text": "Edit profile", "x": 200, "y": 120, "w": 110, "h": 30}]
+
+        cdp = BrowserCdpBridge(
+            page_provider=lambda title: {
+                "url": "https://www.instagram.com/",
+                "elements": [
+                    {"name": "Profile", "control_type": "Hyperlink", "x": 45, "y": 615, "width": 120, "height": 40, "source": "cdp"}
+                ],
+            }
+        )
+        grounder = ScreenGrounder(
+            sparse_inspector,
+            ocr_grounder=WindowsOcrGrounder(ocr_provider=fake_ocr),
+            browser_bridge=cdp,
+        )
+        snap = grounder.ground(
+            hwnd=10,
+            window_title="Instagram - Google Chrome",
+            image=Image.new("RGB", (1000, 1000), (10, 10, 10)),
+        )
+        self.assertEqual(snap.current_url, "https://www.instagram.com/")
+        self.assertEqual(ocr_calls["n"], 1)
+        names = {el.name for el in snap.elements}
+        self.assertIn("Profile", names)
+        self.assertIn("Edit profile", names)
+
+        # Non-browser window skips CDP
+        snap_notepad = grounder.ground(hwnd=11, window_title="Untitled - Notepad")
+        self.assertEqual(snap_notepad.current_url, "")
+
+    def test_capture_zoom_and_region_diff(self):
+        state = {"color": (20, 20, 20)}
+
+        def grab():
+            img = Image.new("RGB", (1000, 1000), state["color"])
+            return img
+
+        cap = ScreenCapture(max_edge=640, grabber=grab)
+        f1 = cap.capture(draw_grid=True)
+        f2 = cap.capture(draw_grid=True)
+        self.assertAlmostEqual(region_diff(f1.gray, f2.gray, 500, 500), 0.0, places=2)
+
+        state["color"] = (220, 220, 220)
+        f3 = cap.capture(draw_grid=True)
+        self.assertGreater(region_diff(f2.gray, f3.gray, 500, 500), 150.0)
+
+        zoom_bytes, bounds = cap.capture_zoom(50, 600, width=200, height=200)
+        self.assertTrue(zoom_bytes.startswith(b"\xff\xd8"))
+        self.assertEqual(bounds[0], 0.0)
+        self.assertEqual(bounds[2], 200.0)
+
+
+class GroundedExecutorTests(unittest.TestCase):
+    def _make_executor(self, elements, point_map=None):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = MagicMock(spec=WindowsController)
+        ctrl.safety = safety
+        ctrl.get_active_window.return_value = {"title": "Instagram - Google Chrome", "hwnd": 77}
+        ctrl.click.return_value = (86, 664)
+        ctrl.type_text.return_value = 7
+        ctrl.hotkey.return_value = ["ctrl", "a"]
+        ctrl.press_key.return_value = "backspace"
+
+        inspector = UIAutomationInspector(
+            element_provider=lambda _t: list(elements),
+            point_provider=(lambda nx, ny: point_map.get((int(nx), int(ny)), [])) if point_map is not None else None,
+        )
+        points = []
+        executor = OSExecutor(
+            controller=ctrl,
+            safety=safety,
+            ui_inspector=inspector,
+            on_action_point=lambda x, y, t: points.append((x, y, t)),
+        )
+        snap = ScreenGrounder(inspector).ground(hwnd=77, window_title="Instagram - Google Chrome")
+        executor.set_grounding(snap)
+        return executor, ctrl, points, snap
+
+    def test_click_id_verifies_hit_test_and_rejects_occluded_or_window_change(self):
+        elements = [
+            {"name": "Profile", "control_type": "Hyperlink", "x": 45, "y": 615, "width": 120, "height": 40},
+        ]
+        point_map = {(45, 615): [{"name": "Profile", "control_type": "Hyperlink", "help": "", "automation_id": ""}]}
+        executor, ctrl, points, _snap = self._make_executor(elements, point_map=point_map)
+
+        res = executor.execute("click_id", {"id": 1})
+        self.assertTrue(res["ok"], res)
+        self.assertIn("verified by hit-test", res["detail"])
+        self.assertEqual(points[-1], (45.0, 615.0, "click_id"))
+        ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1)
+
+        # Popup covers the element -> hit-test rejects click
+        point_map[(45, 615)] = [{"name": "Turn on Notifications", "control_type": "Dialog", "help": "", "automation_id": ""}]
+        blocked = executor.execute("click_id", {"id": 1})
+        self.assertFalse(blocked["ok"])
+        self.assertIn("no longer under", blocked["error"])
+
+        # Foreground window changed -> rejects click
+        ctrl.get_active_window.return_value = {"title": "Notepad", "hwnd": 99}
+        win_changed = executor.execute("click_id", {"id": 1})
+        self.assertFalse(win_changed["ok"])
+        self.assertIn("window changed", win_changed["error"].lower())
+
+    def test_type_into_id_clears_and_blocks_password_fields(self):
+        elements = [
+            {"name": "Search", "control_type": "Edit", "x": 300, "y": 100, "width": 200, "height": 30},
+            {"name": "Password", "control_type": "Edit", "x": 300, "y": 200, "width": 200, "height": 30, "is_password": True},
+        ]
+        point_map = {
+            (300, 100): [{"name": "Search", "control_type": "Edit", "help": "", "automation_id": ""}],
+            (300, 200): [{"name": "Password", "control_type": "Edit", "help": "", "automation_id": ""}],
+        }
+        executor, ctrl, _points, _snap = self._make_executor(elements, point_map=point_map)
+
+        res = executor.execute("type_into_id", {"id": 1, "text": "arijit", "clear_first": True, "press_enter": True})
+        self.assertTrue(res["ok"], res)
+        ctrl.hotkey.assert_called_once_with(["ctrl", "a"])
+        ctrl.press_key.assert_called_once_with("backspace")
+        ctrl.type_text.assert_called_once_with("arijit", press_enter=True)
+
+        pw_res = executor.execute("type_into_id", {"id": 2, "text": "secret123"})
+        self.assertFalse(pw_res["ok"])
+        self.assertIn("password", pw_res["error"].lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
