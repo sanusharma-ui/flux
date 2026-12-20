@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import uuid4
 import math
 import re
 import threading
@@ -90,6 +93,20 @@ def get_trace_sink() -> Optional[Callable[[Dict[str, Any]], None]]:
         return _trace_sink
 
 
+_attempt = ContextVar("flux_attempt", default=None)
+
+
+@contextmanager
+def trace_attempt():
+    """Correlate a Live call and its worker-thread OS traces, including failures."""
+    attempt_id = uuid4().hex[:16]
+    token = _attempt.set(attempt_id)
+    try:
+        yield attempt_id
+    finally:
+        _attempt.reset(token)
+
+
 def trace(
     category: str,
     stage: str,
@@ -108,6 +125,8 @@ def trace(
         if cat not in VALID_CATEGORIES:
             cat = "ERROR" if lvl == "error" else "IPC"
 
+        if _attempt.get():
+            meta = {"attempt_id": _attempt.get(), **(meta or {})}
         event: Dict[str, Any] = {
             "type": "trace",
             "category": cat,

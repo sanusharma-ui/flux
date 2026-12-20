@@ -1,7 +1,9 @@
+import { HISTORY_LIMIT, isError, summarize, summaryText } from "./diagnostics.js";
 (() => {
   "use strict";
 
-  const MAX_ENTRIES = 500;
+  const MAX_ENTRIES = HISTORY_LIMIT;
+  const search = document.getElementById("traceSearch");
   const CATEGORIES = ["VOICE", "AI", "LIVE", "OS", "IPC", "ERROR"];
 
   /** @type {Array<{category:string,level:string,stage:string,detail:string,meta?:Record<string,unknown>,ts:number}>} */
@@ -295,6 +297,11 @@
         }
       }
 
+      if (stage === "disconnected" || stage === "post_action_frame") {
+        state.liveVideo = pickNumber(meta, ["frames_sent"]) ?? state.liveVideo;
+        state.liveMic = pickNumber(meta, ["chunks_in"]) ?? state.liveMic;
+        state.liveSpeaker = pickNumber(meta, ["chunks_out"]) ?? state.liveSpeaker;
+      }
       if (stage === "video_sent" || stage.includes("video")) {
         const frames = pickNumber(meta, ["frames_sent", "frames", "video_frames"]);
         state.liveVideo = frames !== null ? frames : state.liveVideo + 1;
@@ -452,18 +459,19 @@
 
   function updateCounts() {
     const counts = { ALL: entries.length, VOICE: 0, AI: 0, LIVE: 0, OS: 0, IPC: 0, ERROR: 0 };
-    let errorTotal = 0;
+    const stats = summarize(entries);
+    const errorTotal = stats.issues;
+    document.getElementById("clickStats").textContent = summaryText(stats);
     for (const item of entries) {
       const cat = CATEGORIES.includes(item.category) ? item.category : "IPC";
       counts[cat] += 1;
-      if (cat === "ERROR" || item.level === "error") {
-        errorTotal += 1;
-      }
     }
+    counts.ERROR = stats.errors;
 
     el.eventCountPill.textContent = `${entries.length} ${entries.length === 1 ? "event" : "events"}`;
     if (errorTotal > 0) {
-      el.errorCountPill.textContent = `${errorTotal} ${errorTotal === 1 ? "error" : "errors"}`;
+      el.errorCountPill.textContent = errorTotal + " distinct " + (errorTotal === 1 ? "error" : "errors");
+      el.errorCountPill.title = stats.errors + " error events. Related OS and Live errors count once.";
       el.errorCountPill.classList.remove("is-hidden");
     } else {
       el.errorCountPill.classList.add("is-hidden");
@@ -479,9 +487,12 @@
   }
 
   function matchesFilter(entry) {
+    const q = search.value.trim().toLowerCase();
+    if (q && ![entry.category, entry.level, entry.stage, entry.detail, safeMetaString(entry.meta)]
+      .join(" ").toLowerCase().includes(q)) return false;
     if (activeFilter === "ALL") return true;
     if (activeFilter === "ERROR") {
-      return entry.category === "ERROR" || entry.level === "error";
+      return isError(entry);
     }
     return entry.category === activeFilter;
   }
@@ -548,7 +559,7 @@
     el.feedList.appendChild(frag);
     el.feedEmpty.classList.toggle("is-hidden", shown > 0);
     if (shown === 0 && entries.length > 0) {
-      el.feedEmpty.textContent = `No ${activeFilter} events recorded yet.`;
+      el.feedEmpty.textContent = search.value.trim() ? "No matching events." : "No " + activeFilter + " events recorded yet.";
     } else if (entries.length === 0) {
       el.feedEmpty.textContent = "Waiting for FLUX telemetry events... Speak, type a command, or toggle Live Mode.";
     }
@@ -558,6 +569,7 @@
   function appendTrace(rawTrace) {
     if (!rawTrace || typeof rawTrace !== "object") return;
     const entry = {
+      seq: rawTrace.seq,
       category: String(rawTrace.category || "IPC").toUpperCase(),
       level: String(rawTrace.level || "info").toLowerCase(),
       stage: String(rawTrace.stage || "event"),
@@ -568,9 +580,11 @@
 
     entries.push(entry);
     if (entries.length > MAX_ENTRIES) {
-      entries = entries.slice(-MAX_ENTRIES);
-      if (el.feedList.childNodes.length >= MAX_ENTRIES) {
-        el.feedList.removeChild(el.feedList.firstChild);
+      const expired = entries.shift();
+      if (matchesFilter(expired)) el.feedList.firstChild?.remove();
+      if (!el.feedList.childNodes.length) {
+        el.feedEmpty.textContent = "No matching events.";
+        el.feedEmpty.classList.remove("is-hidden");
       }
     }
 
@@ -732,12 +746,15 @@
 
   function clearAll() {
     entries = [];
+    search.value = "";
     if (window.fluxMonitorApi && typeof window.fluxMonitorApi.clearHistory === "function") {
       void window.fluxMonitorApi.clearHistory();
     }
     updateCounts();
     renderFullFeed();
   }
+
+  search.addEventListener("input", renderFullFeed);
 
   // Event wiring
   el.filterGroup.addEventListener("click", (event) => {
@@ -815,11 +832,12 @@
       const [snap, history] = await Promise.all([api.getSnapshot(), api.getHistory()]);
       if (snap) applySnapshot(snap);
       const seen = new Set();
-      const traceKey = (item) => `${item.ts}|${item.category}|${item.stage}|${item.detail}`;
+      const traceKey = (item) => item.seq ?? `${item.ts}|${item.category}|${item.stage}|${item.detail}`;
 
       if (Array.isArray(history)) {
         for (const item of history) {
           const normalized = {
+            seq: item.seq,
             category: String(item.category || "IPC").toUpperCase(),
             level: String(item.level || "info").toLowerCase(),
             stage: String(item.stage || "event"),
@@ -836,6 +854,7 @@
       initialized = true;
       for (const queued of bufferedTraces) {
         const normalized = {
+          seq: queued.seq,
           category: String(queued.category || "IPC").toUpperCase(),
           level: String(queued.level || "info").toLowerCase(),
           stage: String(queued.stage || "event"),

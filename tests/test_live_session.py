@@ -237,6 +237,26 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.tool_responses), 2)
         self.assertFalse(self.session.tool_responses[-1].response["ok"])
 
+    async def test_trace_ids_retry_and_badges(self):
+        events = []
+        with patch("backend.telemetry._trace_sink", events.append):
+            found = await self.call("find_ui_elements", query="Open library")
+            self.assertEqual(found["elements"][0]["click_id"], 1)
+            self.ctrl.click.side_effect = RuntimeError("blocked")
+            await self.call("click_id", id=1)
+            self.ctrl.click.side_effect = None
+            await self.call("click_id", id=1)
+        outcomes = [e for e in events if e["stage"] == "tool_result"]
+        failed, recovered = outcomes[-2:]
+        self.assertFalse(failed["meta"]["ok"])
+        self.assertTrue(recovered["meta"]["ok"])
+        self.assertEqual(failed["meta"]["attempt_id"], recovered["meta"]["retry_of"])
+        os_error = next(e for e in events if e["category"] == "OS" and e["level"] == "error")
+        self.assertEqual(os_error["meta"]["attempt_id"], failed["meta"]["attempt_id"])
+        self.assertNotEqual(failed["meta"]["attempt_id"], recovered["meta"]["attempt_id"])
+        self.assertIn("duration_ms", recovered["meta"])
+        self.assertFalse(any(e["level"] == "warn" and e["stage"] == "post_action_frame" for e in events))
+
     async def test_numbered_action_sends_new_map(self):
         el = self.live.os_executor.grounding.elements[0]
         result = await self.call("click_id", id=el.id)

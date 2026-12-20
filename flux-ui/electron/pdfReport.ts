@@ -1,3 +1,4 @@
+import { summarize, summaryText } from "../public/diagnostics.js";
 import { app, BrowserWindow, dialog } from "electron";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -172,6 +173,7 @@ function buildProviderSummary(backendConfig: BackendConfig | null, traces: Trace
 export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWindow">, generatedAt = new Date()): string {
   const { traces, snapshot, backendConfig } = input;
 
+  const stats = summarize(traces);
   const counts = {
     total: traces.length,
     errors: 0,
@@ -216,7 +218,7 @@ export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWin
   const issuesHtml =
     highlightedIssues.length === 0
       ? `<div class="all-clear">
-          <strong>All Clear:</strong> No errors or warnings were recorded in this diagnostic session.
+          <strong>All Clear:</strong> No errors or warnings appear in the retained events.
         </div>`
       : `<table class="report-table issues-table">
           <thead>
@@ -753,9 +755,9 @@ export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWin
       <span class="metric-val mono">${counts.total}</span>
     </div>
     <div class="metric-box ${counts.errors > 0 ? "metric-box--error" : ""}">
-      <span class="metric-label">Errors</span>
-      <span class="metric-val mono">${counts.errors}</span>
-      <span class="metric-sub mono">${counts.warnings} warn</span>
+      <span class="metric-label">Distinct errors</span>
+      <span class="metric-val mono">${stats.issues}</span>
+      <span class="metric-sub mono">${stats.warnings} warn</span>
     </div>
     <div class="metric-box">
       <span class="metric-label">Voice</span>
@@ -770,7 +772,7 @@ export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWin
       <span class="metric-val mono">${counts.LIVE}</span>
     </div>
     <div class="metric-box">
-      <span class="metric-label">OS Actions</span>
+      <span class="metric-label">OS events</span>
       <span class="metric-val mono">${counts.OS}</span>
     </div>
     <div class="metric-box">
@@ -781,15 +783,18 @@ export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWin
 
   <section>
     <div class="section-heading">
-      <h2>Errors &amp; Warnings Highlight</h2>
+      <h2>Error and warning events</h2>
       <span class="section-count mono">${counts.errors} error${counts.errors === 1 ? "" : "s"} · ${counts.warnings} warning${counts.warnings === 1 ? "" : "s"}</span>
     </div>
+    <p class="provider-text mono">${escapeHtml(summaryText(stats))}</p>
+    <p>Distinct errors group OS failures with their Live tool results. Individual events appear below.
+    Retries link the same action and target within 30 seconds. Success means the tool completed. Confirm the outcome on screen.</p>
     ${issuesHtml}
   </section>
 
   <section>
     <div class="section-heading">
-      <h2>Complete A-to-Z Event Timeline</h2>
+      <h2>Retained event timeline</h2>
       <span class="section-count mono">${counts.total} event${counts.total === 1 ? "" : "s"}</span>
     </div>
     <table class="report-table">

@@ -20,7 +20,7 @@ from backend.os_control import (
 )
 from backend.os_control.grounding import ScreenGrounder
 from backend.os_control.screen import region_diff
-from backend.telemetry import trace
+from backend.telemetry import trace, trace_attempt
 
 
 _COORDINATE_CLICKS = {"click", "double_click", "right_click"}
@@ -53,7 +53,7 @@ CORE RULES:
 1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1-2 short natural sentences unless explaining something detailed) and ignore faint background noise or unclear murmurs.
 2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
-   - NUMBERED CONTROLS: Use click_id(id) on the latest numbered badge matching the intended control. Never click the badge coordinates themselves. Use type_into_id only for a verified input. Old ids expire. After a rejection inspect the new frame, switch to a matching id or find_ui_elements, and never retry nearby guessed coordinates. Stop and ask if the target stays ambiguous.
+   - NUMBERED CONTROLS: If find_ui_elements returns a matching click_id, use click_id(id) directly. Use click_id(id) on the latest numbered badge matching the intended control. Never click the badge coordinates themselves. Use type_into_id only for a verified input. Old ids expire. After a rejection inspect the new frame, switch to a matching id or find_ui_elements, and never retry nearby guessed coordinates. Stop and ask if the target stays ambiguous.
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
    - NEVER call `open_app` twice for the same app: after calling `open_app`, wait briefly or call `list_windows`/`focus_window` instead of launching a second duplicate window.
@@ -145,6 +145,7 @@ class GeminiLiveSession:
         self._ids = count(1)
         self._last_gray = None
         self._rejected_points = []
+        self._failed_targets = {}
         self.on_transcript = on_transcript
         self.on_state = on_state
         self.on_step = on_step
@@ -304,6 +305,7 @@ class GeminiLiveSession:
                 self._pending_texts.clear()
                 self._last_gray = None
                 self._rejected_points.clear()
+                self._failed_targets.clear()
                 self.os_executor.set_grounding(None)
                 self._input_transcript_buf.clear()
                 self._output_transcript_buf.clear()
@@ -653,6 +655,31 @@ class GeminiLiveSession:
         self._last_frame_ts = time.monotonic()
         self._video_frames_sent += 1
 
+    def _attach_badges(self, elements):
+        """Give the model executable ids only for exact, unique matches on its sent frame."""
+        snap = self.os_executor.grounding
+        if not snap or self.os_executor._grounding_dirty:
+            return
+        for item in elements:
+            matches = [el.id for el in snap.elements if el.name == item.get("name")
+                       and el.control_type == item.get("control_type")
+                       and el.x == item.get("x") and el.y == item.get("y")]
+            if len(matches) == 1:
+                item["click_id"] = matches[0]
+
+    def _click_target(self, name, args):
+        # Link retries only for the same requested target, never just adjacent actions.
+        hwnd = getattr(self.os_executor.grounding, "hwnd", None)
+        button = str(args.get("button", "left"))
+        count = str(args.get("clicks", 1))
+        if name in _COORDINATE_CLICKS:
+            return (hwnd, name, button, count, str(args.get("x")), str(args.get("y")))
+        if name in {"click_id", "type_into_id"}:
+            return (hwnd, name, button, count, str(args.get("id")))
+        if name == "click_element":
+            return (hwnd, name, count, str(args.get("query", "")).strip().casefold())
+        return None
+
     def _repeat_rejected(self, name, args):
         if name not in _COORDINATE_CLICKS:
             return False
@@ -980,8 +1007,8 @@ class GeminiLiveSession:
         from google.genai import types
 
         click_failed = False
-        if calls:
-            for call in calls:
+        for call in calls:
+            with trace_attempt() as attempt_id:
                 if self._async_stop is not None and self._async_stop.is_set():
                     return
                 call_id = getattr(call, "id", None)
@@ -996,6 +1023,8 @@ class GeminiLiveSession:
                     continue
 
                 if click_failed and name not in {"list_windows", "find_ui_elements", "wait"}:
+                    trace("LIVE", "tool_skipped", f"Skipped {name} after earlier failure",
+                          meta={"tool": name, "call_id": str(call_id or "")})
                     skipped = types.FunctionResponse(
                         id=call_id, name=name,
                         response={"ok": False, "action": name,
@@ -1004,13 +1033,21 @@ class GeminiLiveSession:
                     await self._send_tool_response(session, [skipped])
                     continue
 
-                args_preview = str(args)[:160]
+                started = time.monotonic()
+                target = self._click_target(name, args)
+                previous = self._failed_targets.get(target)
+                retry_of = previous[1] if previous and started - previous[0] <= 30 else None
+                call_meta = {"tool": name, "call_id": str(call_id or "")}
+                if retry_of:
+                    call_meta["retry_of"] = retry_of
+                args_preview = str({k: ("[hidden]" if k == "text" else v)
+                                    for k, v in args.items()})[:160]
                 trace(
                     "LIVE",
                     "tool_call",
                     f"Tool call: {name}({args_preview})",
                     level="info",
-                    meta={"tool": name, "call_id": str(call_id or "")},
+                    meta=call_meta,
                 )
                 is_visual_mutation = name in _VISUAL_MUTATION_TOOLS
                 if is_visual_mutation:
@@ -1030,8 +1067,21 @@ class GeminiLiveSession:
                     except Exception as exc:
                         result = {"ok": False, "action": name, "error": str(exc)}
 
+                    elapsed = round((time.monotonic() - started) * 1000)
+                    call_meta["duration_ms"] = elapsed
                     if isinstance(result, dict):
                         result = dict(result)
+                        if name == "find_ui_elements":
+                            self._attach_badges(result.get("elements", []))
+                        if result.get("retry_blocked"):
+                            call_meta["retry_blocked"] = True
+                        elif target:
+                            if result.get("ok"):
+                                self._failed_targets.pop(target, None)
+                            else:
+                                self._failed_targets = {k: v for k, v in self._failed_targets.items()
+                                                        if started - v[0] <= 30}
+                                self._failed_targets[target] = (started, attempt_id)
                         if result.get("ok"):
                             summary = str(result.get("detail") or f"{name} succeeded")
                             if name == "list_windows":
@@ -1041,7 +1091,7 @@ class GeminiLiveSession:
                                 "tool_result",
                                 f"{name}: {summary}",
                                 level="ok",
-                                meta={"tool": name, "ok": True},
+                                meta={**call_meta, "ok": True},
                             )
                             self._emit_step(summary)
                         else:
@@ -1050,8 +1100,8 @@ class GeminiLiveSession:
                                 "LIVE",
                                 "tool_result",
                                 f"{name} failed: {err_txt}",
-                                level="error",
-                                meta={"tool": name, "ok": False},
+                                level="warn" if result.get("retry_blocked") else "error",
+                                meta={**call_meta, "ok": False},
                             )
                             self._emit_step(f"{name} failed: {err_txt}")
                     else:
@@ -1061,7 +1111,7 @@ class GeminiLiveSession:
                             "tool_result",
                             f"{name}: {result['result'][:140]}",
                             level="ok",
-                            meta={"tool": name, "ok": True},
+                            meta={**call_meta, "ok": True},
                         )
 
                     if call_id is not None and str(call_id) in self._cancelled_tool_ids:
@@ -1095,12 +1145,13 @@ class GeminiLiveSession:
                             if frame.jpeg_bytes and not self._is_stopped_or_aborted():
                                 await self._publish_frame(session, frame, snap)
                                 if not result.get("ok"):
-                                    result["visible_controls"] = snap.to_prompt_table(limit=24)
+                                    result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                    self._attach_badges(result.get("available_elements", []))
                                 trace(
                                     "LIVE",
                                     "post_action_frame",
                                     f"Post-action frame for {name} (changed={changed}, diff={diff_score})",
-                                    level="ok" if changed else "warn",
+                                    level="info",
                                     meta={
                                         "tool": name,
                                         "grounded_count": len(snap),

@@ -146,6 +146,10 @@
         </div>
       </section>
 
+      <section class="diagnostics" aria-label="Live click diagnostics">
+        <span id="clickStats" title="Same target and action within 30 seconds of failure. Retry success means the tool completed."></span>
+        <input id="traceSearch" type="search" aria-label="Search events" placeholder="Search tool, error or attempt ID" />
+      </section>
       <main class="feed-wrap" aria-label="Live A-to-Z activity feed">
         <div class="feed-list" id="feedList" role="log" aria-live="polite"></div>
         <div class="feed-empty" id="feedEmpty">
@@ -154,6 +158,6 @@
       </main>
     </div>
 
-    <script src="./monitor.js"></script>
+    <script type="module" src="./monitor.js"></script>
   </body>
 </html>

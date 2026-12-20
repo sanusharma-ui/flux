@@ -132,6 +132,25 @@ class ClickSafetyTests(TestCase):
         self.assertTrue(result["ok"], result)
         self.ctrl.move.assert_called_once_with(500, 500)
 
+    def test_duration_suffix_only_for_unique_hyperlink(self):
+        title = "A guide to the night sky"
+        self.hit = [dict(name=title + " 8 minutes, 20 seconds", control_type="Hyperlink",
+                         x=500, y=500, width=200, height=40)]
+        self.inspector._element_provider = lambda _: self.hit
+        result = self.executor.execute("click_element", {"query": title, "control_type": "Hyperlink"})
+        self.assertTrue(result["ok"], result)
+        self.flags.clear()
+        self.inspector._element_provider = lambda _: self.hit + [
+            dict(self.hit[0], name=title + " 1 minute, 15 seconds", y=200)]
+        self.assertFalse(self.executor.execute("click_element", {"query": title})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_hover_repaint_must_restore_original_identity(self):
+        identity = list(self.hit)
+        self.inspector.elements_at_point = Mock(side_effect=[identity, identity, [], identity])
+        self.assertTrue(self.executor.execute("click_id", {"id": 1})["ok"])
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
     def test_custom_icon_changes_since_capture(self):
         self.hit = []
         img = Image.new("RGB", (100, 100))

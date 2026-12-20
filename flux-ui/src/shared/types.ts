@@ -106,6 +106,7 @@ export type TraceCategory = "VOICE" | "AI" | "LIVE" | "OS" | "IPC" | "ERROR";
 export type TraceLevel = "info" | "ok" | "warn" | "error";
 
 export interface TraceEvent {
+  seq?: number;
   type: "trace";
   category: TraceCategory;
   level: TraceLevel;

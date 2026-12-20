@@ -1,3 +1,4 @@
+import { HISTORY_LIMIT as MAX_TRACE_HISTORY } from "../public/diagnostics.js";
 import { app, globalShortcut, ipcMain } from "electron";
 import { randomUUID } from "node:crypto";
 import type {
@@ -24,7 +25,7 @@ if (!singleInstance) {
   app.quit();
 }
 
-const MAX_TRACE_HISTORY = 500;
+let traceSequence = 0;
 const TRACE_SECRET_RE = /(AIza[0-9A-Za-z\-_]{16,}|gsk_[0-9A-Za-z\-_]{16,}|nvapi-[0-9A-Za-z\-_]{16,})/g;
 
 let status: FluxStatus = "connecting";
@@ -85,6 +86,7 @@ function pushTrace(input: {
   ts?: number;
 }): void {
   const entry: TraceEvent = {
+    seq: ++traceSequence,
     type: "trace",
     category: input.category,
     level: input.level,
@@ -221,6 +223,7 @@ function registerIpc(): void {
 
   ipcMain.handle("flux:monitor-clear-history", () => {
     traceHistory = [];
+    traceSequence = 0;
   });
 
   ipcMain.handle("flux:monitor-export-pdf", async () => {

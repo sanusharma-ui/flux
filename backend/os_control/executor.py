@@ -1,6 +1,7 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
 from copy import copy
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
@@ -490,6 +491,12 @@ class OSExecutor:
             chain = self.ui_inspector.elements_at_point(x, y)
             before = self._control_identity(initial)
             after = self._control_identity(chain)
+            if before and before != after and after is None:
+                # Hover can briefly remove the accessibility node during a repaint.
+                # Only proceed when the original identity returns at the same point.
+                self.safety.sleep_interruptible(0.09)
+                chain = self.ui_inspector.elements_at_point(x, y)
+                after = self._control_identity(chain)
             if actual is not None:
                 # More than one pixel of drift requires an interior point and a fresh hit.
                 if (not target or abs(x - target.x) >= target.width / 2
@@ -500,11 +507,20 @@ class OSExecutor:
                                and self._hit_matches(target, chain))
                 id_changed = before and after and before[2] and after[2] and before[2] != after[2]
                 if not same_target or id_changed:
+                    trace("OS", "click_guard", "Hover changed the target", meta={
+                        "x": x, "y": y, "before_role": before[0] if before else None,
+                        "after_role": after[0] if after else None, "automation_id_changed": bool(id_changed),
+                        "label_changed": bool(before and after and before[1] != after[1]),
+                    })
                     raise SafetyViolation("Target changed during hover. Inspect again.")
             if target is None:
                 if after and after[1]:
                     return
                 if self._screen is None or not self._screen.unchanged_detail(nx, ny):
+                    trace("OS", "click_guard", "Unconfirmed visual target", meta={
+                        "x": nx, "y": ny, "role": chain[0].get("control_type") if chain else None,
+                        "has_screen": self._screen is not None,
+                    })
                     raise SafetyViolation("Cannot verify coordinate target. Use a named or numbered control.")
                 return
             if self._hit_matches(target, chain):
@@ -526,6 +542,12 @@ class OSExecutor:
             raise SafetyViolation("Could not confirm the target after hover. Inspect again.")
 
         return verify
+
+    @staticmethod
+    def _media_title(label: str) -> str:
+        """Some accessible link names append a spoken duration to the visible title."""
+        return re.sub(r"\s+(?:\d+ hours?,?\s+)?\d+ minutes?,?\s+\d+ seconds?$", "",
+                      " ".join(label.casefold().split()))
 
     def _named_guard(self, query, match, hwnd):
         if not self._matches_query(query, match["name"]):
@@ -1018,6 +1040,19 @@ class OSExecutor:
                 clicks = max(1, min(3, int(1 if raw_clicks is None else raw_clicks)))
                 before_window = self.controller.get_active_window()
                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                if (not match or not self._matches_query(query, match["name"])) and (
+                        control_type.casefold() in {"", "hyperlink", "link"}):
+                    # Never accept a partial title or select between duplicate links.
+                    title = self._media_title(query)
+                    if len(title) >= 12:
+                        links = self.ui_inspector.find_ui_elements(query=title, control_type="Hyperlink", limit=32)
+                        same = [e for e in links if e["control_type"] == "Hyperlink"
+                                and self._media_title(e["name"]) == title]
+                        if len(same) == 1 and len(links) < 32:
+                            candidate = same[0]["name"]
+                            if title in (query.casefold().strip(), candidate.casefold().strip()):
+                                query, control_type = candidate, "Hyperlink"
+                                match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 # Models may guess the wrong role. Only accept a unique exact label across roles.
                 if match is None and control_type.casefold() in {"button", "hyperlink", "link", "menuitem", "tabitem"}:
                     candidates = self.ui_inspector.find_ui_elements(query=query, limit=32)
@@ -1031,7 +1066,7 @@ class OSExecutor:
                     if ocr_match is not None:
                         match = ocr_match
                         matched_via_ocr = True
-                if match is None:
+                if match is None or not self._matches_query(query, match["name"]):
                     raw_avail = self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=12)
                     if not raw_avail:
                         raw_avail = self.ui_inspector.find_ui_elements(query="", control_type="", limit=12)
