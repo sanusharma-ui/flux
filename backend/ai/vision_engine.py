@@ -76,9 +76,13 @@ CORE RULES:
    - SECOND: Use `click_element(query)` or `find_ui_elements(query)` for named controls not in the top table.
    - THIRD: If a target is a tiny or unlabeled custom icon without a `[id]` tag, call `zoom_region(x, y)` to inspect it at 4x resolution before clicking.
    - LAST RESORT: Use grid-guided `click(x, y)` using the 0..1000 coordinate grid (`100` to `900`) on the frame edges.
+   - PRECISION CHECK: Before clicking, confirm the tagged element's label really is the user's target (exact song/video title, artist, contact or button text). Prefer the real result over ads, "Sponsored" items, Shorts, or similarly named entries unless the user asked for them.
+   - SCROLLING: Point `scroll` at the middle of the content pane you want to move (never a toolbar, header, or sidebar). Read the result: "content moved" means it worked; "NO content movement" means you are at the end of that pane or pointing at the wrong pane — do not repeat it blindly. To reach a specific off-screen item, prefer `scroll_until_visible(query=...)`, which scrolls and stops as soon as the item appears.
 3. MULTI-STEP COMPLETION & VERIFICATION:
    - Break compound goals (e.g. "Instagram kholo aur meri profile me jaao") into clear steps and finish EVERY part — do NOT stop halfway after only opening the app or website.
    - Prefer fast, reliable tools and shortcuts: `open_app` for desktop apps, `open_url` for websites, `focus_window` for already-open apps, `/` on YouTube, `Ctrl+L` in browsers, `Ctrl+F` to find text. Never call `open_app` twice for the same app.
+   - DIRECT DEEP LINKS: When an app guide lists a search URL/URI (e.g. YouTube `results?search_query=`), use it instead of clicking through search boxes — fewer clicks means fewer mistakes.
+   - PLAYING MEDIA: "Play X" is only complete when X is actually playing: open the matching result, then verify on the latest screenshot (player visible with a Pause control / progressing time, correct title). Skip or wait out ads.
    - CLOSING APPS & SAVE DIALOGS: After `Alt+F4`, if a `Save` / `Don't save` / `Cancel` dialog appears (see `visible_buttons` or screenshot), do NOT keep pressing `Alt+F4` — either click the exact button if the user specified, or call `ask_user` to ask whether to Save or Don't save.
    - After a click, app launch, or window change, observe the fresh screenshot before dependent actions. Do not batch typing after an unverified click or app launch.
    - Read `Last action verification` carefully. If it warns `NO VISUAL CHANGE`, do NOT repeat the exact same click blindly — check for popups/modals, focus the right window, call `zoom_region(x, y)`, scroll, or try another element/shortcut.
@@ -99,6 +103,7 @@ _MUTATING_VERIFY_TOOLS = frozenset({
     "right_click",
     "drag",
     "scroll",
+    "scroll_until_visible",
     "click_element",
     "click_id",
     "type_into_id",
@@ -143,7 +148,7 @@ def default_settle_delay(tool_name: str) -> float:
         return 0.65
     if tool_name in {"focus_window", "hotkey"}:
         return 0.22
-    if tool_name in {"click", "double_click", "right_click", "click_element", "click_id", "drag", "scroll"}:
+    if tool_name in {"click", "double_click", "right_click", "click_element", "click_id", "drag", "scroll", "scroll_until_visible"}:
         return 0.16
     if tool_name in {"type_text", "type_into_id", "press_key"}:
         return 0.10
@@ -231,6 +236,7 @@ class VisionControlEngine:
         *,
         image: Optional[Image.Image] = None,
         force_ocr: bool = False,
+        goal: str = "",
     ) -> GroundingSnapshot:
         if self.grounder is None:
             return GroundingSnapshot()
@@ -240,6 +246,7 @@ class VisionControlEngine:
                 window_title=str(active_info.get("title", "") or ""),
                 image=image,
                 force_ocr=force_ocr,
+                goal=goal,
             )
         except Exception:
             snap = GroundingSnapshot()
@@ -330,9 +337,14 @@ class VisionControlEngine:
             # 1. Observe window context, build Set-of-Mark grounding map, and capture annotated frame
             active_info = self.os_executor.controller.get_active_window() or {}
             active_win = str(active_info.get("title", "") or "") or "(none)"
-            open_wins = [str(w["title"]) for w in self.os_executor.controller.list_windows(limit=12)]
+            raw_wins = self.os_executor.controller.list_windows(limit=12)
+            open_wins = [str(w["title"]) for w in raw_wins]
+            open_wins_display = [
+                f"{w['title']} [minimized]" if w.get("minimized") else str(w["title"])
+                for w in raw_wins
+            ]
 
-            snapshot = self._ground_active_window(active_info)
+            snapshot = self._ground_active_window(active_info, goal=user_goal)
 
             # If UIA + CDP returned sparse elements and OCR is configured, enrich with WinRT OCR on the raw frame
             if (
@@ -346,6 +358,7 @@ class VisionControlEngine:
                         active_info,
                         image=raw_img,
                         force_ocr=consecutive_noops >= 1,
+                        goal=user_goal,
                     )
                 except Exception:
                     pass
@@ -396,7 +409,7 @@ class VisionControlEngine:
             ]
             if snapshot.current_url:
                 lines.append(f"Active browser URL: {snapshot.current_url}")
-            lines.append(f"Open windows: {', '.join(open_wins) if open_wins else '(none)'}")
+            lines.append(f"Open windows: {', '.join(open_wins_display) if open_wins_display else '(none)'}")
 
             playbook_hints = format_playbook_hints(
                 user_goal,

@@ -267,17 +267,33 @@ class OSExecutorTests(unittest.TestCase):
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 18)
+        self.assertEqual(len(TOOL_DECLARATIONS), 19)
         declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
         self.assertIn("highlight_screen", declared_names)
         self.assertIn("clear_highlights", declared_names)
         self.assertIn("find_ui_elements", declared_names)
         self.assertIn("click_element", declared_names)
+        self.assertIn("take_screenshot", declared_names)
 
         res = executor.execute("click", {"x": 500, "y": 500})
         self.assertTrue(res["ok"])
         self.assertEqual(points[-1], (500.0, 500.0, "click"))
         ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1, before_press=ANY)
+
+    def test_take_screenshot_saves_png_file(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from backend.os_control.screen import ScreenCapture
+
+        fake_screen = ScreenCapture(grabber=lambda: Image.new("RGB", (640, 360), (20, 30, 40)))
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = fake_screen.save_screenshot(filename="unit-shot", directory=tmp)
+            out_path = Path(saved["path"])
+            self.assertTrue(out_path.exists())
+            self.assertEqual(out_path.name, "unit-shot.png")
+            self.assertEqual((saved["width"], saved["height"]), (640, 360))
+            self.assertGreater(saved["size_bytes"], 0)
 
     def test_scroll_requires_target_and_reports_delivery_not_success(self):
         from unittest.mock import patch
@@ -498,6 +514,95 @@ class OSExecutorTests(unittest.TestCase):
             ctrl.open_url("javascript:alert(1)")
         self.assertEqual(resolve_vk("enter"), 0x0D)
         self.assertEqual(resolve_vk("a"), ord("A"))
+
+    def test_human_like_glide_and_separate_button_press_release(self):
+        from backend.os_control.windows_input import MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
+
+        # Smooth eased path for long moves, empty for short moves
+        self.assertEqual(WindowsController._glide_path(100, 100, 110, 105), [])
+        pts = WindowsController._glide_path(100, 100, 900, 500)
+        self.assertGreaterEqual(len(pts), 5)
+        self.assertTrue(all(100 <= x <= 900 and 100 <= y <= 500 for x, y in pts))
+
+        # click() sends separate DOWN and UP events, and guarantees UP even if aborted mid-hold
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = WindowsController(safety=safety)
+        ctrl.validate_pointer_target = MagicMock()
+        ctrl.move = MagicMock(return_value=(500, 500))
+        ctrl.get_cursor_pos = MagicMock(return_value=(500, 500))
+        sent_flags = []
+        ctrl._send_inputs = lambda items: sent_flags.append([int(it.mi.dwFlags) for it in items])
+        safety.sleep_interruptible = lambda _s: None
+
+        ctrl.click(500, 500)
+        self.assertEqual(sent_flags, [[MOUSEEVENTF_LEFTDOWN], [MOUSEEVENTF_LEFTUP]])
+
+        # Abort during button hold still releases the button
+        sent_flags.clear()
+        calls = {"n": 0}
+
+        def abort_on_hold(_s):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise AbortRequested("stop")
+
+        safety.sleep_interruptible = abort_on_hold
+        with self.assertRaises(AbortRequested):
+            ctrl.click(500, 500)
+        self.assertEqual(sent_flags, [[MOUSEEVENTF_LEFTDOWN], [MOUSEEVENTF_LEFTUP]])
+
+    def test_open_app_restores_already_minimized_window_and_focus_handles_lock(self):
+        from backend.os_control.windows_input import SW_RESTORE, SW_SHOW
+
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        safety.sleep_interruptible = lambda _s: None
+        ctrl = WindowsController(safety=safety)
+        ctrl.user32 = MagicMock()
+        ctrl.user32.IsIconic.return_value = True
+        ctrl.user32.GetForegroundWindow.return_value = 999
+        ctrl.user32.GetAncestor.return_value = 0
+
+        # Simulate Windows foreground lock blocking direct SetForegroundWindow, then SwitchToThisWindow succeeding!
+        fg_state = {"hwnd": 999, "title": "FLUX HUD"}
+
+        def fake_switch(hwnd, _alt_tab):
+            fg_state["hwnd"] = int(hwnd)
+            fg_state["title"] = "Settings"
+
+        ctrl.user32.SwitchToThisWindow.side_effect = fake_switch
+        ctrl.get_active_window = lambda: dict(fg_state)
+        ctrl.list_windows = MagicMock(return_value=[{"title": "Settings", "hwnd": 4242, "minimized": True}])
+
+        res = ctrl.open_app("Settings")
+        self.assertIn("Settings", res)
+        self.assertIn("restored from minimized", res)
+        ctrl.user32.ShowWindow.assert_any_call(4242, SW_RESTORE)
+        ctrl.user32.SwitchToThisWindow.assert_called_once_with(4242, True)
+
+        # Already-visible (non-minimized) window uses SW_SHOW instead of SW_RESTORE so maximized windows stay maximized.
+        ctrl.user32.ShowWindow.reset_mock()
+        ctrl.user32.IsIconic.return_value = False
+        ctrl.focus_window("Settings")
+        ctrl.user32.ShowWindow.assert_any_call(4242, SW_SHOW)
+
+    def test_move_pixel_snaps_with_set_cursor_pos_when_sendinput_lags(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = WindowsController(safety=safety)
+        ctrl.user32 = MagicMock()
+        ctrl.get_screen_size = MagicMock(return_value=(1920, 1080))
+        ctrl._send_inputs = MagicMock()
+
+        pos = {"xy": (10, 10)}
+        ctrl.get_cursor_pos = lambda: pos["xy"]
+
+        def fake_set_cursor(x, y):
+            pos["xy"] = (x, y)
+            return True
+
+        ctrl.user32.SetCursorPos.side_effect = fake_set_cursor
+        ctrl._move_pixel(194, 402)
+        ctrl.user32.SetCursorPos.assert_called_once_with(194, 402)
+        self.assertEqual(safety._last_agent_cursor, (194, 402))
 
 
 if __name__ == "__main__":

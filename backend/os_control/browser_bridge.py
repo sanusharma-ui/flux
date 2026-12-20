@@ -43,11 +43,18 @@ _DOM_INSPECT_JS = r"""
   const nodes = Array.from(document.querySelectorAll(sel));
   const out = [];
   for (const el of nodes) {
-    if (out.length >= 90) break;
+    if (out.length >= 200) break;
+    if (el.disabled || el.getAttribute('aria-hidden') === 'true') continue;
     const style = window.getComputedStyle(el);
     if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') < 0.05) continue;
     const r = el.getBoundingClientRect();
-    if (r.width < 6 || r.height < 6 || r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) continue;
+    const visL = Math.max(0, r.left);
+    const visT = Math.max(0, r.top);
+    const visR = Math.min(vw, r.right);
+    const visB = Math.min(vh, r.bottom);
+    const visW = visR - visL;
+    const visH = visB - visT;
+    if (visW < 6 || visH < 6) continue;
 
     const tag = (el.tagName || '').toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
@@ -72,12 +79,12 @@ _DOM_INSPECT_JS = r"""
     else if (role === 'tab') ctype = 'TabItem';
     else if (role === 'menuitem') ctype = 'MenuItem';
 
-    const cxPx = vpLeftPx + (r.left + r.width / 2) * dpr;
-    const cyPx = vpTopPx + (r.top + r.height / 2) * dpr;
+    const cxPx = vpLeftPx + ((visL + visR) / 2) * dpr;
+    const cyPx = vpTopPx + ((visT + visB) / 2) * dpr;
     const nx = Math.max(0, Math.min(1000, Math.round((cxPx / Math.max(1, sw - 1)) * 1000)));
     const ny = Math.max(0, Math.min(1000, Math.round((cyPx / Math.max(1, sh - 1)) * 1000)));
-    const nw = Math.max(1, Math.round(((r.width * dpr) / Math.max(1, sw)) * 1000));
-    const nh = Math.max(1, Math.round(((r.height * dpr) / Math.max(1, sh)) * 1000));
+    const nw = Math.max(1, Math.round(((visW * dpr) / Math.max(1, sw)) * 1000));
+    const nh = Math.max(1, Math.round(((visH * dpr) / Math.max(1, sh)) * 1000));
     const isPw = tag === 'input' && (el.type || '').toLowerCase() === 'password';
     const help = (el.getAttribute('title') || (tag === 'a' ? (el.getAttribute('href') || '').slice(0, 50) : '') || '').trim();
     out.push({

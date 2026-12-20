@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import re
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -121,7 +122,7 @@ def _contains(outer: Tuple[float, float, float, float], inner: Tuple[float, floa
     return outer[0] <= inner[0] + 1 and outer[1] <= inner[1] + 1 and outer[2] >= inner[2] - 1 and outer[3] >= inner[3] - 1
 
 
-def _priority(el: Dict[str, Any]) -> float:
+def _priority(el: Dict[str, Any], focus_terms: Sequence[str] = ()) -> float:
     ct = str(el.get("control_type", ""))
     pr = CONTROL_TYPE_PRIORITY.get(ct, 0.5)
     w, h = float(el.get("width", 0) or 0), float(el.get("height", 0) or 0)
@@ -129,17 +130,59 @@ def _priority(el: Dict[str, Any]) -> float:
         pr -= 8.0  # page/editor containers: rarely the intended click target
     if w < 3 or h < 3:
         pr -= 4.0  # nearly invisible controls
+    if focus_terms:
+        pr += _focus_bonus(str(el.get("name", "")), focus_terms)
     return pr
 
 
-def select_elements(raw: Iterable[Dict[str, Any]], max_elements: int = 80) -> List[Dict[str, Any]]:
-    """Deduplicate overlapping controls, keep the most useful ones, and order them in reading order."""
+_FOCUS_TOKEN_RE = re.compile(r"[\w']+", re.UNICODE)
+_FOCUS_STOPWORDS = frozenset({
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "me", "my", "please", "pls", "open", "play",
+    "click", "go", "search", "find", "show", "song", "music", "video", "karo", "kar", "do", "de", "dena",
+    "chalao", "chala", "bajao", "baja", "laga", "lagao", "kholo", "khol", "par", "pe", "mein", "ko",
+    "ka", "ki", "ke", "aur", "se", "ek", "wala", "wali", "hai", "na", "bhai", "yaar", "flux",
+})
+
+
+def focus_terms_from_goal(goal: str, max_terms: int = 12) -> Tuple[str, ...]:
+    """Distinctive lowercase words from the user goal (e.g. song/artist names) used to rank elements."""
+    seen: List[str] = []
+    for tok in _FOCUS_TOKEN_RE.findall(str(goal or "").casefold()):
+        if len(tok) < 3 or tok in _FOCUS_STOPWORDS or tok in seen:
+            continue
+        seen.append(tok)
+        if len(seen) >= max_terms:
+            break
+    return tuple(seen)
+
+
+def _focus_bonus(name: str, focus_terms: Sequence[str]) -> float:
+    """Up to +6 priority for elements whose label mentions words from the user's goal."""
+    if not name or not focus_terms:
+        return 0.0
+    words = set(_FOCUS_TOKEN_RE.findall(name.casefold()))
+    hits = sum(1 for t in focus_terms if t in words)
+    if not hits:
+        return 0.0
+    return min(6.0, 2.0 + 2.0 * hits)
+
+
+def select_elements(
+    raw: Iterable[Dict[str, Any]],
+    max_elements: int = 80,
+    focus_terms: Sequence[str] = (),
+) -> List[Dict[str, Any]]:
+    """Deduplicate overlapping controls, keep the most useful ones, and order them in reading order.
+
+    `focus_terms` (words from the user's goal) boost matching labels so goal-relevant targets such
+    as a specific song title survive the element cap on dense pages.
+    """
     items = [
         e for e in raw
         if isinstance(e, dict) and str(e.get("name", "")).strip() and float(e.get("width", 0) or 0) >= 1
         and float(e.get("height", 0) or 0) >= 1
     ]
-    items.sort(key=_priority, reverse=True)
+    items.sort(key=lambda e: _priority(e, focus_terms), reverse=True)
     kept: List[Dict[str, Any]] = []
     kept_boxes: List[Tuple[float, float, float, float]] = []
     for el in items:
@@ -251,6 +294,7 @@ class ScreenGrounder:
         *,
         image: Optional[Image.Image] = None,
         force_ocr: bool = False,
+        goal: str = "",
     ) -> GroundingSnapshot:
         combined: List[Dict[str, Any]] = []
         current_url = ""
@@ -276,7 +320,7 @@ class ScreenGrounder:
             except Exception:
                 pass
 
-        selected = select_elements(combined, max_elements=self.max_elements)
+        selected = select_elements(combined, max_elements=self.max_elements, focus_terms=focus_terms_from_goal(goal))
         elements = tuple(
             GroundedElement(
                 id=idx,

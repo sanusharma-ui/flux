@@ -16,6 +16,59 @@ CANCEL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SCREENSHOT_NOUN = r"(?:screenshot|screen\s+shot|screenshort|ss|स्क्रीनशॉट)"
+_DESKTOP_SCREENSHOT_PATTERNS = (
+    re.compile(rf"^{_SCREENSHOT_NOUN}$", re.IGNORECASE),
+    re.compile(
+        rf"^(?:take|capture|grab|save|click|get)(?:\s+me)?\s+(?:(?:a|an|the|my|one|current|desktop|laptop|full)\s+)*{_SCREENSHOT_NOUN}"
+        r"(?:\s+of\s+(?:my\s+|the\s+)?(?:screen|desktop|laptop|display))?"
+        r"(?:\s+(?:for\s+me|now|right\s+now|please|pls))?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:capture|save)\s+(?:my\s+|the\s+)?(?:screen|desktop)$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"^(?:(?:ek|mera|mere\s+laptop\s+ka|mere\s+screen\s+ka|screen\s+ka)\s+)?{_SCREENSHOT_NOUN}"
+        r"\s+(?:lo|le\s+lo|lelo|leke\s+save\s+karo|save\s+karo|save\s+kar\s+do|kheench\s+lo|lo\s+na|लो|ले\s+लो)$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def is_desktop_screenshot_request(text: str) -> bool:
+    """Return True for direct single-action screenshot requests (English, Hinglish, and common typos)."""
+    cleaned = " ".join(text.strip().split()).rstrip(".!?")
+    if cleaned.lower() == "/screenshot":
+        return True
+    cleaned = re.sub(
+        r"^(?:(?:hey\s+)?flux[,:\s]+)?(?:(?:please|pls|kindly|can\s+you|could\s+you|would\s+you)\s+)+",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"^(?:(?:hey\s+)?flux[,:\s]+)", "", cleaned, flags=re.IGNORECASE).strip()
+    return any(pat.fullmatch(cleaned) for pat in _DESKTOP_SCREENSHOT_PATTERNS)
+
+
+def _extract_gemini_text(response: object) -> str:
+    """Extract text parts from a google-genai response without triggering non-text part stderr warnings."""
+    candidates = getattr(response, "candidates", None)
+    if candidates:
+        chunks: List[str] = []
+        first = candidates[0]
+        content = getattr(first, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            if getattr(part, "thought", False):
+                continue
+            part_text = getattr(part, "text", None)
+            if isinstance(part_text, str) and part_text:
+                chunks.append(part_text)
+        return "".join(chunks).strip()
+    return (getattr(response, "text", None) or "").strip()
+
 
 class FluxAgent:
     """Routes requests across Groq (chat) and Gemini / NVIDIA NIM (vision PC control with auto-failover)."""
@@ -40,6 +93,7 @@ class FluxAgent:
         self.os_executor = os_executor or OSExecutor(
             controller=WindowsController(safety=self.safety),
             safety=self.safety,
+            screen=self.screen,
         )
         self.groq = groq or GroqService()
         self.on_step = on_step
@@ -90,7 +144,7 @@ class FluxAgent:
                     temperature=0.25,
                 ),
             )
-            txt = (getattr(resp, "text", None) or "").strip()
+            txt = _extract_gemini_text(resp)
             return txt or "Gemini returned an empty response."
         except Exception as exc:
             return f"Gemini is unavailable: {exc}"
@@ -265,6 +319,22 @@ class FluxAgent:
         if pending and CANCEL_RE.fullmatch(request):
             self._pending.pop(context, None)
             return "Cancelled."
+
+        if not pending and is_desktop_screenshot_request(request):
+            try:
+                self.safety.check()
+                self._emit_step("Capturing screenshot...")
+                res = self.os_executor.execute("take_screenshot", {})
+                if res.get("ok"):
+                    path = res.get("path", "")
+                    w = res.get("width", "")
+                    h = res.get("height", "")
+                    dims = f" ({w}x{h})" if w and h else ""
+                    return f"Screenshot saved to `{path}`{dims}."
+                return f"Could not save screenshot: {res.get('error', 'unknown error')}"
+            except AbortRequested as exc:
+                trace("ERROR", "abort", f"Agent stopped: {exc}", level="error")
+                return str(exc)
 
         has_vision = bool(self.vision.api_key or self.nvidia_vision.api_key)
         has_groq = bool(self.groq.api_key)

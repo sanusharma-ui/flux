@@ -115,6 +115,7 @@ class Runtime(QObject):
             on_action_point=self._emit_action_point,
             on_highlight=self._emit_guidance_highlight,
             on_clear_highlights=self._emit_guidance_clear,
+            screen=self.screen,
         )
         self.groq = GroqService()
         self.agent = FluxAgent(
@@ -452,10 +453,13 @@ class Runtime(QObject):
             return
         if kind == "pause":
             self.paused = True
+            if self.busy:
+                self.active_job_id += 1
+                self.safety.abort("FLUX paused by user.")
+                self.busy = False
             self.stop_live(emit_message=False)
             self.wake_listener.pause()
-            if not self.busy:
-                self.state("paused")
+            self.state("paused")
             self.message("FLUX paused.")
             return
         if kind == "resume":

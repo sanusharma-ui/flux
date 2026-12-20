@@ -42,7 +42,8 @@ OBVIOUS_PC_CONTROL_RE = re.compile(
     # 1. Explicit screen inspection / screenshot requests (always PC-control even when phrased as a question)
     r"\b(?:screen\s+(?:par|pe|mein|me)|(?:on|at)\s+(?:my\s+|the\s+)?screen|"
     r"what(?:'s|\s+is)\s+on\s+(?:my\s+|the\s+)?screen|mer[ei]\s+screen|"
-    r"take\s+(?:a\s+)?screenshot|screenshot\s+(?:lo|lelo|le\s+lo))\b"
+    r"take\s+(?:a\s+)?(?:screenshot|screen\s+shot|screenshort)|"
+    r"(?:screenshot|screen\s+shot|screenshort)\s+(?:lo|lelo|le\s+lo))\b"
     r"|"
     # 2-4. Desktop / UI actions (guarded against general knowledge / explanation questions)
     rf"{_NON_ACTION_QUESTION_GUARD}(?:"

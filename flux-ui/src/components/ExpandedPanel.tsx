@@ -1,7 +1,8 @@
 import type React from "react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { FluxSettings, FluxSnapshot, FluxStatus } from "../shared/types";
 import { ApiKeysView } from "./ApiKeysView";
+import { MessageContent } from "./MessageContent";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface ExpandedPanelProps {
@@ -21,16 +22,25 @@ interface ExpandedPanelProps {
   onTerminate: () => void;
 }
 
-const STATUS_META: Record<FluxStatus, { label: string; tone: "idle" | "amber" | "paused" | "red" }> = {
-  connecting: { label: "Working", tone: "amber" },
-  idle: { label: "Idle", tone: "idle" },
-  listening: { label: "Listening", tone: "amber" },
-  thinking: { label: "Working", tone: "amber" },
-  working: { label: "Working", tone: "amber" },
+const STATUS_META: Record<FluxStatus, { label: string; tone: "idle" | "accent" | "paused" | "red" }> = {
+  connecting: { label: "Connecting", tone: "accent" },
+  idle: { label: "Ready", tone: "idle" },
+  listening: { label: "Listening", tone: "accent" },
+  thinking: { label: "Thinking", tone: "accent" },
+  working: { label: "Working", tone: "accent" },
   paused: { label: "Paused", tone: "paused" },
   error: { label: "Error", tone: "red" },
   offline: { label: "Offline", tone: "paused" },
 };
+
+const STARTER_PROMPTS: { label: string; action: "chat" | "weather" | "live"; text?: string }[] = [
+  { label: "What's on my screen?", action: "chat", text: "What is on my screen right now?" },
+  { label: "Check weather", action: "weather" },
+  { label: "Open YouTube", action: "chat", text: "Open YouTube" },
+  { label: "Start Live Mode", action: "live" },
+];
+
+const WAVE_BARS = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], {
@@ -38,6 +48,76 @@ function formatTime(ts: number): string {
     minute: "2-digit",
     hour12: false,
   });
+}
+
+function CopyMessageButton({ text, role }: { text: string; role: "user" | "flux" }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  const [announcement, setAnnouncement] = useState("");
+  const timerRef = useRef<number | null>(null);
+  const lastAnnouncementRef = useRef("");
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = useCallback(async () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+
+    let ok = false;
+    try {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    } catch {
+      ok = false;
+    }
+
+    let msg = ok ? "Copied" : "Copy failed";
+    if (msg === lastAnnouncementRef.current) msg += "\u00A0";
+    lastAnnouncementRef.current = msg;
+
+    setState(ok ? "copied" : "failed");
+    setAnnouncement("");
+    requestAnimationFrame(() => setAnnouncement(msg));
+
+    timerRef.current = window.setTimeout(() => {
+      setState("idle");
+      setAnnouncement("");
+      timerRef.current = null;
+    }, 1800);
+  }, [text]);
+
+  return (
+    <span className="copy-wrap">
+      <button
+        type="button"
+        className="copy-btn"
+        data-copied={state === "copied" ? "" : undefined}
+        data-failed={state === "failed" ? "" : undefined}
+        aria-label={role === "flux" ? "Copy FLUX reply" : "Copy your message"}
+        title="Copy message"
+        onClick={() => void handleCopy()}
+      >
+        {state === "copied" ? (
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3.5 8.5l3 3 6-6.5" />
+          </svg>
+        ) : (
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.6" />
+            <path d="M10.5 5.5V4.2A1.2 1.2 0 0 0 9.3 3H4.2A1.2 1.2 0 0 0 3 4.2v5.1a1.2 1.2 0 0 0 1.2 1.2h1.3" />
+          </svg>
+        )}
+      </button>
+      <span className={`copy-tip ${state !== "idle" ? "is-visible" : ""}`} role="status">
+        {announcement}
+      </span>
+    </span>
+  );
 }
 
 export function ExpandedPanel({
@@ -60,21 +140,37 @@ export function ExpandedPanel({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [keysOpen, setKeysOpen] = useState(false);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
+  const composerId = useId();
+
+  const isBusy =
+    !snapshot.paused &&
+    (snapshot.status === "thinking" || snapshot.status === "working" || snapshot.status === "connecting");
+  const isListening = snapshot.status === "listening";
+  const showVoiceBar = snapshot.liveActive || isListening;
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [snapshot.messages.length]);
+  }, [snapshot.messages.length, isBusy]);
 
   const submit = () => {
     const trimmed = input.trim();
-    if (!trimmed) return;
+    if (!trimmed || snapshot.paused) return;
     setInput("");
     onSendChat(trimmed);
+  };
+
+  const handleFormSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    submit();
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
+      // IME-safe check: ignore Enter confirming an active composition
+      if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
+        return;
+      }
       submit();
     } else if (event.key === "Escape") {
       event.preventDefault();
@@ -83,18 +179,47 @@ export function ExpandedPanel({
     }
   };
 
+  const handleStarterClick = (starter: (typeof STARTER_PROMPTS)[number]) => {
+    if (snapshot.paused || !snapshot.connected) return;
+    if (starter.action === "weather") {
+      onAction("weather");
+    } else if (starter.action === "live") {
+      onToggleLive();
+    } else if (starter.text) {
+      onSendChat(starter.text);
+    }
+  };
+
   const meta = snapshot.liveActive
-    ? { label: "Live", tone: "amber" as const }
+    ? { label: "Live", tone: "accent" as const }
     : STATUS_META[snapshot.status];
-  const isListening = snapshot.status === "listening";
 
   return (
-    <section className="panel" aria-label="FLUX Assistant">
-      {/* 44px Draggable Header */}
+    <section
+      className={`panel ${isBusy ? "panel--busy" : ""} ${snapshot.liveActive ? "panel--live" : ""}`}
+      aria-label="FLUX Assistant"
+    >
+      {/* Top specular rim + ambient sci-fi glow */}
+      <div className="panel-rim" aria-hidden="true" />
+      <div className="panel-ambient" aria-hidden="true" />
+
+      {/* 46px Draggable Header */}
       <header className="panel-header">
         <div className="header-left">
+          <span className="brand-emblem" aria-hidden="true">
+            <svg viewBox="0 0 18 18" width="15" height="15">
+              <path
+                d="M9 1.6L15.4 9L9 16.4L2.6 9Z"
+                fill="var(--accent-soft)"
+                stroke="var(--accent)"
+                strokeWidth="1.5"
+                strokeLinejoin="round"
+              />
+              <circle cx="9" cy="9" r="2.1" fill="var(--accent)" />
+            </svg>
+          </span>
           <span className="wordmark">FLUX</span>
-          <span className={`status-chip status-chip--${meta.tone} ${snapshot.liveActive ? "status-chip--live" : ""}`}>
+          <span className={`status-chip status-chip--${meta.tone} ${snapshot.liveActive || isBusy ? "status-chip--live" : ""}`}>
             <span className="status-chip-dot" />
             {meta.label}
           </span>
@@ -128,7 +253,7 @@ export function ExpandedPanel({
             aria-label="Emergency Stop"
           >
             <svg viewBox="0 0 18 18" width="13" height="13" fill="currentColor" aria-hidden="true">
-              <rect x="4" y="4" width="10" height="10" rx="2" />
+              <rect x="4" y="4" width="10" height="10" rx="2.2" />
             </svg>
           </button>
 
@@ -191,30 +316,126 @@ export function ExpandedPanel({
           <div className="chat-log" role="log" aria-live="polite" aria-label="FLUX chat log">
             {snapshot.messages.length === 0 ? (
               <div className="chat-empty">
-                <span className="chat-empty-title">Ready</span>
-                <span className="chat-empty-hint">Type a command or say &ldquo;Hey Flux&rdquo;</span>
+                <div className="empty-core" aria-hidden="true">
+                  <svg viewBox="0 0 56 56" width="52" height="52" className="empty-core-svg">
+                    <circle cx="28" cy="28" r="23" className="empty-core-track" />
+                    <circle
+                      cx="28"
+                      cy="28"
+                      r="23"
+                      className="empty-core-arc"
+                      strokeDasharray="34 112"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      className="empty-core-diamond"
+                      d="M28 15L37 28L28 41L19 28Z"
+                    />
+                    <circle cx="28" cy="28" r="3.2" className="empty-core-dot" />
+                  </svg>
+                </div>
+                <span className="chat-empty-title">FLUX Command Ready</span>
+                <span className="chat-empty-hint">
+                  Type a command, speak in English/Hinglish, or launch Live Mode
+                </span>
+                <div className="starter-grid" role="group" aria-label="Suggested commands">
+                  {STARTER_PROMPTS.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className="starter-chip"
+                      disabled={snapshot.paused || !snapshot.connected}
+                      onClick={() => handleStarterClick(item)}
+                    >
+                      <span className="starter-chip-glyph" aria-hidden="true">&#x2726;</span>
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               snapshot.messages.map((msg) =>
                 msg.role === "system" ? (
                   <div key={msg.id} className="sys-line" title={msg.text}>
-                    {formatTime(msg.timestamp)} &middot; {msg.text}
+                    <span className="sys-time">{formatTime(msg.timestamp)}</span>
+                    <span className="sys-dot" aria-hidden="true">&middot;</span>
+                    <span className="sys-text">{msg.text}</span>
                   </div>
                 ) : (
                   <div key={msg.id} className={`bubble-row bubble-row--${msg.role}`}>
                     <div className={`bubble bubble--${msg.role}`}>
-                      <p className="bubble-text">{msg.text}</p>
+                      <div className="bubble-top">
+                        <span className="bubble-sender">
+                          {msg.role === "flux" ? "FLUX" : "YOU"}
+                        </span>
+                        <CopyMessageButton text={msg.text} role={msg.role} />
+                      </div>
+                      <MessageContent text={msg.text} />
                       <time className="bubble-time">{formatTime(msg.timestamp)}</time>
                     </div>
                   </div>
                 )
               )
             )}
+
+            {isBusy && (
+              <div className="bubble-row bubble-row--flux" aria-live="polite">
+                <div className="bubble bubble--flux bubble--thinking">
+                  <div className="thinking-bars" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </div>
+                  <span className="thinking-label">
+                    {snapshot.status === "connecting"
+                      ? "Connecting to FLUX core..."
+                      : snapshot.status === "working"
+                        ? "Operating desktop..."
+                        : "Thinking..."}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div ref={feedEndRef} />
           </div>
 
-          {/* Bottom Controls: Single Chip Row + Unified Input Row */}
+          {/* Bottom Controls: Optional Live Waveform + Chip Strip + Unified Composer */}
           <footer className="panel-footer">
+            {showVoiceBar && (
+              <div
+                className={`voice-bar ${snapshot.liveMuted ? "voice-bar--muted" : ""}`}
+                role="status"
+                aria-label={
+                  snapshot.liveActive
+                    ? snapshot.liveMuted
+                      ? "Live mode active, microphone muted"
+                      : "Live mode active, listening"
+                    : "Listening for voice command"
+                }
+              >
+                <div className="voice-bar-left">
+                  <span className="voice-bar-dot" aria-hidden="true" />
+                  <span className="voice-bar-label">
+                    {snapshot.liveActive
+                      ? snapshot.liveMuted
+                        ? "LIVE · MIC MUTED"
+                        : "LIVE · VISION + VOICE"
+                      : "LISTENING · SPEAK NOW"}
+                  </span>
+                </div>
+                <div className="voice-wave" aria-hidden="true">
+                  {WAVE_BARS.map((bar) => (
+                    <span
+                      key={bar}
+                      className="voice-wave-bar"
+                      style={{ ["--bar-i" as string]: bar }}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="chip-strip" role="toolbar" aria-label="Quick actions">
               <button
                 type="button"
@@ -235,7 +456,11 @@ export function ExpandedPanel({
                 disabled={snapshot.paused || !snapshot.connected}
                 title="Record a 6-second voice command"
               >
-                Listen (6s)
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <rect x="4.8" y="1.6" width="4.4" height="6.8" rx="2.2" />
+                  <path d="M3.2 6.8a3.8 3.8 0 0 0 7.6 0M7 10.6v1.8" />
+                </svg>
+                Listen
               </button>
 
               <button
@@ -245,6 +470,10 @@ export function ExpandedPanel({
                 disabled={snapshot.paused || !snapshot.connected}
                 title="Get weather for your default city"
               >
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="7" cy="7" r="2.5" />
+                  <path d="M7 1.5v1.3M7 11.2v1.3M1.5 7h1.3M11.2 7h1.3M3.1 3.1l.9.9M10 10l.9.9M10.9 3.1l-.9.9M4 10l-.9.9" />
+                </svg>
                 Weather
               </button>
 
@@ -265,7 +494,11 @@ export function ExpandedPanel({
                 onClick={() => setKeysOpen(true)}
                 title="Setup Gemini & Groq API keys"
               >
-                API Keys
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="5" cy="7" r="2.5" />
+                  <path d="M7.5 7h5M10.5 7v1.8M12.2 7v1.4" />
+                </svg>
+                Keys
               </button>
 
               <button
@@ -274,11 +507,14 @@ export function ExpandedPanel({
                 onClick={onOpenMonitor}
                 title="Open A-to-Z Activity Monitor"
               >
+                <svg viewBox="0 0 14 14" width="11" height="11" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M1.5 7.5h2.3l1.6-4 2.8 7 1.7-3h2.6" />
+                </svg>
                 Log
               </button>
             </div>
 
-            <div className="input-shell">
+            <form className="input-shell" onSubmit={handleFormSubmit}>
               {snapshot.liveActive ? (
                 <button
                   type="button"
@@ -322,7 +558,11 @@ export function ExpandedPanel({
                 </button>
               )}
 
+              <label htmlFor={composerId} className="visually-hidden">
+                Message FLUX
+              </label>
               <textarea
+                id={composerId}
                 ref={composerRef}
                 className="input-field"
                 rows={1}
@@ -334,25 +574,23 @@ export function ExpandedPanel({
                     ? "Paused — click Resume..."
                     : snapshot.liveActive
                       ? "Live active — speak or type..."
-                      : "Ask FLUX..."
+                      : "Command FLUX..."
                 }
                 disabled={snapshot.paused}
-                aria-label="Message FLUX"
               />
 
               <button
-                type="button"
+                type="submit"
                 className="input-icon-btn input-icon-btn--send"
-                onClick={submit}
                 disabled={snapshot.paused || !input.trim()}
                 title="Send (Enter)"
                 aria-label="Send message"
               >
-                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M3.5 9h10.8M9.8 4.5L14.5 9l-4.7 4.5" />
                 </svg>
               </button>
-            </div>
+            </form>
           </footer>
         </>
       )}

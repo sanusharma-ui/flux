@@ -199,10 +199,11 @@ class GeminiLiveSessionTests(unittest.TestCase):
 
         decls = cfg.tools[0].function_declarations
         self.assertEqual(len(decls), len(TOOL_DECLARATIONS))
-        self.assertEqual(len(decls), 18)
+        self.assertEqual(len(decls), 19)
         decl_names = {d.name for d in decls}
         self.assertIn("find_ui_elements", decl_names)
         self.assertIn("click_element", decl_names)
+        self.assertIn("take_screenshot", decl_names)
         for decl in decls:
             self.assertEqual(decl.behavior, types.Behavior.NON_BLOCKING)
         sys_text = cfg.system_instruction.parts[0].text

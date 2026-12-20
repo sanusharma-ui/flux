@@ -1,10 +1,13 @@
 """DPI-aware primary-display screen capture, normalized coordinate mapping, and frame diffing."""
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from functools import lru_cache
 from io import BytesIO
+from pathlib import Path
+import re
 import time
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageGrab
@@ -308,6 +311,67 @@ class ScreenCapture:
         buf = BytesIO()
         crop.save(buf, format="JPEG", quality=88, optimize=False)
         return buf.getvalue(), (round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1))
+
+    def save_screenshot(
+        self,
+        filename: Optional[str] = None,
+        directory: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Capture the full-resolution primary display and save it as a PNG file."""
+        img = self._grab_pil()
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        sw, sh = img.size
+        if sw <= 0 or sh <= 0:
+            raise RuntimeError("Captured screen image has invalid dimensions.")
+
+        if directory:
+            out_dir = Path(directory).expanduser()
+            out_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            candidates = [
+                Path.home() / "Pictures" / "Screenshots",
+                Path.home() / "Desktop",
+                Path.home(),
+            ]
+            out_dir = None
+            for cand in candidates:
+                try:
+                    cand.mkdir(parents=True, exist_ok=True)
+                    out_dir = cand
+                    break
+                except OSError:
+                    continue
+            if out_dir is None:
+                raise RuntimeError("Could not find a writable folder to save the screenshot.")
+
+        clean_name = ""
+        if filename:
+            base = Path(str(filename)).name.strip()
+            base = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base).strip(" .")
+            if base:
+                if not base.lower().endswith((".png", ".jpg", ".jpeg")):
+                    base += ".png"
+                clean_name = base
+        if not clean_name:
+            clean_name = f"FLUX-Screenshot-{datetime.now():%Y%m%d-%H%M%S}.png"
+
+        out_path = out_dir / clean_name
+        if out_path.exists():
+            stem, suffix = out_path.stem, out_path.suffix
+            out_path = out_dir / f"{stem}-{int(time.time() * 1000) % 10000}{suffix}"
+
+        fmt = "JPEG" if out_path.suffix.lower() in {".jpg", ".jpeg"} else "PNG"
+        save_kwargs: Dict[str, Any] = {"quality": 92} if fmt == "JPEG" else {}
+        img.save(out_path, format=fmt, **save_kwargs)
+        size_bytes = out_path.stat().st_size if out_path.exists() else 0
+        return {
+            "path": str(out_path),
+            "filename": out_path.name,
+            "width": sw,
+            "height": sh,
+            "size_bytes": size_bytes,
+        }
 
 
 def _nice_step(span: float) -> float:

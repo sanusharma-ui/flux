@@ -108,6 +108,22 @@ class GeminiVisionAgent:
                 if name:
                     calls.append((name, args))
 
+        # Read text parts directly from candidates to avoid google-genai's noisy stderr
+        # warning when thought_signature or function_call parts are present.
+        candidates = getattr(response, "candidates", None)
+        if candidates:
+            chunks: List[str] = []
+            first = candidates[0]
+            content = getattr(first, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                if getattr(part, "thought", False):
+                    continue
+                part_text = getattr(part, "text", None)
+                if isinstance(part_text, str) and part_text:
+                    chunks.append(part_text)
+            return calls, "".join(chunks).strip()
+
         text = ""
         try:
             text = (getattr(response, "text", None) or "").strip()

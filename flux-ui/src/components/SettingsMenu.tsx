@@ -86,22 +86,30 @@ export function SettingsMenu({
         </span>
       </button>
 
-      <div className="aura-picker" role="group" aria-label="Screen Aura style">
-        {AURA_SWATCHES.map((swatch) => {
-          const selected = settings.auraTheme === swatch.id;
-          return (
-            <button
-              key={swatch.id}
-              type="button"
-              className={`aura-swatch ${selected ? "is-selected" : ""}`}
-              style={{ background: swatch.bg }}
-              title={`Aura: ${swatch.label}`}
-              aria-label={`Select ${swatch.label} screen aura`}
-              aria-pressed={selected}
-              onClick={() => onUpdateSettings({ auraTheme: swatch.id, screenAuraEnabled: true })}
-            />
-          );
-        })}
+      <div className="aura-picker-wrap">
+        <div className="aura-picker-meta">
+          <span className="aura-picker-kicker">HUD &amp; Aura Theme</span>
+          <span className="aura-picker-active">
+            {AURA_SWATCHES.find((s) => s.id === settings.auraTheme)?.label ?? "Amber Ember"}
+          </span>
+        </div>
+        <div className="aura-picker" role="group" aria-label="HUD and Screen Aura theme">
+          {AURA_SWATCHES.map((swatch) => {
+            const selected = settings.auraTheme === swatch.id;
+            return (
+              <button
+                key={swatch.id}
+                type="button"
+                className={`aura-swatch ${selected ? "is-selected" : ""}`}
+                style={{ background: swatch.bg }}
+                title={`Theme: ${swatch.label}`}
+                aria-label={`Select ${swatch.label} theme`}
+                aria-pressed={selected}
+                onClick={() => onUpdateSettings({ auraTheme: swatch.id, screenAuraEnabled: true })}
+              />
+            );
+          })}
+        </div>
       </div>
 
       <button

@@ -35,6 +35,7 @@ export function App() {
 
   useEffect(() => {
     settingsRef.current = snapshot.settings;
+    document.documentElement.dataset.theme = snapshot.settings.auraTheme;
   }, [snapshot.settings]);
 
   useEffect(() => {
@@ -99,7 +100,12 @@ export function App() {
   };
 
   return (
-    <div className="stage">
+    <div
+      className="stage"
+      data-theme={snapshot.settings.auraTheme}
+      data-status={snapshot.status}
+      data-live={snapshot.liveActive ? "true" : "false"}
+    >
       {snapshot.expanded ? (
         <ExpandedPanel
           snapshot={snapshot}

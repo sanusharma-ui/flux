@@ -57,13 +57,33 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
         ),
     ),
     AppPlaybook(
+        id="youtube_music",
+        title="YouTube Music (Web)",
+        triggers=("youtube music", "yt music", "music.youtube.com"),
+        launch=(
+            "To play a specific track fast, call open_url('https://music.youtube.com/search?q=<url-encoded-query>'). "
+            "Otherwise focus an existing YouTube Music tab or call open_url('https://music.youtube.com/')."
+        ),
+        landmarks=(
+            "Top bar: Search box; Main pane: 'Top result' card and 'Songs' rows; Bottom bar: Play/Pause, Previous, Next, track title.",
+            "Click the exact matching song row or its Play button (use scroll_until_visible if lower down), then verify the bottom player shows Pause and the track title.",
+        ),
+        shortcuts=("'/' focuses search", "Space plays/pauses", "'m' mutes/unmutes"),
+        blockers=("Skip or wait for ads; dismiss sign-in/cookie prompts if blocking.",),
+    ),
+    AppPlaybook(
         id="youtube",
         title="YouTube (Web)",
         triggers=("youtube", "yt", "youtu.be"),
-        launch="Focus an existing YouTube browser tab or call open_url('https://www.youtube.com/').",
+        launch=(
+            "To search & play a specific song/video fast with fewer clicks, call "
+            "open_url('https://www.youtube.com/results?search_query=<url-encoded-query>'). "
+            "Otherwise focus an existing YouTube browser tab or call open_url('https://www.youtube.com/')."
+        ),
         landmarks=(
             "Top center: Search box; Left sidebar: Home, Shorts, Subscriptions, You/History/Liked videos; Top right: Profile avatar.",
-            "On video results, click the video title link or thumbnail to play.",
+            "On search results, skip Sponsored/Ad cards and Shorts shelves; click the exact matching video/song title link (use scroll_until_visible if off-screen).",
+            "Verify playback on the watch page: player visible with Pause control and matching title.",
         ),
         shortcuts=(
             "'/' focuses YouTube search bar",
@@ -71,7 +91,7 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
             "'m' mutes/unmutes",
             "'f' toggles fullscreen",
         ),
-        blockers=("Skip or wait for ads; dismiss sign-in/cookie prompts with 'No thanks' or 'Reject all' if blocking.",),
+        blockers=("Click 'Skip' / 'Skip Ad' or wait briefly for ads; dismiss sign-in/cookie prompts with 'No thanks' or 'Reject all' if blocking.",),
     ),
     AppPlaybook(
         id="whatsapp",
@@ -99,12 +119,17 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
     AppPlaybook(
         id="spotify",
         title="Spotify",
-        triggers=("spotify",),
-        launch="Focus Spotify window or call open_app('Spotify').",
-        landmarks=(
-            "Top/Left: Home, Search, Your Library (Liked Songs, Playlists); Bottom bar: Play/Pause, Previous, Next, Volume.",
+        triggers=("spotify", "open.spotify.com"),
+        launch=(
+            "Focus an existing Spotify window or call open_app('Spotify'). "
+            "If Spotify desktop is not installed, fall back to open_url('https://open.spotify.com/search/<url-encoded-query>')."
         ),
-        shortcuts=("Ctrl+K opens quick search", "Space plays/pauses"),
+        landmarks=(
+            "Top/Left: Home, Search ('What do you want to play?'), Your Library; Main pane: 'Top result' card and 'Songs' rows; Bottom bar: Play/Pause, Previous, Next, track title, Volume.",
+            "After searching, click the green Play button on the matching 'Top result' or double-click the exact song row (use scroll_until_visible if needed), then verify the bottom player bar shows Pause and the track name.",
+        ),
+        shortcuts=("Ctrl+K focuses Spotify search", "Space plays/pauses"),
+        blockers=("If a login/Premium modal appears, dismiss it or call ask_user.",),
     ),
     AppPlaybook(
         id="vscode",
@@ -193,6 +218,10 @@ def _trigger_matches(haystack: str, trigger: str) -> bool:
     return bool(re.search(rf"\b{re.escape(t)}\b", haystack))
 
 
+_MUSIC_INTENT_TRIGGERS = ("song", "music", "gaana", "gana", "track", "playlist", "bajao")
+_MUSIC_PLAYBOOK_IDS = frozenset({"youtube", "youtube_music", "spotify"})
+
+
 def match_playbooks(
     goal: str,
     *,
@@ -220,6 +249,16 @@ def match_playbooks(
             score = max(1, score - 5)
         if score > 0:
             scored.append((score, -idx, pb))
+
+    # If the user asked to play a song/music without naming an app, default to YouTube
+    # so the model gets the direct search deep-link and playback-verification instructions.
+    if not any(pb.id in _MUSIC_PLAYBOOK_IDS for _s, _n, pb in scored) and any(
+        _trigger_matches(goal_l, tok) for tok in _MUSIC_INTENT_TRIGGERS
+    ):
+        for idx, pb in enumerate(PLAYBOOKS):
+            if pb.id == "youtube":
+                scored.append((5, -idx, pb))
+                break
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [pb for _score, _neg, pb in scored[: max(1, int(max_playbooks))]]

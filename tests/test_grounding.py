@@ -287,6 +287,174 @@ class GroundedExecutorTests(unittest.TestCase):
         self.assertEqual(res["control_type"], "Text (OCR)")
         ctrl.click.assert_called_once()
 
+    def test_press_key_supports_slash_shortcut(self):
+        from backend.os_control.windows_input import VK_MAP
+
+        self.assertEqual(VK_MAP["/"], 0xBF)
+        self.assertEqual(VK_MAP["slash"], 0xBF)
+
+    def test_click_id_probes_unobstructed_bbox_offset_when_center_occluded_by_hud(self):
+        elements = [
+            {"name": "Lofi Music Mix", "control_type": "Hyperlink", "x": 550, "y": 500, "width": 300, "height": 40},
+        ]
+        # Center (550, 500) is covered by FLUX HUD, but left interior offset (448, 500) is unobstructed!
+        point_map = {
+            (550, 500): [{"name": "FLUX chat log", "control_type": "Group", "help": "", "automation_id": ""}],
+            (448, 500): [{"name": "Lofi Music Mix", "control_type": "Hyperlink", "help": "", "automation_id": ""}],
+        }
+        executor, ctrl, _points, _snap = self._make_executor(elements, point_map=point_map)
+        res = executor.execute("click_id", {"id": 1})
+        self.assertTrue(res["ok"], res)
+        self.assertIn("unobstructed offset", res["detail"])
+        ctrl.click.assert_called_once_with(448.0, 500.0, button="left", clicks=1, before_press=ANY)
+
+    def test_click_id_falls_back_to_rescan_when_hit_test_returns_chrome_document(self):
+        elements = [
+            {"name": "Search", "control_type": "ComboBox", "x": 460, "y": 133, "width": 280, "height": 34},
+        ]
+        point_map = {
+            (460, 133): [{"name": "(1448) musicmusic - YouTube", "control_type": "Document", "help": "", "automation_id": ""}],
+        }
+        executor, ctrl, _points, _snap = self._make_executor(elements, point_map=point_map)
+        ctrl.get_active_window.return_value = {"title": "(1448) musicmusic - YouTube - Google Chrome", "hwnd": 77}
+
+        res = executor.execute("click_id", {"id": 1})
+        self.assertTrue(res["ok"], res)
+        self.assertIn("verified by rescan", res["detail"])
+        ctrl.click.assert_called_once_with(460.0, 133.0, button="left", clicks=1, before_press=ANY)
+
+    def test_goal_aware_select_elements_preserves_target_song_under_cap(self):
+        from backend.os_control.grounding import focus_terms_from_goal
+
+        raw = [
+            {"name": f"Sidebar Item {i}", "control_type": "Button", "x": 60, "y": 100 + i * 15, "width": 80, "height": 20}
+            for i in range(40)
+        ]
+        # Target song is a Hyperlink (lower base priority than Button) that would otherwise be dropped by max_elements=10.
+        raw.append({
+            "name": "Kesariya - Brahmāstra | Arijit Singh (Official Video)",
+            "control_type": "Hyperlink",
+            "x": 520,
+            "y": 420,
+            "width": 320,
+            "height": 34,
+        })
+        terms = focus_terms_from_goal("bhai Kesariya Arijit Singh song play karo")
+        self.assertIn("kesariya", terms)
+        self.assertIn("arijit", terms)
+        selected = select_elements(raw, max_elements=10, focus_terms=terms)
+        self.assertTrue(any("Kesariya" in el["name"] for el in selected))
+
+    def test_uia_rect_clipping_targets_visible_portion_and_drops_hidden(self):
+        from backend.os_control.ui_automation import _rect_to_norm_box
+
+        # Viewport starts at y=120 (below browser chrome) to y=1040 on a 1920x1080 screen.
+        viewport = (0, 120, 1920, 1040)
+        # Card half-scrolled under browser toolbar: pixel y=[60..180] -> visible portion is [120..180], center y=150.
+        box = _rect_to_norm_box((200, 60, 600, 180), 1920, 1080, clip=viewport)
+        self.assertIsNotNone(box)
+        nx, ny, _nw, _nh = box
+        # Center must be inside the visible viewport (y >= 120px => ny >= 111), not at raw center 120px.
+        self.assertGreater(ny, 130)
+        self.assertAlmostEqual(nx, int(round(400 / 1919 * 1000)), delta=1)
+
+        # Almost completely scrolled above viewport (only 2px peeking below toolbar) -> dropped.
+        self.assertIsNone(_rect_to_norm_box((200, 20, 600, 122), 1920, 1080, clip=viewport))
+
+    def test_click_id_supports_rich_label_match_and_ocr_cdp_sources(self):
+        # 1) Rich YouTube Hyperlink matching inner hit-tested child Text node
+        elements = [
+            {"name": "Kesariya - Brahmāstra | Ranbir Kapoor", "control_type": "Hyperlink", "x": 520, "y": 420, "width": 320, "height": 34},
+        ]
+        point_map = {
+            (520, 420): [{"name": "Kesariya - Brahmāstra", "control_type": "Text", "help": "", "automation_id": ""}],
+        }
+        executor, ctrl, _points, _snap = self._make_executor(elements, point_map=point_map)
+        res = executor.execute("click_id", {"id": 1})
+        self.assertTrue(res["ok"], res)
+        self.assertIn("verified by hit-test", res["detail"])
+
+        # 2) OCR-grounded element inside a custom container pane succeeds on a clean snapshot
+        from backend.os_control.grounding import GroundedElement, GroundingSnapshot
+
+        ocr_snap = GroundingSnapshot(
+            elements=(
+                GroundedElement(id=1, name="Play Kesariya", control_type="Text", x=500, y=500, width=120, height=28, source="ocr"),
+            ),
+            hwnd=77,
+            window_title="Spotify",
+        )
+        point_map[(500, 500)] = [{"name": "Spotify Canvas", "control_type": "Pane", "help": "", "automation_id": ""}]
+        ctrl.get_active_window.return_value = {"title": "Spotify", "hwnd": 77}
+        executor.set_grounding(ocr_snap)
+        ocr_res = executor.execute("click_id", {"id": 1})
+        self.assertTrue(ocr_res["ok"], ocr_res)
+        self.assertIn("grounded via ocr", ocr_res["detail"])
+
+        # Subsequent click_id on now-dirty snapshot must be blocked
+        dirty_res = executor.execute("click_id", {"id": 1})
+        self.assertFalse(dirty_res["ok"])
+
+    def test_scroll_visual_verification_and_scroll_until_visible(self):
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        safety.sleep_interruptible = lambda _s: None
+        ctrl = MagicMock(spec=WindowsController)
+        ctrl.safety = safety
+        ctrl.get_active_window.return_value = {"title": "YouTube - Google Chrome", "hwnd": 77}
+        ctrl.click.return_value = (960, 540)
+
+        frame_state = {"val": 20, "scrolls": 0, "move_screen": True}
+
+        def fake_scroll(amount, nx=None, ny=None):
+            frame_state["scrolls"] += 1
+            if frame_state["move_screen"]:
+                frame_state["val"] = (frame_state["val"] + 60) % 240
+            return amount
+
+        ctrl.scroll.side_effect = fake_scroll
+        screen = ScreenCapture(
+            max_edge=640,
+            grabber=lambda: Image.new("RGB", (1000, 1000), (frame_state["val"], frame_state["val"], frame_state["val"])),
+        )
+
+        # Target appears on the 2nd scroll
+        def dynamic_elements(_t):
+            if frame_state["scrolls"] >= 2:
+                return [{"name": "Kesariya Official Video", "control_type": "Hyperlink", "x": 520, "y": 460, "width": 260, "height": 34}]
+            return [{"name": "Sponsored Ad", "control_type": "Hyperlink", "x": 520, "y": 300, "width": 260, "height": 34}]
+
+        inspector = UIAutomationInspector(element_provider=dynamic_elements)
+        executor = OSExecutor(controller=ctrl, safety=safety, ui_inspector=inspector, screen=screen)
+
+        # 1) Plain scroll verifies movement
+        s_ok = executor.execute("scroll", {"target_window": "YouTube", "x": 500, "y": 500, "amount": -5})
+        self.assertTrue(s_ok["ok"], s_ok)
+        self.assertTrue(s_ok["effect_verified"])
+        self.assertIn("content moved", s_ok["detail"])
+
+        # 2) scroll_until_visible finds and clicks target once it scrolls into view
+        frame_state["scrolls"] = 0
+        suv = executor.execute(
+            "scroll_until_visible",
+            {"query": "Kesariya Official Video", "target_window": "YouTube", "x": 500, "y": 500, "click": True},
+        )
+        self.assertTrue(suv["ok"], suv)
+        self.assertTrue(suv["found"])
+        self.assertTrue(suv["clicked"])
+        self.assertEqual(suv["scrolls"], 2)
+        ctrl.click.assert_called_once_with(520, 460, button="left", clicks=1, before_press=ANY)
+
+        # 3) Boundary detection: stops after 1 unchanged scroll instead of looping max_scrolls
+        frame_state["scrolls"] = 0
+        frame_state["move_screen"] = False
+        boundary = executor.execute(
+            "scroll_until_visible",
+            {"query": "Nonexistent Track", "target_window": "YouTube", "x": 500, "y": 500, "max_scrolls": 6},
+        )
+        self.assertFalse(boundary["ok"])
+        self.assertEqual(boundary["scrolls"], 1)
+        self.assertIn("end of the scrollable content", boundary["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

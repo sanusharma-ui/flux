@@ -1,8 +1,8 @@
 """Native Windows OS controller using Win32 SendInput, DPI-aware coordinates, and window APIs."""
 
 import ctypes
-import math
 from ctypes import wintypes
+import math
 import os
 from pathlib import Path
 import re
@@ -53,7 +53,11 @@ KEYEVENTF_UNICODE = 0x0004
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
 
+SW_SHOW = 5
 SW_RESTORE = 9
+GA_ROOTOWNER = 3
+ASFW_ANY = 0xFFFFFFFF
+DWMWA_CLOAKED = 14
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -149,6 +153,23 @@ VK_MAP: Dict[str, int] = {
     "playpause": 0xB3,
     "nexttrack": 0xB0,
     "prevtrack": 0xB1,
+    "/": 0xBF,
+    "slash": 0xBF,
+    ".": 0xBE,
+    "period": 0xBE,
+    ",": 0xBC,
+    "comma": 0xBC,
+    "-": 0xBD,
+    "minus": 0xBD,
+    "=": 0xBB,
+    "equal": 0xBB,
+    ";": 0xBA,
+    "semicolon": 0xBA,
+    "[": 0xDB,
+    "]": 0xDD,
+    "\\": 0xDC,
+    "'": 0xDE,
+    "`": 0xC0,
 }
 
 EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B}
@@ -627,25 +648,66 @@ class WindowsController:
             self._send_inputs(ups)
         return normalized
 
+    def _is_window_cloaked(self, hwnd: int) -> bool:
+        """True for suspended/hidden UWP or other-desktop windows that Windows still marks IsWindowVisible."""
+        if os.name != "nt" or not hwnd:
+            return False
+        try:
+            dwmapi = ctypes.windll.dwmapi
+            cloaked = wintypes.DWORD(0)
+            hr = dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd),
+                wintypes.DWORD(DWMWA_CLOAKED),
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            return hr == 0 and cloaked.value != 0
+        except Exception:
+            return False
+
+    def _window_pid(self, hwnd: int) -> int:
+        if not self.user32 or not hwnd:
+            return 0
+        try:
+            pid = wintypes.DWORD(0)
+            self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            return int(pid.value)
+        except Exception:
+            return 0
+
     def get_active_window(self) -> Dict[str, object]:
         if not self.user32:
             return {"title": "", "hwnd": 0}
-        hwnd = self.user32.GetForegroundWindow()
+        hwnd = int(self.user32.GetForegroundWindow() or 0)
         if not hwnd:
             return {"title": "", "hwnd": 0}
         length = self.user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(length + 1)
         self.user32.GetWindowTextW(hwnd, buf, length + 1)
-        return {"title": buf.value.strip(), "hwnd": int(hwnd)}
+        title = buf.value.strip()
+        if not title:
+            ui_pid = os.environ.get("FLUX_UI_PID", "")
+            if ui_pid and str(self._window_pid(hwnd)) == ui_pid:
+                title = "FLUX HUD"
+        return {"title": title, "hwnd": hwnd}
 
     def list_windows(self, limit: int = 25) -> List[Dict[str, object]]:
         if not self.user32:
             return []
         windows: List[Dict[str, object]] = []
+        ui_pid = os.environ.get("FLUX_UI_PID", "")
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         def _enum_proc(hwnd, _lparam):
             if not self.user32.IsWindowVisible(hwnd):
+                return True
+            hwnd_i = int(hwnd)
+            if ui_pid and str(self._window_pid(hwnd_i)) == ui_pid:
+                return True
+            is_min = bool(self.user32.IsIconic(hwnd))
+            # Skip hidden/suspended UWP ghost windows (e.g. cloaked Settings/Calculator frames),
+            # while keeping genuine minimized user windows.
+            if not is_min and self._is_window_cloaked(hwnd_i):
                 return True
             length = self.user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
@@ -653,12 +715,110 @@ class WindowsController:
             buf = ctypes.create_unicode_buffer(length + 1)
             self.user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value.strip()
-            if title and title.lower() not in {"program manager", "flux"}:
-                windows.append({"title": title, "hwnd": int(hwnd)})
+            low = title.lower()
+            if title and low not in {"program manager", "flux"} and not low.startswith("flux —") and not low.startswith("flux -"):
+                windows.append({"title": title, "hwnd": hwnd_i, "minimized": is_min})
             return len(windows) < limit
 
         self.user32.EnumWindows(_enum_proc, 0)
         return windows
+
+    def _is_hwnd_foreground(self, hwnd: int, expected_title: str = "") -> bool:
+        """True if `hwnd` (or its owned UWP/child frame) is currently the Windows foreground window."""
+        active = self.get_active_window()
+        fg = int(active.get("hwnd") or 0)
+        if not fg:
+            return False
+        if fg == hwnd:
+            return True
+        if self.user32:
+            try:
+                owner = int(self.user32.GetAncestor(fg, GA_ROOTOWNER) or 0)
+                if owner == hwnd:
+                    return True
+            except Exception:
+                pass
+        if expected_title:
+            fg_title = str(active.get("title") or "").strip().lower()
+            if fg_title and fg_title == expected_title.strip().lower():
+                return True
+        return False
+
+    def _poll_until_foreground(self, hwnd: int, expected_title: str, timeout_s: float) -> bool:
+        import time as _time
+        deadline = _time.monotonic() + max(0.03, float(timeout_s))
+        while True:
+            if self._is_hwnd_foreground(hwnd, expected_title):
+                return True
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                return False
+            self.safety.sleep_interruptible(min(0.035, remaining))
+
+    def _force_focus_hwnd(self, hwnd: int, expected_title: str = "") -> bool:
+        """Reliably restore (if minimized) and foreground a window, even when FLUX HUD owns focus."""
+        if not self.user32:
+            return True
+        try:
+            is_min = bool(self.user32.IsIconic(hwnd))
+        except Exception:
+            is_min = False
+
+        # Only SW_RESTORE when minimized so already-maximized windows stay maximized.
+        try:
+            self.user32.ShowWindow(hwnd, SW_RESTORE if is_min else SW_SHOW)
+        except Exception:
+            pass
+        if is_min:
+            self.safety.sleep_interruptible(0.06)
+
+        # 1. Standard foreground request
+        try:
+            self.user32.AllowSetForegroundWindow(ASFW_ANY)
+        except Exception:
+            pass
+        try:
+            self.user32.BringWindowToTop(hwnd)
+            self.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        if self._poll_until_foreground(hwnd, expected_title, 0.14):
+            return True
+
+        # 2. Attach input queues between current thread, foreground window thread (e.g. FLUX HUD),
+        #    and target window thread so Windows lifts the foreground lock cleanly.
+        try:
+            kernel32 = ctypes.windll.kernel32
+            cur_tid = int(kernel32.GetCurrentThreadId())
+            fg_hwnd = int(self.user32.GetForegroundWindow() or 0)
+            fg_tid = int(self.user32.GetWindowThreadProcessId(fg_hwnd, None)) if fg_hwnd else 0
+            tgt_tid = int(self.user32.GetWindowThreadProcessId(hwnd, None))
+            attached_fg = bool(fg_tid and fg_tid != cur_tid and self.user32.AttachThreadInput(cur_tid, fg_tid, True))
+            attached_tgt = bool(tgt_tid and tgt_tid != cur_tid and self.user32.AttachThreadInput(cur_tid, tgt_tid, True))
+            try:
+                self.user32.ShowWindow(hwnd, SW_RESTORE if bool(self.user32.IsIconic(hwnd)) else SW_SHOW)
+                self.user32.BringWindowToTop(hwnd)
+                self.user32.SetForegroundWindow(hwnd)
+                try:
+                    self.user32.SetActiveWindow(hwnd)
+                except Exception:
+                    pass
+            finally:
+                if attached_tgt:
+                    self.user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                if attached_fg:
+                    self.user32.AttachThreadInput(cur_tid, fg_tid, False)
+        except Exception:
+            pass
+        if self._poll_until_foreground(hwnd, expected_title, 0.18):
+            return True
+
+        # 3. Native Windows Alt-Tab switcher API: reliably un-minimizes & activates UWP / Electron frames.
+        try:
+            self.user32.SwitchToThisWindow(hwnd, True)
+        except Exception:
+            pass
+        return self._poll_until_foreground(hwnd, expected_title, 0.28)
 
     def focus_window(self, query: str) -> str:
         self.safety.check()
@@ -669,17 +829,17 @@ class WindowsController:
         exact = [win for win in windows if str(win["title"]).lower() == needle]
         matches = exact or [win for win in windows if needle in str(win["title"]).lower()]
         if len(matches) > 1:
-            raise SafetyViolation("Multiple windows match; choose an exact, unambiguous window title.")
+            non_min = [w for w in matches if not w.get("minimized")]
+            if len(non_min) == 1:
+                matches = non_min
+            else:
+                raise SafetyViolation("Multiple windows match; choose an exact, unambiguous window title.")
         for win in matches:
             title = str(win["title"])
             if needle in title.lower():
                 hwnd = int(win["hwnd"])
-                if self.user32:
-                    self.user32.ShowWindow(hwnd, SW_RESTORE)
-                    self.user32.SetForegroundWindow(hwnd)
-                    self.safety.sleep_interruptible(0.1)
-                    if self.get_active_window().get("hwnd") != hwnd:
-                        raise RuntimeError("Windows did not focus the requested window; no follow-up input should be sent.")
+                if self.user32 and not self._force_focus_hwnd(hwnd, expected_title=title):
+                    raise RuntimeError("Windows did not focus the requested window; no follow-up input should be sent.")
                 return title
         raise RuntimeError(f"No visible window matching {query!r} was found.")
 
@@ -701,23 +861,58 @@ class WindowsController:
                     partial = lnk
         return partial
 
-    def _wait_for_launched_window(self, before_hwnds: set[int], before_fg: int, timeout_s: float = 2.0) -> None:
-        """Wait briefly until a newly launched app window appears or takes foreground focus.
+    def _find_existing_app_window(self, app_name: str) -> Optional[Dict[str, object]]:
+        """Find an already-open (including minimized) window matching `app_name`."""
+        if not self.user32:
+            return None
+        needle = app_name.strip().lower()
+        if not needle:
+            return None
+        windows = self.list_windows(limit=60)
+        exact = [w for w in windows if str(w["title"]).lower() == needle]
+        if len(exact) == 1:
+            return exact[0]
+        # Match whole word / app suffix (e.g. "notepad" in "Untitled - Notepad", "chrome" in "... - Google Chrome")
+        pat = re.compile(rf"\b{re.escape(needle)}\b", re.IGNORECASE)
+        matches = [w for w in windows if pat.search(str(w["title"]))]
+        if len(matches) == 1:
+            return matches[0]
+        return None
 
-        Prevents the vision model from seeing a still-loading desktop and calling open_app a second time.
-        """
+    def _wait_for_launched_window(
+        self,
+        before_hwnds: set[int],
+        before_fg: int,
+        app_name: str = "",
+        timeout_s: float = 2.5,
+    ) -> None:
+        """Wait briefly until a launched app window appears, and ensure it is restored & focused."""
         if not self.user32:
             return
         import time as _time
         deadline = _time.monotonic() + max(0.2, float(timeout_s))
+        found_hwnd = 0
+        found_title = ""
         while _time.monotonic() < deadline:
-            self.safety.sleep_interruptible(0.15)
-            cur_fg = int(self.get_active_window().get("hwnd") or 0)
+            self.safety.sleep_interruptible(0.12)
+            active = self.get_active_window()
+            cur_fg = int(active.get("hwnd") or 0)
             if cur_fg and cur_fg != before_fg:
                 return
-            cur_hwnds = {int(w["hwnd"]) for w in self.list_windows(limit=60)}
-            if cur_hwnds - before_hwnds:
-                return
+            wins = self.list_windows(limit=60)
+            new_wins = [w for w in wins if int(w["hwnd"]) not in before_hwnds]
+            if new_wins:
+                found_hwnd = int(new_wins[0]["hwnd"])
+                found_title = str(new_wins[0]["title"])
+                break
+            if app_name:
+                existing = self._find_existing_app_window(app_name)
+                if existing is not None:
+                    found_hwnd = int(existing["hwnd"])
+                    found_title = str(existing["title"])
+                    break
+        if found_hwnd:
+            self._force_focus_hwnd(found_hwnd, expected_title=found_title)
 
     def open_app(self, name: str) -> str:
         self.safety.check()
@@ -726,6 +921,15 @@ class WindowsController:
             raise SafetyViolation("Application name must be between 1 and 120 characters.")
         if any(ch in clean for ch in (";", "&", "|", "`", "$", "\n", "\r")):
             raise SafetyViolation("Application name contains disallowed shell characters.")
+
+        # If the app is already open (even minimized), restore and focus it instead of spawning a hidden duplicate.
+        existing = self._find_existing_app_window(clean)
+        if existing is not None:
+            hwnd = int(existing["hwnd"])
+            title = str(existing["title"])
+            was_min = bool(existing.get("minimized"))
+            if self._force_focus_hwnd(hwnd, expected_title=title):
+                return f"{title} (restored from minimized)" if was_min else title
 
         before_hwnds = {int(w["hwnd"]) for w in self.list_windows(limit=60)} if self.user32 else set()
         before_fg = int(self.get_active_window().get("hwnd") or 0) if self.user32 else 0
@@ -737,10 +941,10 @@ class WindowsController:
                 try:
                     if target.endswith(":"):
                         os.startfile(target)
-                        self._wait_for_launched_window(before_hwnds, before_fg)
+                        self._wait_for_launched_window(before_hwnds, before_fg, app_name=clean)
                         return clean
                     subprocess.Popen([target], close_fds=True)
-                    self._wait_for_launched_window(before_hwnds, before_fg)
+                    self._wait_for_launched_window(before_hwnds, before_fg, app_name=clean)
                     return clean
                 except OSError:
                     continue
@@ -749,13 +953,13 @@ class WindowsController:
         shortcut = self._find_start_menu_shortcut(clean)
         if shortcut is not None:
             os.startfile(str(shortcut))
-            self._wait_for_launched_window(before_hwnds, before_fg)
+            self._wait_for_launched_window(before_hwnds, before_fg, app_name=shortcut.stem)
             return shortcut.stem
 
         # 3. Try direct executable name (without shell=True)
         try:
             subprocess.Popen([clean], close_fds=True)
-            self._wait_for_launched_window(before_hwnds, before_fg)
+            self._wait_for_launched_window(before_hwnds, before_fg, app_name=clean)
             return clean
         except OSError as exc:
             raise RuntimeError(f"Could not launch app {clean!r}: {exc}") from exc

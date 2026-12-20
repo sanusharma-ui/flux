@@ -397,12 +397,33 @@ def _get_primary_screen_size(screen_size: Optional[Tuple[int, int]] = None) -> T
     return 1920, 1080
 
 
+def _intersect_rects(
+    a: Optional[Tuple[int, int, int, int]],
+    b: Optional[Tuple[int, int, int, int]],
+) -> Optional[Tuple[int, int, int, int]]:
+    """Intersect two pixel (left, top, right, bottom) rects. None means unbounded; if they don't overlap, keep `a`."""
+    if a is None:
+        return b
+    if b is None:
+        return a
+    l, t, r, btm = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    if r - l < 2 or btm - t < 2:
+        return a
+    return l, t, r, btm
+
+
 def _rect_to_norm_box(
     rect: Tuple[int, int, int, int],
     screen_w: int,
     screen_h: int,
+    clip: Optional[Tuple[int, int, int, int]] = None,
 ) -> Optional[Tuple[int, int, int, int]]:
-    """Convert pixel (left, top, right, bottom) to normalized (cx, cy, width, height) in 0..1000."""
+    """Convert pixel (left, top, right, bottom) to normalized (cx, cy, width, height) in 0..1000.
+
+    When `clip` (the owning window / web viewport rect) is given, only the visible part of the
+    element is used, so a link half-scrolled under a browser toolbar is targeted on its visible
+    portion (or dropped when almost nothing of it is visible).
+    """
     left, top, right, bottom = rect
     if right <= left or bottom <= top:
         return None
@@ -411,7 +432,12 @@ def _rect_to_norm_box(
     iy1 = max(0, top)
     ix2 = min(screen_w, right)
     iy2 = min(screen_h, bottom)
-    if ix2 - ix1 < 2 or iy2 - iy1 < 2:
+    min_side = 2
+    if clip is not None:
+        ix1, iy1 = max(ix1, clip[0]), max(iy1, clip[1])
+        ix2, iy2 = min(ix2, clip[2]), min(iy2, clip[3])
+        min_side = 4
+    if ix2 - ix1 < min_side or iy2 - iy1 < min_side:
         return None
     cx_px = (ix1 + ix2) * 0.5
     cy_px = (iy1 + iy2) * 0.5
@@ -836,6 +862,15 @@ class UIAutomationInspector:
         results: List[Dict[str, Any]] = []
         seen_keys: List[Tuple[str, str, int, int]] = []
 
+        # Visible bounds of the window itself; web/Electron Documents narrow this further to their viewport.
+        window_clip: Optional[Tuple[int, int, int, int]] = None
+        try:
+            wr = wintypes.RECT()
+            if _user32 is not None and _user32.GetWindowRect(hwnd, ctypes.byref(wr)) and wr.right > wr.left and wr.bottom > wr.top:
+                window_clip = (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
+        except Exception:
+            window_clip = None
+
         try:
             with _COMInitGuard():
                 p_uia, p_cache = _create_uia_and_cache()
@@ -844,8 +879,9 @@ class UIAutomationInspector:
 
                 p_walker = ctypes.c_void_p()
                 p_root = ctypes.c_void_p()
-                queue: deque[Tuple[ctypes.c_void_p, int, bool]] = deque()
-                content_queue: deque[Tuple[ctypes.c_void_p, int, bool]] = deque()
+                ClipRect = Optional[Tuple[int, int, int, int]]
+                queue: deque[Tuple[ctypes.c_void_p, int, bool, ClipRect]] = deque()
+                content_queue: deque[Tuple[ctypes.c_void_p, int, bool, ClipRect]] = deque()
                 try:
                     vt_uia = _vtable(p_uia)
                     # IUIAutomation::ControlViewWalker is slot 14
@@ -880,7 +916,7 @@ class UIAutomationInspector:
                     # Instagram/YouTube/WhatsApp buttons) get most of the time budget so they are
                     # not starved by browser chrome (tabs, bookmarks), while app chrome still gets
                     # a guaranteed share.
-                    queue.append((p_root, 0, False))
+                    queue.append((p_root, 0, False, window_clip))
                     p_root = ctypes.c_void_p()  # ownership transferred to queue
                     visited = 0
                     turn = 0
@@ -891,19 +927,22 @@ class UIAutomationInspector:
 
                         turn += 1
                         if content_queue and (not queue or turn % 4 != 0):
-                            elem_ptr, depth, in_doc = content_queue.popleft()
+                            elem_ptr, depth, in_doc, clip = content_queue.popleft()
                         else:
-                            elem_ptr, depth, in_doc = queue.popleft()
+                            elem_ptr, depth, in_doc, clip = queue.popleft()
                         visited += 1
                         try:
                             descend = True
                             child_in_doc = in_doc
+                            child_clip = clip
                             if depth > 0:
                                 name, ct_name, auto_id, rect, offscreen, enabled, focusable = _extract_element_fields(
                                     elem_ptr, cached=use_cache
                                 )
                                 if ct_name == "Document":
                                     child_in_doc = True
+                                    # Page content is only visible inside the document viewport.
+                                    child_clip = _intersect_rects(clip, rect)
                                 # Offscreen subtrees (scrolled-away lists, hidden panels) are skipped
                                 # entirely so the node budget is spent on what the user can see.
                                 if offscreen:
@@ -912,7 +951,7 @@ class UIAutomationInspector:
                                     ct_name in FOCUSABLE_EXTRA_TYPES and focusable
                                 )
                                 if is_candidate and enabled and not offscreen and rect is not None:
-                                    box = _rect_to_norm_box(rect, screen_w, screen_h)
+                                    box = _rect_to_norm_box(rect, screen_w, screen_h, clip=clip)
                                     if box is not None:
                                         nx, ny, nw, nh = box
                                         help_text, is_password = _extract_extra_fields(elem_ptr, cached=use_cache)
@@ -958,7 +997,7 @@ class UIAutomationInspector:
                                     if time.monotonic() >= deadline or (visited + len(queue) + len(content_queue)) >= self.max_nodes:
                                         _com_release(child)
                                         break
-                                    target_q.append((child, depth + 1, child_in_doc))
+                                    target_q.append((child, depth + 1, child_in_doc, child_clip))
                                     next_sib = ctypes.c_void_p()
                                     if use_cache:
                                         hr_c = get_next_sibling(p_walker, child, p_cache, ctypes.byref(next_sib))

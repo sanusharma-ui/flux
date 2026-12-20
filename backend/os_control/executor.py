@@ -5,7 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
-from backend.os_control.screen import ScreenCapture
+from backend.os_control.screen import ScreenCapture, _to_gray_small, region_diff
 from backend.os_control.ui_automation import UIAutomationInspector, score_element_match
 from backend.os_control.windows_input import WindowsController
 from backend.telemetry import trace
@@ -197,6 +197,22 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "take_screenshot",
+        "description": (
+            "Capture the primary display immediately and save it as a PNG in the user's Pictures\\Screenshots folder. "
+            "ALWAYS use this tool instead of pressing Win+PrintScreen or PrintScreen when the user asks to take a screenshot."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "Optional filename (e.g. 'my-shot.png'). Omit to auto-name with a timestamp.",
+                },
+            },
+        },
+    },
+    {
         "name": "clear_highlights",
         "description": "Clear all visual guidance highlight boxes from the screen overlay.",
         "parameters": {
@@ -276,12 +292,47 @@ GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
             "required": ["id", "text"],
         },
     },
+    {
+        "name": "scroll_until_visible",
+        "description": (
+            "Scroll a pane step by step until a UI element / text label matching `query` becomes visible "
+            "(e.g. a song title in a results list, a 'Save' button at the bottom of a settings page). "
+            "Stops automatically when the target appears or the end of the content is reached. "
+            "Set click=true to also click it when exactly one match is visible."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Visible label/text to look for."},
+                "target_window": {"type": "string", "description": "Title (or distinctive part) of the foreground window."},
+                "x": {"type": "number", "description": "Normalized X inside the scrollable content pane."},
+                "y": {"type": "number", "description": "Normalized Y inside the scrollable content pane."},
+                "direction": {"type": "string", "enum": ["down", "up"]},
+                "max_scrolls": {"type": "integer", "description": "Maximum scroll steps (1 to 15, default 8)."},
+                "click": {"type": "boolean", "description": "Click the element once found (default false)."},
+                "control_type": {"type": "string", "description": "Optional control type hint (e.g. 'Hyperlink', 'Button')."},
+            },
+            "required": ["query", "target_window", "x", "y"],
+        },
+    },
 ]
 
 _GROUNDING_MAX_AGE_S = 60.0
+# Scroll effect verification: wait for smooth-scroll animation, then compare a large box around the pointer.
+_SCROLL_SETTLE_S = 0.28
+_SCROLL_VERIFY_RADIUS = 220.0
+_SCROLL_MOVED_DIFF = 1.0
+_SCROLL_SEARCH_NOTCHES = 5
 _TEXT_INPUT_TYPES = frozenset({"Edit", "ComboBox", "Document"})
 _FOCUSED_ELEMENT_TOOLS = frozenset({"click", "double_click", "type_text", "press_key"})
-_NON_MUTATING_TOOLS = frozenset({"list_windows", "find_ui_elements", "wait", "highlight_screen", "clear_highlights"})
+_NON_MUTATING_TOOLS = frozenset({
+    "list_windows",
+    "find_ui_elements",
+    "wait",
+    "highlight_screen",
+    "clear_highlights",
+    "take_screenshot",
+})
 
 
 class OSExecutor:
@@ -551,6 +602,135 @@ class OSExecutor:
             except Exception:
                 pass
 
+    def _grab_gray(self) -> Optional[Any]:
+        """Small grayscale frame for before/after effect checks, or None when no screen is attached."""
+        if self._screen is None:
+            return None
+        try:
+            return _to_gray_small(self._screen._grab_pil())
+        except Exception:
+            return None
+
+    def _scroll_once(self, target_window: str, amount: int, nx: Any, ny: Any) -> Dict[str, Any]:
+        """Validate the target window/pane, send wheel input, and measure whether the content really moved.
+
+        Returns {"moved": notches, "verified": True/False/None, "diff": float|None}. ``verified`` is None
+        when no screen capture is available to check the effect.
+        """
+        target_window = str(target_window or "").strip()
+        active_title = str(self.controller.get_active_window().get("title", "")).strip()
+        if not target_window or not active_title:
+            raise SafetyViolation(
+                f"Scroll target_window must match the intended foreground window title (current foreground: {active_title!r}). "
+                "Use list_windows and focus_window, then inspect the content pane."
+            )
+        tw_l = target_window.casefold()
+        act_l = active_title.casefold()
+        # Allow exact match, substring match (e.g. "YouTube" in "(3) Song - YouTube - Google Chrome"),
+        # or all meaningful words matching so notification counts / Unicode dashes don't break scrolling.
+        tw_words = [w for w in tw_l.replace("-", " ").replace("|", " ").split() if len(w) >= 2]
+        matches_active = (
+            tw_l == act_l
+            or (len(tw_l) >= 3 and tw_l in act_l)
+            or (bool(tw_words) and all(w in act_l for w in tw_words))
+        )
+        if not matches_active:
+            raise SafetyViolation(
+                f"Scroll target_window {target_window!r} does not match the foreground window {active_title!r}. "
+                f"Call focus_window({target_window!r}) first or pass target_window={active_title!r}."
+            )
+        if nx is None or ny is None or int(amount) == 0:
+            raise SafetyViolation("Choose x,y inside the scrollable pane and a nonzero amount; no scroll input sent.")
+        trace("OS", "scroll_attempt", "Sending wheel input to target pane",
+              meta={"x": nx, "y": ny, "amount": amount, "active_window": active_title})
+        self._notify_point(nx, ny, "scroll")
+
+        before = self._grab_gray()
+        moved = self.controller.scroll(int(amount), nx=nx, ny=ny)
+        if before is None:
+            return {"moved": moved, "verified": None, "diff": None}
+        # Let smooth-scrolling animations (Chrome, Edge, WinUI) finish before comparing frames.
+        self.safety.sleep_interruptible(_SCROLL_SETTLE_S)
+        diff = region_diff(before, self._grab_gray(), float(nx), float(ny), radius=_SCROLL_VERIFY_RADIUS)
+        if diff is None:
+            return {"moved": moved, "verified": None, "diff": None}
+        return {"moved": moved, "verified": diff >= _SCROLL_MOVED_DIFF, "diff": diff}
+
+    def _find_visible_match(self, query: str, control_type: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Return (unambiguous_match, visible_candidates) for a label in the active window (UIA, then OCR)."""
+        min_score = float(getattr(self.ui_inspector, "RESOLVE_MIN_SCORE", 55.0))
+        candidates = [
+            e for e in self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=6)
+            if score_element_match(e, query, control_type=control_type) >= min_score
+        ]
+        match = self.ui_inspector.resolve_element(query=query, control_type=control_type) if candidates else None
+        if not candidates and not control_type:
+            ocr_match = self._resolve_via_ocr(query)
+            if ocr_match is not None:
+                return ocr_match, [ocr_match]
+        return match, candidates
+
+    def _scroll_until_visible(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        query = str(params.get("query", "") or "").strip()
+        if not query:
+            raise SafetyViolation("scroll_until_visible 'query' cannot be empty.")
+        control_type = str(params.get("control_type", "") or "").strip()
+        direction = str(params.get("direction", "down") or "down").strip().lower()
+        if direction not in {"down", "up"}:
+            raise SafetyViolation("direction must be 'down' or 'up'.")
+        raw_max = params.get("max_scrolls", 8)
+        max_scrolls = max(1, min(15, int(8 if raw_max is None else raw_max)))
+        notches = -_SCROLL_SEARCH_NOTCHES if direction == "down" else _SCROLL_SEARCH_NOTCHES
+        want_click = bool(params.get("click", False))
+        nx, ny = params.get("x"), params.get("y")
+        target_window = str(params.get("target_window", "") or "")
+
+        scrolls = 0
+        scroll_hwnd = self.controller.get_active_window().get("hwnd")
+        boundary = False
+        match, candidates = self._find_visible_match(query, control_type)
+        while not candidates and scrolls < max_scrolls:
+            info = self._scroll_once(target_window, notches, nx, ny)
+            scrolls += 1
+            if info["verified"] is None:
+                self.safety.sleep_interruptible(_SCROLL_SETTLE_S)
+            match, candidates = self._find_visible_match(query, control_type)
+            if not candidates and info["verified"] is False:
+                boundary = True
+                break
+
+        active = self.controller.get_active_window().get("title", "")
+        if not candidates:
+            why = "reached the end of the scrollable content" if boundary else f"after {scrolls} scrolls"
+            return {
+                "ok": False,
+                "action": "scroll_until_visible",
+                "error": f"{query!r} not found {why}. Check spelling, try direction='up', or search for it instead.",
+                "scrolls": scrolls,
+                "active_window": active,
+            }
+
+        if want_click and match is not None:
+            mx, my = match["x"], match["y"]
+            self._notify_point(mx, my, "scroll_until_visible")
+            self.controller.click(
+                mx, my, button="left", clicks=1,
+                before_press=self._named_guard(query, match, scroll_hwnd),
+            )
+            detail = (f"Scrolled {scrolls}x {direction}, found and clicked {match['name']!r} "
+                      f"({match['control_type']}) at ({mx}, {my})")
+            return {"ok": True, "action": "scroll_until_visible", "detail": detail, "found": True,
+                    "clicked": True, "x": mx, "y": my, "scrolls": scrolls, "active_window": active}
+
+        preview = "; ".join(f"{c['name']!r} @ ({c['x']}, {c['y']})" for c in candidates[:4])
+        detail = f"Scrolled {scrolls}x {direction}; {query!r} is now visible: {preview}"
+        if want_click:
+            detail += " — multiple similar matches, pick the right one with click_id on the next screenshot"
+        first = match or candidates[0]
+        return {"ok": True, "action": "scroll_until_visible", "detail": detail, "found": True, "clicked": False,
+                "x": first["x"], "y": first["y"], "scrolls": scrolls, "candidates": candidates[:4],
+                "active_window": active}
+
     def execute(self, tool_name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Validate and execute one OS tool call. Raises AbortRequested if halted."""
         params = args if isinstance(args, dict) else {}
@@ -592,38 +772,24 @@ class OSExecutor:
                 detail = f"Dragged from {start} to {end}"
 
             elif name == "scroll":
-                target_window = str(params.get("target_window", "")).strip()
-                active_title = str(self.controller.get_active_window().get("title", "")).strip()
-                if not target_window or not active_title:
-                    raise SafetyViolation(
-                        f"Scroll target_window must match the intended foreground window title (current foreground: {active_title!r}). "
-                        "Use list_windows and focus_window, then inspect the content pane."
-                    )
-                tw_l = target_window.casefold()
-                act_l = active_title.casefold()
-                # Allow exact match, substring match (e.g. "YouTube" in "(3) Song - YouTube - Google Chrome"),
-                # or all meaningful words matching so notification counts / Unicode dashes don't break scrolling.
-                tw_words = [w for w in tw_l.replace("-", " ").replace("|", " ").split() if len(w) >= 2]
-                matches_active = (
-                    tw_l == act_l
-                    or (len(tw_l) >= 3 and tw_l in act_l)
-                    or (bool(tw_words) and all(w in act_l for w in tw_words))
+                info = self._scroll_once(
+                    str(params.get("target_window", "")),
+                    int(params["amount"]),
+                    params.get("x"),
+                    params.get("y"),
                 )
-                if not matches_active:
-                    raise SafetyViolation(
-                        f"Scroll target_window {target_window!r} does not match the foreground window {active_title!r}. "
-                        f"Call focus_window({target_window!r}) first or pass target_window={active_title!r}."
+                moved = int(info["moved"])
+                direction = "up" if moved > 0 else "down"
+                scroll_verified: Optional[bool] = info["verified"]
+                if scroll_verified is True:
+                    detail = f"Scrolled {direction} {abs(moved)} notches; content moved (diff={info['diff']:.1f})"
+                elif scroll_verified is False:
+                    detail = (
+                        f"Wheel input sent {direction} ({abs(moved)} notches) but NO content movement detected — "
+                        "the pane may already be at its scroll boundary, or the pointer is not over the scrollable pane"
                     )
-                amount = int(params["amount"])
-                nx = params.get("x")
-                ny = params.get("y")
-                if nx is None or ny is None or amount == 0:
-                    raise SafetyViolation("Choose x,y inside the scrollable pane and a nonzero amount; no scroll input sent.")
-                trace("OS", "scroll_attempt", "Sending wheel input to target pane", meta={"x": nx, "y": ny, "amount": amount, "active_window": active_title})
-                if nx is not None and ny is not None:
-                    self._notify_point(nx, ny, name)
-                moved = self.controller.scroll(amount, nx=nx, ny=ny)
-                detail = f"Wheel input sent {'up' if moved > 0 else 'down'} ({abs(moved)} notches); content movement not yet verified"
+                else:
+                    detail = f"Wheel input sent {direction} ({abs(moved)} notches); content movement not yet verified"
 
             elif name == "type_text":
                 text = str(params["text"])
@@ -680,14 +846,18 @@ class OSExecutor:
             elif name == "list_windows":
                 windows = self.controller.list_windows()
                 titles = [str(w["title"]) for w in windows]
+                minimized = [str(w["title"]) for w in windows if w.get("minimized")]
                 self.safety.log_action(name, f"{len(titles)} windows", ok=True)
-                trace("OS", name, f"Listed {len(titles)} windows", level="ok", meta={"tool": name, "count": len(titles)})
-                return {
+                trace("OS", name, f"Listed {len(titles)} windows", level="ok", meta={"tool": name, "count": len(titles), "minimized": len(minimized)})
+                res_lw: Dict[str, Any] = {
                     "ok": True,
                     "action": name,
                     "windows": titles,
                     "active_window": self.controller.get_active_window().get("title", ""),
                 }
+                if minimized:
+                    res_lw["minimized_windows"] = minimized
+                return res_lw
 
             elif name == "wait":
                 waited = self.controller.wait(float(params.get("seconds", 1.0)))
@@ -889,6 +1059,45 @@ class OSExecutor:
                     result_ok["focused_element"] = fe
                 return result_ok
 
+            elif name == "scroll_until_visible":
+                res = self._scroll_until_visible(params)
+                msg = res.get("detail") or res.get("error", "")
+                self.safety.log_action(name, msg, ok=bool(res.get("ok")))
+                trace("OS", name, msg, level="ok" if res.get("ok") else "warn",
+                      meta={"tool": name, "scrolls": res.get("scrolls", 0), "query": params.get("query")})
+                return res
+
+            elif name == "take_screenshot":
+                screen_cap = self._screen or ScreenCapture()
+                self._screen = screen_cap
+                raw_filename = params.get("filename")
+                filename = str(raw_filename).strip() if raw_filename else None
+                saved = screen_cap.save_screenshot(filename=filename)
+                detail = f"Saved screenshot to {saved['path']} ({saved['width']}x{saved['height']})"
+                self.safety.log_action(name, detail, ok=True)
+                trace(
+                    "OS",
+                    name,
+                    detail,
+                    level="ok",
+                    meta={
+                        "tool": name,
+                        "path": saved["path"],
+                        "width": saved["width"],
+                        "height": saved["height"],
+                    },
+                )
+                return {
+                    "ok": True,
+                    "action": name,
+                    "detail": detail,
+                    "path": saved["path"],
+                    "filename": saved["filename"],
+                    "width": saved["width"],
+                    "height": saved["height"],
+                    "active_window": self.controller.get_active_window().get("title", ""),
+                }
+
             else:
                 raise SafetyViolation(f"Unknown OS tool: {tool_name!r}")
 
@@ -905,8 +1114,11 @@ class OSExecutor:
                 if fe is not None:
                     result["focused_element"] = fe
             if name == "scroll":
-                result["effect_verified"] = False
-                result["verification_required"] = "Confirm content moved in the intended pane before claiming success. If unchanged, inspect target or scroll boundary."
+                result["effect_verified"] = scroll_verified is True
+                if scroll_verified is None:
+                    result["verification_required"] = "Confirm content moved in the intended pane before claiming success. If unchanged, inspect target or scroll boundary."
+                elif scroll_verified is False:
+                    result["verification_required"] = "Content did not move: try a different point inside the scrollable pane, focus the pane, or accept that the boundary was reached."
             return result
 
         except AbortRequested as exc:

@@ -438,6 +438,81 @@ class NvidiaVisionAndFailoverTests(unittest.TestCase):
         self.assertEqual(reply, "NVIDIA se kaam ho gaya!")
         self.assertTrue(any("switching to NVIDIA NIM" in s for s in steps))
 
+    def test_desktop_screenshot_fast_path_handles_typo_without_llm(self):
+        import tempfile
+        from pathlib import Path
+        from backend.services.agent import is_desktop_screenshot_request
+
+        for phrase in (
+            "take screenshort",
+            "take screenshot",
+            "please take a screenshot",
+            "ek screenshot le lo",
+            "screenshot",
+            "ss le lo",
+        ):
+            self.assertTrue(is_desktop_screenshot_request(phrase), phrase)
+        self.assertFalse(is_desktop_screenshot_request("open youtube and take a screenshot"))
+        self.assertFalse(is_desktop_screenshot_request("what is a screenshot?"))
+
+        safety = SafetyGuard(mouse_takeover_enabled=False)
+        ctrl = _mock_controller(safety)
+        screen = _fake_screen()
+        with tempfile.TemporaryDirectory() as tmp:
+            orig_save = screen.save_screenshot
+            screen.save_screenshot = lambda filename=None, directory=None: orig_save(  # type: ignore[method-assign]
+                filename=filename,
+                directory=tmp,
+            )
+            executor = OSExecutor(controller=ctrl, safety=safety, screen=screen)
+            groq = MagicMock(spec=GroqService)
+            groq.api_key = ""
+            vision = MagicMock(spec=GeminiVisionAgent)
+            vision.api_key = ""
+            nv_vision = MagicMock(spec=NvidiaVisionAgent)
+            nv_vision.api_key = ""
+            nv_chat = MagicMock(spec=NvidiaChatService)
+            nv_chat.api_key = ""
+
+            flux = FluxAgent(
+                groq=groq,
+                safety=safety,
+                screen=screen,
+                os_executor=executor,
+                vision=vision,
+                nvidia_vision=nv_vision,
+                nvidia_chat=nv_chat,
+            )
+            reply = flux.handle("take screenshort")
+            self.assertIn("Screenshot saved to", reply)
+            self.assertIn("1920x1080", reply)
+            saved_files = list(Path(tmp).glob("*.png"))
+            self.assertEqual(len(saved_files), 1)
+            vision.run.assert_not_called()
+            nv_vision.run.assert_not_called()
+
+    def test_gemini_extract_calls_and_text_ignores_thought_parts_without_accessing_text_prop(self):
+        class StrictResponse:
+            function_calls = [SimpleNamespace(name="take_screenshot", args={})]
+            candidates = [
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[
+                            SimpleNamespace(thought=True, text="internal reasoning"),
+                            SimpleNamespace(thought=False, text="Done!"),
+                        ]
+                    )
+                )
+            ]
+
+            @property
+            def text(self):
+                raise AssertionError("response.text should not be accessed when candidates are present")
+
+        calls, text = GeminiVisionAgent._extract_calls_and_text(StrictResponse())
+        self.assertEqual(calls, [("take_screenshot", {})])
+        self.assertEqual(text, "Done!")
+
 
 if __name__ == "__main__":
     unittest.main()

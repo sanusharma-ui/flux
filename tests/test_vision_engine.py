@@ -19,6 +19,19 @@ class PlaybooksAndMemoryTests(unittest.TestCase):
         self.assertIn("Profile", hints)
         self.assertIn("https://www.instagram.com/", hints)
 
+    def test_music_playbooks_match_youtube_spotify_and_generic_song_requests(self):
+        yt_hints = format_playbook_hints("bhai Kesariya song play karo")
+        self.assertIn("YouTube", yt_hints)
+        self.assertIn("results?search_query=", yt_hints)
+
+        sp_hints = format_playbook_hints("spotify pe Kesariya song chalao")
+        self.assertIn("Spotify", sp_hints)
+        self.assertNotIn("App Guide — YouTube", sp_hints)
+
+        ytm_hints = format_playbook_hints("youtube music pe Arijit Singh lagao")
+        self.assertIn("YouTube Music", ytm_hints)
+        self.assertIn("music.youtube.com/search?q=", ytm_hints)
+
     def test_episodic_memory_records_scrubs_and_retrieves(self):
         with tempfile.TemporaryDirectory() as tmp:
             mem = EpisodicMemory(db_path=Path(tmp) / "mem.sqlite3")

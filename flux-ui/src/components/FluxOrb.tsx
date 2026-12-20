@@ -1,5 +1,5 @@
 import type React from "react";
-import { useRef } from "react";
+import { useId, useRef } from "react";
 import type { FluxStatus } from "../shared/types";
 
 interface FluxOrbProps {
@@ -11,9 +11,9 @@ interface FluxOrbProps {
 
 const TOOLTIP_BY_STATUS: Record<FluxStatus, string> = {
   connecting: "FLUX — Connecting (click to open, drag to move)",
-  idle: "FLUX — Idle (click to open, drag to move)",
+  idle: "FLUX — Ready (click to open, drag to move)",
   listening: "FLUX — Listening (click to open)",
-  thinking: "FLUX — Working (click to open)",
+  thinking: "FLUX — Thinking (click to open)",
   working: "FLUX — Working (click to open)",
   paused: "FLUX — Paused (click to open)",
   error: "FLUX — Attention needed (click to open)",
@@ -21,6 +21,7 @@ const TOOLTIP_BY_STATUS: Record<FluxStatus, string> = {
 };
 
 export function FluxOrb({ status, liveActive = false, onExpand, onMoveBy }: FluxOrbProps) {
+  const gradId = useId();
   const dragState = useRef<{
     active: boolean;
     moved: boolean;
@@ -101,32 +102,72 @@ export function FluxOrb({ status, liveActive = false, onExpand, onMoveBy }: Flux
             ? "error"
             : "idle";
 
+  const label = liveActive ? "FLUX — Live Mode Active (click to open)" : TOOLTIP_BY_STATUS[status];
+
   return (
     <button
       type="button"
-      className={`orb-panel orb-panel--${orbState}`}
-      aria-label={liveActive ? "FLUX — Live Mode Active (click to open)" : TOOLTIP_BY_STATUS[status]}
+      className={`orb-panel orb-panel--${orbState} ${liveActive ? "orb-panel--live" : ""}`}
+      title={label}
+      aria-label={label}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onKeyDown={handleKeyDown}
     >
-      <svg className="orb-svg" viewBox="0 0 40 40" width="38" height="38" aria-hidden="true">
-        <circle cx="20" cy="20" r="16.5" className="orb-track" />
+      <span className="orb-aura-halo" aria-hidden="true" />
+      <span className="orb-pulse-wave" aria-hidden="true" />
+      <svg className="orb-svg" viewBox="0 0 44 44" width="42" height="42" aria-hidden="true">
+        <defs>
+          <radialGradient id={gradId} cx="50%" cy="45%" r="55%">
+            <stop offset="0%" stopColor="var(--orb-accent)" stopOpacity="0.45" />
+            <stop offset="65%" stopColor="var(--orb-accent)" stopOpacity="0.12" />
+            <stop offset="100%" stopColor="var(--orb-accent)" stopOpacity="0" />
+          </radialGradient>
+        </defs>
+
+        {/* Ambient core glow */}
+        <circle cx="22" cy="22" r="15" fill={`url(#${gradId})`} className="orb-core-glow" />
+
+        {/* Subtle outer orbital track */}
+        <circle cx="22" cy="22" r="18" className="orb-track" />
+
+        {/* Primary rotating energy arc */}
         <circle
-          cx="20"
-          cy="20"
-          r="16.5"
+          cx="22"
+          cy="22"
+          r="18"
           className="orb-ring"
-          strokeDasharray="28 76"
+          strokeDasharray="30 84"
           strokeLinecap="round"
         />
+
+        {/* Secondary counter-rotating micro arc */}
+        <circle
+          cx="22"
+          cy="22"
+          r="13.5"
+          className="orb-ring-inner"
+          strokeDasharray="16 69"
+          strokeLinecap="round"
+        />
+
+        {/* Central FLUX diamond glyph */}
         <path
           className="orb-glyph"
-          d="M20 11.5L26.2 20L20 28.5L13.8 20Z"
+          d="M22 12.2L28.8 22L22 31.8L15.2 22Z"
         />
-        <circle cx="20" cy="20" r="2.6" className="orb-center" />
+
+        {/* Inner specular facet */}
+        <path
+          className="orb-glyph-facet"
+          d="M22 15.6L26 22L22 28.4L18 22Z"
+        />
+
+        {/* Living core nucleus */}
+        <circle cx="22" cy="22" r="2.6" className="orb-center" />
       </svg>
+      {liveActive && <span className="orb-live-pip" aria-hidden="true" />}
     </button>
   );
 }
