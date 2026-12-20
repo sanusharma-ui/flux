@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
-from backend.os_control.screen import ScreenCapture, _to_gray_small, region_diff
+from backend.os_control.screen import ScreenCapture, vertical_motion, _to_gray_small, region_diff
 from backend.os_control.ui_automation import UIAutomationInspector, score_element_match
 from backend.os_control.windows_input import WindowsController
 from backend.telemetry import trace
@@ -158,6 +158,12 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             },
             "required": ["query"],
         },
+    },
+    {
+        "name": "maximize_window",
+        "description": "Maximize the foreground main window if content is cramped. Inspect the fresh layout before clicking.",
+        "parameters": {"type": "object", "properties": {"title": {"type": "string",
+                       "description": "Exact foreground title from list_windows."}}, "required": ["title"]},
     },
     {
         "name": "list_windows",
@@ -584,6 +590,7 @@ class OSExecutor:
         active_title = str(active.get("title", "") or "")
 
         nx, ny = float(el.x), float(el.y)
+        self.controller.clear_hud(nx, ny)
         # 1) Exact hit-test: is the intended element really the topmost thing at that pixel?
         hit_fn = getattr(self.ui_inspector, "elements_at_point", None)
         chain = hit_fn(nx, ny) if callable(hit_fn) else []
@@ -649,6 +656,7 @@ class OSExecutor:
             return None
 
     def _notify_point(self, nx: float, ny: float, tool: str) -> None:
+        self.controller.clear_hud(nx, ny)
         if self.on_action_point:
             try:
                 self.on_action_point(float(nx), float(ny), tool)
@@ -664,14 +672,13 @@ class OSExecutor:
         except Exception:
             return None
 
-    def _scroll_once(self, target_window: str, amount: int, nx: Any, ny: Any) -> Dict[str, Any]:
-        """Validate the target window/pane, send wheel input, and measure whether the content really moved.
-
-        Returns {"moved": notches, "verified": True/False/None, "diff": float|None}. ``verified`` is None
-        when no screen capture is available to check the effect.
-        """
+    def _scroll_target(self, target_window: str) -> Dict[str, Any]:
         target_window = str(target_window or "").strip()
-        active_title = str(self.controller.get_active_window().get("title", "")).strip()
+        self.controller.recover_scroll_focus(target_window)
+        active = self.controller.get_active_window()
+        active_title = str(active.get("title", "")).strip()
+        if active_title.casefold() == "flux hud":
+            raise SafetyViolation("FLUX has focus. Focus the intended application before scrolling.")
         if not target_window or not active_title:
             raise SafetyViolation(
                 f"Scroll target_window must match the intended foreground window title (current foreground: {active_title!r}). "
@@ -692,6 +699,11 @@ class OSExecutor:
                 f"Scroll target_window {target_window!r} does not match the foreground window {active_title!r}. "
                 f"Call focus_window({target_window!r}) first or pass target_window={active_title!r}."
             )
+        return active
+
+    def _scroll_once(self, target_window: str, amount: int, nx: Any, ny: Any) -> Dict[str, Any]:
+        active = self._scroll_target(target_window)
+        active_title = active.get("title", "")
         if nx is None or ny is None or int(amount) == 0:
             raise SafetyViolation("Choose x,y inside the scrollable pane and a nonzero amount; no scroll input sent.")
         trace("OS", "scroll_attempt", "Sending wheel input to target pane",
@@ -699,15 +711,36 @@ class OSExecutor:
         self._notify_point(nx, ny, "scroll")
 
         before = self._grab_gray()
-        moved = self.controller.scroll(int(amount), nx=nx, ny=ny)
+        if active.get("hwnd") != self.controller.get_active_window().get("hwnd"):
+            raise SafetyViolation("Window changed before scrolling. Re-observe the target pane.")
         if before is None:
+            moved = self.controller.scroll(int(amount), nx=nx, ny=ny)
             return {"moved": moved, "verified": None, "diff": None}
+
+        # Fast wheel settings can move an entire viewport in two notches.
+        # Keep an intermediate sample while there is still overlapping content.
+        intermediate = None
+
+        def sample_first():
+            nonlocal intermediate
+            self.safety.sleep_interruptible(_SCROLL_SETTLE_S)
+            intermediate = self._grab_gray()
+
+        moved = self.controller.scroll(int(amount), nx=nx, ny=ny, after_first=sample_first)
         # Let smooth-scrolling animations (Chrome, Edge, WinUI) finish before comparing frames.
         self.safety.sleep_interruptible(_SCROLL_SETTLE_S)
-        diff = region_diff(before, self._grab_gray(), float(nx), float(ny), radius=_SCROLL_VERIFY_RADIUS)
+        after = self._grab_gray()
+        diff = region_diff(before, after, float(nx), float(ny), radius=_SCROLL_VERIFY_RADIUS)
         if diff is None:
             return {"moved": moved, "verified": None, "diff": None}
-        return {"moved": moved, "verified": diff >= _SCROLL_MOVED_DIFF, "diff": diff}
+        # A playing video, hover highlight or animation is not proof of scrolling.
+        if self.controller.get_active_window().get("hwnd") != active.get("hwnd"):
+            return {"moved": moved, "verified": None, "diff": diff}
+        shifted = any(vertical_motion(before, sample, float(nx), float(ny), moved)
+                      for sample in (after, intermediate)
+                      if sample is not None and sample.shape == before.shape)
+        verified = True if shifted else False if diff < _SCROLL_MOVED_DIFF else None
+        return {"moved": moved, "verified": verified, "diff": diff}
 
     def _find_visible_match(self, query: str, control_type: str) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
         """Return (unambiguous_match, visible_candidates) for a label in the active window (UIA, then OCR)."""
@@ -739,7 +772,7 @@ class OSExecutor:
         target_window = str(params.get("target_window", "") or "")
 
         scrolls = 0
-        scroll_hwnd = self.controller.get_active_window().get("hwnd")
+        scroll_hwnd = self._scroll_target(target_window).get("hwnd")
         boundary = False
         match, candidates = self._find_visible_match(query, control_type)
         while not candidates and scrolls < max_scrolls:
@@ -896,6 +929,10 @@ class OSExecutor:
                 focused = self.controller.focus_window(str(params["query"]))
                 detail = f"Focused window: {focused}"
 
+            elif name == "maximize_window":
+                changed = self.controller.maximize_window(str(params["title"]).strip())
+                detail = "Maximized foreground window" if changed else "Already maximized"
+
             elif name == "list_windows":
                 windows = self.controller.list_windows()
                 titles = [str(w["title"]) for w in windows]
@@ -906,6 +943,7 @@ class OSExecutor:
                     "ok": True,
                     "action": name,
                     "windows": titles,
+                    "window_states": [{k: v for k, v in w.items() if k != "hwnd"} for w in windows],
                     "active_window": self.controller.get_active_window().get("title", ""),
                 }
                 if minimized:
@@ -1170,12 +1208,28 @@ class OSExecutor:
                 "detail": detail,
                 "active_window": self.controller.get_active_window().get("title", ""),
             }
+            if name in {"open_app", "focus_window", "maximize_window"}:
+                active = self.controller.get_active_window()
+                title = str(active.get("title", ""))
+                hwnd = int(active.get("hwnd") or 0)
+                layout = self.controller.window_layout(hwnd)
+                if isinstance(layout, dict):
+                    expected = launched if name == "open_app" else focused if name == "focus_window" else ""
+                    expected = expected.removesuffix(" (restored from minimized)")
+                    if (expected and expected.casefold() == title.casefold()
+                            and layout.get("compact") and layout.get("can_maximize")):
+                        result["auto_maximized"] = self.controller.maximize_window(title, compact_only=True)
+                        layout = self.controller.window_layout(hwnd)
+                    result["window_layout"] = layout
+                    trace("OS", "window_layout", "Checked target window after action", meta=layout)
             if name in _FOCUSED_ELEMENT_TOOLS:
                 fe = self._safe_focused_element(timeout_s=0.12)
                 if fe is not None:
                     result["focused_element"] = fe
             if name == "scroll":
                 result["effect_verified"] = scroll_verified is True
+                result["wheel_notches"] = moved
+                result["pane_diff"] = info["diff"]
                 if scroll_verified is None:
                     result["verification_required"] = "Confirm content moved in the intended pane before claiming success. If unchanged, inspect target or scroll boundary."
                 elif scroll_verified is False:

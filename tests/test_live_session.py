@@ -278,9 +278,10 @@ class GeminiLiveSessionTests(unittest.TestCase):
 
         decls = cfg.tools[0].function_declarations
         self.assertEqual(len(decls), len(TOOL_DECLARATIONS))
-        self.assertEqual(len(decls), 19)
+        self.assertEqual(len(decls), 20)
         decl_names = {d.name for d in decls}
         self.assertIn("find_ui_elements", decl_names)
+        self.assertIn("maximize_window", decl_names)
         self.assertIn("click_element", decl_names)
         self.assertIn("take_screenshot", decl_names)
         for decl in decls:

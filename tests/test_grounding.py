@@ -405,17 +405,19 @@ class GroundedExecutorTests(unittest.TestCase):
 
         frame_state = {"val": 20, "scrolls": 0, "move_screen": True}
 
-        def fake_scroll(amount, nx=None, ny=None):
+        def fake_scroll(amount, nx=None, ny=None, *, after_first=None):
             frame_state["scrolls"] += 1
             if frame_state["move_screen"]:
                 frame_state["val"] = (frame_state["val"] + 60) % 240
             return amount
 
         ctrl.scroll.side_effect = fake_scroll
-        screen = ScreenCapture(
-            max_edge=640,
-            grabber=lambda: Image.new("RGB", (1000, 1000), (frame_state["val"], frame_state["val"], frame_state["val"])),
-        )
+        # Move real texture rather than changing the brightness of a blank page.
+        texture = Image.effect_noise((480, 560), 60).convert("RGB")
+        def grab():
+            y = frame_state["val"]
+            return texture.crop((0, y, 480, y + 270))
+        screen = ScreenCapture(max_edge=640, grabber=grab)
 
         # Target appears on the 2nd scroll
         def dynamic_elements(_t):

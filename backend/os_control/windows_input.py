@@ -338,6 +338,52 @@ class WindowsController:
             result["rect_norm"] = rect_norm
         return result
 
+    def _hud_handle(self) -> int:
+        handle = os.environ.get("FLUX_HUD_HWND", "")
+        pid = os.environ.get("FLUX_UI_PID", "")
+        if not self.user32 or not handle.isdecimal() or not pid.isdecimal():
+            return 0
+        hwnd = int(handle)
+        return hwnd if hwnd and self._window_pid(hwnd) == int(pid) else 0
+
+    def clear_hud(self, nx: float, ny: float) -> bool:
+        """Move only our own HUD, never click through or change the foreground."""
+        hwnd = self._hud_handle()
+        if not hwnd or not self.user32.IsWindowVisible(hwnd):
+            return False
+        x = self.safety.validate_norm_coord(nx, "x")
+        y = self.safety.validate_norm_coord(ny, "y")
+        px, py = norm_to_pixel(x, y, *self.get_screen_size())
+        rect, work = wintypes.RECT(), wintypes.RECT()
+        if not self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        if not (rect.left <= px < rect.right and rect.top <= py < rect.bottom):
+            return False
+        if not self.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0):  # SPI_GETWORKAREA
+            return False
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        if width >= work.right - work.left or height >= work.bottom - work.top:
+            return False
+        left = work.left if px >= (work.left + work.right) / 2 else work.right - width
+        top = work.top if py >= (work.top + work.bottom) / 2 else work.bottom - height
+        self.safety.check()
+        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        if not self.user32.SetWindowPos(hwnd, 0, left, top, 0, 0, 0x15):
+            return False
+        self.safety.sleep_interruptible(0.08)
+        trace("OS", "hud_relocated", "Moved FLUX away from target",
+              meta={"x": nx, "y": ny, "left": left, "top": top})
+        return True
+
+    def recover_scroll_focus(self, title: str) -> None:
+        """Only reclaim focus from our HUD for a unique exact window title."""
+        hwnd = self._hud_handle()
+        if hwnd and title and self.user32.GetForegroundWindow() == hwnd:
+            matches = [w for w in self.list_windows(limit=60)
+                       if w["title"].casefold() == title.casefold() and not w["minimized"]]
+            if len(matches) == 1 and self.user32.GetForegroundWindow() == hwnd:
+                self._force_focus_hwnd(int(matches[0]["hwnd"]), title)
+
     def validate_pointer_target(self, nx: float, ny: float) -> None:
         nx = self.safety.validate_norm_coord(nx, "x")
         ny = self.safety.validate_norm_coord(ny, "y")
@@ -536,12 +582,16 @@ class WindowsController:
             ])
         return (x1, y1), (x2, y2)
 
-    def scroll(self, amount: int, nx: Optional[float] = None, ny: Optional[float] = None) -> int:
+    def scroll(
+        self, amount: int, nx: Optional[float] = None, ny: Optional[float] = None,
+        *, after_first: Optional[Callable[[], None]] = None,
+    ) -> int:
         if nx is None or ny is None:
             raise SafetyViolation("Scroll requires x and y inside the intended scrollable content area.")
         if int(amount) == 0:
             raise SafetyViolation("Scroll amount must be nonzero.")
         self.validate_pointer_target(nx, ny)
+        scroll_hwnd = self.get_active_window().get("hwnd")
         if nx is not None and ny is not None:
             px, py = self.move(nx, ny)
             self.safety.sleep_interruptible(0.08)
@@ -553,13 +603,17 @@ class WindowsController:
         for index in range(abs(clamped)):
             self.safety.check()
             self._verify_cursor_at(px, py)
+            if self.get_active_window().get("hwnd") != scroll_hwnd:
+                raise SafetyViolation("Foreground changed during scroll; stopped wheel input.")
             self.validate_pointer_target(nx, ny)
             inp = INPUT(
                 type=INPUT_MOUSE,
                 mi=MOUSEINPUT(dx=0, dy=0, mouseData=ctypes.c_uint32(delta).value, dwFlags=MOUSEEVENTF_WHEEL, time=0, dwExtraInfo=0),
             )
             self._send_inputs([inp])
-            if index + 1 < abs(clamped):
+            if index == 0 and abs(clamped) > 1 and after_first:
+                after_first()
+            elif index + 1 < abs(clamped):
                 self.safety.sleep_interruptible(0.025)
         return clamped
 
@@ -703,6 +757,46 @@ class WindowsController:
                 title = "FLUX HUD"
         return {"title": title, "hwnd": hwnd}
 
+    def window_layout(self, hwnd: int) -> Dict[str, object]:
+        if not hwnd or not self.user32:
+            return {}
+        rect = wintypes.RECT()
+        if not self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return {}
+        minimized = bool(self.user32.IsIconic(hwnd))
+        maximized = bool(self.user32.IsZoomed(hwnd))
+        width, height = rect.right - rect.left, rect.bottom - rect.top
+        sw, sh = self.get_screen_size()
+        style = self.user32.GetWindowLongW(hwnd, -16)
+        # Only resizable, unowned main windows with a maximize button.
+        eligible = bool(style & 0x40000 and style & 0x10000 and not self.user32.GetWindow(hwnd, 4))
+        return {"state": "minimized" if minimized else "maximized" if maximized else "restored",
+                "width": width, "height": height, "can_maximize": eligible,
+                "compact": not minimized and not maximized and (width < sw * .42 or height < sh * .55)}
+
+    def maximize_window(self, title: str, *, compact_only: bool = False) -> bool:
+        active = self.get_active_window()
+        hwnd = int(active.get("hwnd") or 0)
+        if not title or title.casefold() != str(active.get("title", "")).casefold() or not hwnd:
+            raise SafetyViolation("Focus the exact target window before maximizing.")
+        layout = self.window_layout(hwnd)
+        if layout.get("state") == "maximized" or (compact_only and not layout.get("compact")):
+            return False
+        if (not layout.get("can_maximize") or self._window_pid(hwnd) == os.getpid()
+                or str(self._window_pid(hwnd)) == os.environ.get("FLUX_UI_PID")
+                or self.user32.GetForegroundWindow() != hwnd):
+            raise SafetyViolation("Window changed or cannot safely be maximized.")
+        self.safety.check()
+        self.user32.ShowWindowAsync(hwnd, 3)  # SW_MAXIMIZE
+        for _ in range(12):
+            self.safety.sleep_interruptible(.05)
+            if self.user32.GetForegroundWindow() != hwnd:
+                break
+            if self.user32.IsZoomed(hwnd):
+                self.safety.sleep_interruptible(.18)
+                return True
+        raise SafetyViolation("Maximize not confirmed. Inspect the foreground again.")
+
     def list_windows(self, limit: int = 25) -> List[Dict[str, object]]:
         if not self.user32:
             return []
@@ -729,7 +823,7 @@ class WindowsController:
             title = buf.value.strip()
             low = title.lower()
             if title and low not in {"program manager", "flux"} and not low.startswith("flux —") and not low.startswith("flux -"):
-                windows.append({"title": title, "hwnd": hwnd_i, "minimized": is_min})
+                windows.append({"title": title, "hwnd": hwnd_i, "minimized": is_min, **self.window_layout(hwnd_i)})
             return len(windows) < limit
 
         self.user32.EnumWindows(_enum_proc, 0)

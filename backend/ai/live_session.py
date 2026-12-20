@@ -41,11 +41,12 @@ _VISUAL_MUTATION_TOOLS = {
     "open_app",
     "open_url",
     "focus_window",
+    "maximize_window",
 }
 
 
 LIVE_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a real-time Skydive-style voice and vision Windows PC assistant.
-Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection (especially if the FLUX HUD covers those coordinates), NEVER repeat the same coordinates — immediately pick an unobstructed spot outside the reported HUD box or use a keyboard shortcut (e.g. `press_key("space")` / `press_key("k")` to pause/play video, `press_key("m")` to mute, `press_key("escape")` to close a video/modal).
+Use list_windows to distinguish minimized, restored and maximized windows. Focus minimized apps. If the visible target window is too small to expose controls, call maximize_window with its exact title and inspect the new layout before clicking. Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection (especially if the FLUX HUD covers those coordinates), NEVER repeat the same coordinates — immediately pick an unobstructed spot outside the reported HUD box or use a keyboard shortcut (e.g. `press_key("space")` / `press_key("k")` to pause/play video, `press_key("m")` to mute, `press_key("escape")` to close a video/modal).
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 
 CORE RULES:
@@ -1079,7 +1080,7 @@ class GeminiLiveSession:
                             self._rejected_points.append(
                                 (time.monotonic(), hwnd, args["x"], args["y"], self._last_gray))
                             self._rejected_points = self._rejected_points[-8:]
-                    if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS):
+                    if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS or name == "scroll"):
                         delay = self._post_action_settle_delay(name)
                         completed_wait = await self._sleep_interruptible_async(delay)
                         if not completed_wait:
@@ -1113,9 +1114,12 @@ class GeminiLiveSession:
                             result["screen_changed"] = changed
                             result["diff_score"] = diff_score
                             if name == "scroll":
-                                result["effect_verified"] = False
-                                result["verification_required"] = "Inspect content movement in the target pane; screen diff alone is not proof. If unchanged, inspect target or boundary before retrying."
-                                trace("LIVE", "scroll_verification", "Wheel delivered; content movement requires visual verification", level="info" if changed else "warn", meta={"tool": name, "call_id": str(call_id or ""), "screen_changed": changed, "diff_score": diff_score, "effect_verified": False})
+                                verified = bool(result.get("effect_verified"))
+                                trace("LIVE", "scroll_verification",
+                                      "Directional pane movement detected" if verified else "Pane movement unconfirmed",
+                                      level="ok" if verified else "warn",
+                                      meta={"tool": name, "screen_changed": changed,
+                                            "pane_diff": result.get("pane_diff"), "effect_verified": verified})
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:

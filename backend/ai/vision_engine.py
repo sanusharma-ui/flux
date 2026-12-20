@@ -69,7 +69,7 @@ VISION_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a high-accuracy autonomous Wind
 You see live screenshots of the user's primary Windows desktop — annotated with numbered Set-of-Mark badges `[1]`, `[2]`, `[3]`... AND a `100..900` coordinate grid — and control the PC via function calls.
 
 CORE RULES:
-0. TARGET WINDOW: Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window when needed, then inspect a fresh screen. Scroll requires the exact target_window title and coordinates inside its intended content pane, not its toolbar or navigation sidebar. If pointer_target rejects an action, re-observe and choose the correct app/pane rather than repeating the same coordinates.
+0. TARGET WINDOW: Use list_windows to distinguish minimized, restored and maximized windows. Focus minimized apps. If the visible target window is too small to expose controls, call maximize_window with its exact title and inspect the new layout before clicking. Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window when needed, then inspect a fresh screen. Scroll requires the exact target_window title and coordinates inside its intended content pane, not its toolbar or navigation sidebar. If pointer_target rejects an action, re-observe and choose the correct app/pane rather than repeating the same coordinates.
 1. LANGUAGE & BREVITY: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1 short sentence) for low latency and ignore faint background noise or unclear murmurs.
 2. TARGETING PRIORITY (HIGHEST ACCURACY FIRST):
    - FIRST: Use `click_id(id)` or `type_into_id(id, text)` whenever the intended button, link, icon, tab, menu, or text field has a numbered `[id]` tag on the screenshot / Visible UI Elements table. Never guess pixel coordinates when a numbered `[id]` exists!
@@ -113,6 +113,7 @@ _MUTATING_VERIFY_TOOLS = frozenset({
     "open_app",
     "open_url",
     "focus_window",
+    "maximize_window",
 })
 
 _GLOBAL_DIFF_NOOP = 1.2

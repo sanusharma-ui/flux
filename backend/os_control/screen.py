@@ -71,6 +71,36 @@ def region_diff(
     return float(np.mean(np.abs(after[y1:y2, x1:x2] - before[y1:y2, x1:x2])))
 
 
+def vertical_motion(before: np.ndarray, after: np.ndarray, nx: float, ny: float, notches: int) -> bool:
+    """Match textured rows near the pointer in the requested wheel direction."""
+    h, w = before.shape
+    x, y = round(nx * (w - 1) / 1000), round(ny * (h - 1) / 1000)
+    columns = slice(max(0, x - w // 9), min(w, x + w // 9), 2)
+    # Positive wheel input scrolls up: existing content travels down on screen.
+    a, b = (before, after) if notches > 0 else (after, before)
+    for offset in range(2, int(h * .72)):
+        start = max(0, y - h // 5 - offset // 2)
+        end = min(h - offset, y + h // 5 - offset // 2)
+        if end - start < 16:
+            continue
+        source = a[start:end:2, columns]
+        dest = b[start + offset:end + offset:2, columns]
+        # A floating toolbar or a fixed button can obscure part of a row.
+        # Require agreement across multiple rows in at least one textured strip.
+        error = np.abs(source - dest)
+        baseline = np.abs(source - b[start:end:2, columns])
+        for section in (slice(None), slice(0, 18), slice(-18, None)):
+            residual = error[:, section].mean(axis=1)
+            if np.count_nonzero(residual < 13) < 7:
+                continue
+            original = baseline[:, section].mean(axis=1)
+            textured = source[:, section].std(axis=1) > 10
+            matches = (residual < 13) & (residual < original * .5) & textured
+            if np.count_nonzero(matches) >= max(7, len(residual) // 5):
+                return True
+    return False
+
+
 def norm_to_pixel(nx: float, ny: float, screen_width: int, screen_height: int) -> Tuple[int, int]:
     """Convert normalized [0..1000] coordinates into clamped desktop pixel coordinates."""
     if screen_width <= 0 or screen_height <= 0:

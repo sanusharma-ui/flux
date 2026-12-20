@@ -267,11 +267,12 @@ class OSExecutorTests(unittest.TestCase):
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 19)
+        self.assertEqual(len(TOOL_DECLARATIONS), 20)
         declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
         self.assertIn("highlight_screen", declared_names)
         self.assertIn("clear_highlights", declared_names)
         self.assertIn("find_ui_elements", declared_names)
+        self.assertIn("maximize_window", declared_names)
         self.assertIn("click_element", declared_names)
         self.assertIn("take_screenshot", declared_names)
 
@@ -310,9 +311,73 @@ class OSExecutorTests(unittest.TestCase):
         ctrl.scroll.assert_called_once_with(-3, nx=500, ny=600)
         self.assertTrue(any(call.args[1] == "scroll_attempt" for call in monitor.call_args_list))
 
+    def test_scroll_direction_needs_matching_texture(self):
+        import numpy as np
+        from backend.os_control.screen import vertical_motion
+        base = np.random.default_rng(6).uniform(0, 255, (270, 480)).astype(np.float32)
+        down = np.roll(base, -45, axis=0)
+        self.assertTrue(vertical_motion(base, down, 500, 500, -3))
+        self.assertTrue(vertical_motion(down, base, 500, 500, 3))
+        self.assertFalse(vertical_motion(base, down, 500, 500, 3))
+        self.assertFalse(vertical_motion(base, base + 20, 500, 500, 3))
+        self.assertFalse(vertical_motion(base, base, 500, 500, -3))
+
+    def test_only_compact_confirmed_target_auto_maximizes(self):
+        executor, ctrl, *_ = self._mock_executor()
+        ctrl.get_active_window.return_value = {"title": "Reader", "hwnd": 5}
+        ctrl.open_app.return_value = "Reader"
+        compact = dict(compact=True, can_maximize=True, state="restored")
+        ctrl.window_layout.side_effect = [compact, dict(state="maximized"), compact]
+        ctrl.maximize_window.return_value = True
+        result = executor.execute("open_app", {"name": "Reader"})
+        self.assertEqual(result["window_layout"]["state"], "maximized")
+        ctrl.open_app.return_value = "Another app"
+        executor.execute("open_app", {"name": "Another app"})
+        ctrl.maximize_window.assert_called_once_with("Reader", compact_only=True)
+
+    def test_scroll_reclaims_only_unique_exact_target_from_hud(self):
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.user32 = MagicMock()
+        ctrl._hud_handle = lambda: 7
+        ctrl.user32.GetForegroundWindow.return_value = 7
+        window = {"title": "Project - Browser", "hwnd": 11, "minimized": False}
+        ctrl.list_windows = MagicMock(return_value=[window])
+        ctrl._force_focus_hwnd = MagicMock()
+        ctrl.recover_scroll_focus("Browser")
+        ctrl.recover_scroll_focus(window["title"])
+        ctrl.list_windows.return_value = [window, dict(window, hwnd=12)]
+        ctrl.recover_scroll_focus(window["title"])
+        ctrl.user32.GetForegroundWindow.return_value = 15
+        ctrl.list_windows.return_value = [window]
+        ctrl.recover_scroll_focus(window["title"])
+        ctrl._force_focus_hwnd.assert_called_once_with(11, window["title"])
+
+    def test_hud_moves_only_when_owned_and_covering_target(self):
+        from unittest.mock import patch
+        ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
+        ctrl.user32 = MagicMock()
+        ctrl.get_screen_size = lambda: (1001, 1001)
+        ctrl._window_pid = MagicMock(return_value=42)
+        def bounds(hwnd, ptr):
+            ptr._obj.left = ptr._obj.top = 400
+            ptr._obj.right = ptr._obj.bottom = 600
+            return True
+        def work(action, length, ptr, flags):
+            ptr._obj.right = ptr._obj.bottom = 1000
+            return True
+        ctrl.user32.GetWindowRect.side_effect = bounds
+        ctrl.user32.SystemParametersInfoW.side_effect = work
+        with patch.dict("os.environ", FLUX_UI_PID="42", FLUX_HUD_HWND="7"):
+            self.assertFalse(ctrl.clear_hud(100, 100))
+            self.assertTrue(ctrl.clear_hud(500, 500))
+            ctrl._window_pid.return_value = 17
+            self.assertFalse(ctrl.clear_hud(500, 500))
+        ctrl.user32.SetWindowPos.assert_called_once_with(7, 0, 0, 0, 0, 0, 0x15)
+
     def test_scroll_wheel_direction_and_rejected_input(self):
         ctrl = WindowsController(safety=SafetyGuard(mouse_takeover_enabled=False))
         ctrl.user32 = MagicMock()
+        ctrl.get_active_window = MagicMock(return_value={"hwnd": 17})
         ctrl.move = MagicMock(return_value=(400, 600))
         ctrl.get_cursor_pos = MagicMock(return_value=(400, 600))
         ctrl.validate_pointer_target = MagicMock()

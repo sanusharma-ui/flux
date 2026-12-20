@@ -56,7 +56,7 @@ export class PythonBridge {
 
   constructor(private callbacks: PythonBridgeCallbacks) {}
 
-  start(): void {
+  start(hudHandle?: number): void {
     const root = process.env.FLUX_BACKEND_ROOT || path.resolve(__dirname, "../..");
     if (!existsSync(path.join(root, "backend", "runtime.py"))) {
       this.callbacks.onDisconnect("Python backend not found. Launch FLUX using `python main.py` from the project root.");
@@ -68,7 +68,7 @@ export class PythonBridge {
       cwd: root,
       windowsHide: true,
       stdio: "pipe",
-      env: { ...process.env, PYTHONIOENCODING: "utf-8", FLUX_UI_PID: String(process.pid) },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", FLUX_UI_PID: String(process.pid), FLUX_HUD_HWND: String(hudHandle ?? 0) },
     });
 
     this.child = child;

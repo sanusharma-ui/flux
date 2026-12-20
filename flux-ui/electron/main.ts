@@ -490,6 +490,10 @@ app.whenReady().then(() => {
       const wasActive = liveActive;
       liveActive = active;
       liveMuted = active ? muted : false;
+      if (active && !wasActive) {
+        windows.setExpanded(false);
+        windows.hud?.blur();
+      }
       if (wasActive && !active) {
         windows?.broadcast("flux:guidance-clear", undefined);
       }
@@ -604,7 +608,7 @@ app.whenReady().then(() => {
   registerIpc();
   windows.createAll();
   registerShortcuts();
-  backend.start();
+  backend.start(process.platform === "win32" ? windows.hud?.getNativeWindowHandle().readUInt32LE(0) : undefined);
 
   app.on("second-instance", () => {
     windows.setExpanded(true, true);
