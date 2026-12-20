@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+from dataclasses import replace
+from itertools import count
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set
@@ -16,10 +18,18 @@ from backend.os_control import (
     ScreenCapture,
     TOOL_DECLARATIONS,
 )
+from backend.os_control.grounding import ScreenGrounder
+from backend.os_control.screen import region_diff
 from backend.telemetry import trace
 
 
+_COORDINATE_CLICKS = {"click", "double_click", "right_click"}
+_CLICK_TOOLS = _COORDINATE_CLICKS | {"click_element", "click_id", "type_into_id", "scroll_until_visible"}
 _VISUAL_MUTATION_TOOLS = {
+    "click_id",
+    "type_into_id",
+    "scroll_until_visible",
+    "drag",
     "click",
     "double_click",
     "right_click",
@@ -42,6 +52,7 @@ CORE RULES:
 1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1-2 short natural sentences unless explaining something detailed) and ignore faint background noise or unclear murmurs.
 2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
+   - NUMBERED CONTROLS: Use click_id(id) on the latest numbered badge matching the intended control. Never click the badge coordinates themselves. Use type_into_id only for a verified input. Old ids expire. After a rejection inspect the new frame, switch to a matching id or find_ui_elements, and never retry nearby guessed coordinates. Stop and ask if the target stays ambiguous.
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
    - NEVER call `open_app` twice for the same app: after calling `open_app`, wait briefly or call `list_windows`/`focus_window` instead of launching a second duplicate window.
@@ -120,7 +131,6 @@ class GeminiLiveSession:
         video_interval: float = 1.0,
         video_keepalive: float = 4.0,
     ):
-        self.os_executor = os_executor
         self.safety = safety
         self.api_key = api_key if api_key is not None else config.GEMINI_API_KEY
         self.model = model or config.GEMINI_LIVE_MODEL
@@ -129,6 +139,11 @@ class GeminiLiveSession:
             jpeg_quality=78,
             diff_threshold=2.2,
         )
+        self.os_executor = os_executor.for_screen(self.screen)
+        self._grounder = ScreenGrounder(self.os_executor.ui_inspector, max_elements=48, timeout_s=0.35)
+        self._ids = count(1)
+        self._last_gray = None
+        self._rejected_points = []
         self.on_transcript = on_transcript
         self.on_state = on_state
         self.on_step = on_step
@@ -286,6 +301,9 @@ class GeminiLiveSession:
                 self._muted = False
                 self._sent_mute_end = False
                 self._pending_texts.clear()
+                self._last_gray = None
+                self._rejected_points.clear()
+                self.os_executor.set_grounding(None)
                 self._input_transcript_buf.clear()
                 self._output_transcript_buf.clear()
                 self._cancelled_tool_ids.clear()
@@ -601,19 +619,56 @@ class GeminiLiveSession:
             else:
                 await asyncio.sleep(step)
 
-    async def _capture_screen_frame(self) -> Any:
-        lock = self._capture_lock
-        if lock is not None:
-            async with lock:
-                return await asyncio.to_thread(self.screen.capture, draw_grid=True)
-        return await asyncio.to_thread(self.screen.capture, draw_grid=True)
+    def _observe(self):
+        active = self.os_executor.controller.get_active_window()
+        snap = self._grounder.ground(hwnd=active.get("hwnd"), window_title=active.get("title", ""))
+        # Never recycle a badge for another control while an older frame is in flight.
+        previous = self.os_executor.grounding
+        prior_ids = {}
+        if previous is not None and previous.hwnd == snap.hwnd:
+            prior_ids = {replace(el, id=0): el.id for el in previous.elements}
+        elements = tuple(replace(el, id=prior_ids.get(replace(el, id=0)) or next(self._ids))
+                         for el in snap.elements)
+        snap = replace(snap, elements=elements)
+        frame = self.screen.capture(draw_grid=True, defer_reference=True,
+                                    annotate=lambda img: self._grounder.annotate(img, snap))
+        if self.os_executor.controller.get_active_window().get("hwnd") != active.get("hwnd"):
+            raise RuntimeError("Foreground window changed during capture")
+        return frame, snap
+
+    async def _capture_screen_frame(self):
+        if self._capture_lock is None:
+            return await asyncio.to_thread(self._observe)
+        async with self._capture_lock:
+            return await asyncio.to_thread(self._observe)
+
+    async def _publish_frame(self, session, frame, snap):
+        from google.genai import types
+
+        await self._send_realtime(session, video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"))
+        self.screen.publish_reference(frame)
+        self.os_executor.set_grounding(snap)
+        self._last_gray = frame.gray
+        self._last_frame_ts = time.monotonic()
+        self._video_frames_sent += 1
+
+    def _repeat_rejected(self, name, args):
+        if name not in _COORDINATE_CLICKS:
+            return False
+        x, y = float(args["x"]), float(args["y"])
+        hwnd = getattr(self.os_executor.grounding, "hwnd", None)
+        for stamp, window, px, py, gray in self._rejected_points:
+            if window != hwnd or time.monotonic() - stamp > 10 or max(abs(px-x), abs(py-y)) > 10:
+                continue
+            diff = region_diff(gray, self._last_gray, x, y, radius=18)
+            if diff is None or diff < 4:
+                return True
+        return False
 
     async def _video_stream_loop(self, session: Any) -> None:
         """Stream ~1 FPS primary desktop JPEG frames on visual change or 4s keepalive."""
         if not self.video_enabled:
             return
-
-        from google.genai import types
 
         try:
             self.screen.reset_diff()
@@ -630,33 +685,32 @@ class GeminiLiveSession:
                 except asyncio.TimeoutError:
                     continue
             try:
-                frame = await self._capture_screen_frame()
-                now = time.monotonic()
-                should_send = (
-                    self._last_frame_ts == 0.0
-                    or bool(frame.changed)
-                    or (now - self._last_frame_ts) >= self.video_keepalive
-                )
-                if should_send and frame.jpeg_bytes and not self._async_stop.is_set():
-                    await self._send_realtime(
-                        session,
-                        video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
+                # Do not replace the verifier's reference between motion and mouse-down.
+                async with self._tool_lock:
+                    frame, snap = await self._capture_screen_frame()
+                    now = time.monotonic()
+                    should_send = (
+                        self._last_frame_ts == 0.0
+                        or bool(frame.changed)
+                        or getattr(self.os_executor.grounding, "elements", None) != snap.elements
+                        or getattr(self.os_executor.grounding, "hwnd", None) != snap.hwnd
+                        or (now - self._last_frame_ts) >= self.video_keepalive
                     )
-                    self._last_frame_ts = time.monotonic()
-                    self._video_frames_sent += 1
-                    kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
-                    if self._video_frames_sent == 1 or self._video_frames_sent % 5 == 0:
-                        trace(
-                            "LIVE",
-                            "video_sent",
-                            f"Screen frame #{self._video_frames_sent} sent ({kb} KB)",
-                            level="info",
-                            meta={
-                                "frames_sent": self._video_frames_sent,
-                                "kb": kb,
-                                "changed": bool(frame.changed),
-                            },
-                        )
+                    if should_send and frame.jpeg_bytes and not self._async_stop.is_set():
+                        await self._publish_frame(session, frame, snap)
+                        kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
+                        if self._video_frames_sent == 1 or self._video_frames_sent % 5 == 0:
+                            trace(
+                                "LIVE",
+                                "video_sent",
+                                f"Screen frame #{self._video_frames_sent} sent ({kb} KB)",
+                                level="info",
+                                meta={
+                                    "frames_sent": self._video_frames_sent,
+                                    "kb": kb,
+                                    "changed": bool(frame.changed),
+                                },
+                            )
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -924,7 +978,8 @@ class GeminiLiveSession:
     async def _execute_tool_calls_locked(self, session: Any, calls: List[Any]) -> None:
         from google.genai import types
 
-        if True:
+        click_failed = False
+        if calls:
             for call in calls:
                 if self._async_stop is not None and self._async_stop.is_set():
                     return
@@ -937,6 +992,15 @@ class GeminiLiveSession:
                 raw_args = getattr(call, "args", None)
                 args = dict(raw_args) if isinstance(raw_args, dict) else {}
                 if not name:
+                    continue
+
+                if click_failed and name not in {"list_windows", "find_ui_elements", "wait"}:
+                    skipped = types.FunctionResponse(
+                        id=call_id, name=name,
+                        response={"ok": False, "action": name,
+                                  "error": "Previous click failed. Inspect the refreshed frame before continuing."},
+                    )
+                    await self._send_tool_response(session, [skipped])
                     continue
 
                 args_preview = str(args)[:160]
@@ -952,7 +1016,11 @@ class GeminiLiveSession:
                     self._visual_action_in_progress = True
                 try:
                     try:
-                        result = await asyncio.to_thread(self.os_executor.execute, name, args)
+                        if self._repeat_rejected(name, args):
+                            result = {"ok": False, "action": name, "retry_blocked": True,
+                                      "error": "Same rejected area. Use a numbered control or inspect by label."}
+                        else:
+                            result = await asyncio.to_thread(self.os_executor.execute, name, args)
                     except AbortRequested as exc:
                         self._emit_error(str(exc))
                         if self._async_stop is not None:
@@ -1002,7 +1070,16 @@ class GeminiLiveSession:
                     if self._is_stopped_or_aborted():
                         return
 
-                    if is_visual_mutation and result.get("ok"):
+                    if name in _CLICK_TOOLS and not result.get("ok"):
+                        click_failed = True
+                        result["recovery"] = "Inspect the new frame. Use the exact control id or label, not adjacent coordinates."
+                        if name in _COORDINATE_CLICKS and not result.get("retry_blocked") and all(
+                                isinstance(args.get(k), (int, float)) for k in ("x", "y")):
+                            hwnd = getattr(self.os_executor.grounding, "hwnd", None)
+                            self._rejected_points.append(
+                                (time.monotonic(), hwnd, args["x"], args["y"], self._last_gray))
+                            self._rejected_points = self._rejected_points[-8:]
+                    if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS):
                         delay = self._post_action_settle_delay(name)
                         completed_wait = await self._sleep_interruptible_async(delay)
                         if not completed_wait:
@@ -1011,16 +1088,13 @@ class GeminiLiveSession:
                             self._cancelled_tool_ids.discard(str(call_id))
                             continue
                         try:
-                            frame = await self._capture_screen_frame()
+                            frame, snap = await self._capture_screen_frame()
                             changed = bool(frame.changed)
                             diff_score = round(float(frame.diff_score), 4)
                             if frame.jpeg_bytes and not self._is_stopped_or_aborted():
-                                await self._send_realtime(
-                                    session,
-                                    video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"),
-                                )
-                                self._last_frame_ts = time.monotonic()
-                                self._video_frames_sent += 1
+                                await self._publish_frame(session, frame, snap)
+                                if not result.get("ok"):
+                                    result["visible_controls"] = snap.to_prompt_table(limit=24)
                                 trace(
                                     "LIVE",
                                     "post_action_frame",
@@ -1028,6 +1102,9 @@ class GeminiLiveSession:
                                     level="ok" if changed else "warn",
                                     meta={
                                         "tool": name,
+                                        "grounded_count": len(snap),
+                                        "action_ok": bool(result.get("ok")),
+                                        "retry_blocked": bool(result.get("retry_blocked")),
                                         "changed": changed,
                                         "diff_score": diff_score,
                                         "frames_sent": self._video_frames_sent,
@@ -1045,6 +1122,12 @@ class GeminiLiveSession:
                             # Never let a screen-capture error break tool response delivery.
                             result["effect_verified"] = False
                             result["verification_error"] = str(exc)
+                            self.os_executor.set_grounding(None)
+                            self.screen.reset_diff()
+                            self._last_gray = None
+                            self._last_frame_ts = 0.0
+                            if name in _CLICK_TOOLS:
+                                result["recovery"] = "Frame refresh failed. Wait for a fresh frame before continuing."
                             trace("LIVE", "verification_error", f"Cannot verify {name}: {exc}", level="error", meta={"tool": name, "call_id": str(call_id or "")})
                 finally:
                     if is_visual_mutation:

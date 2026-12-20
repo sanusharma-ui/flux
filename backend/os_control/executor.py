@@ -1,5 +1,6 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
+from copy import copy
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
@@ -362,6 +363,13 @@ class OSExecutor:
         # strictly because the screen may have changed since the element map was built.
         self._grounding_dirty = False
 
+    def for_screen(self, screen: ScreenCapture) -> "OSExecutor":
+        """Share the controller and safety guard, isolate each session's observation."""
+        executor = copy(self)
+        executor._screen = screen
+        executor.set_grounding(None)
+        return executor
+
     def _resolve_via_ocr(self, query: str) -> Optional[Dict[str, Any]]:
         """Fallback: locate an unambiguous visible text label on screen via Windows WinRT OCR."""
         # Skip OCR in mocked/unit-test environments unless an explicit ocr_grounder was injected.
@@ -428,6 +436,30 @@ class OSExecutor:
                 return False
         return False
 
+    @staticmethod
+    def _control_identity(chain):
+        # Ignore help text, hover decoration and ancestors above the closest action.
+        for node in chain:
+            kind = node.get("control_type")
+            if kind in {"Document", "Pane", "Window", "Group", "Custom"}:
+                break
+            if kind not in {"Text", "Image"}:
+                return (kind, str(node.get("name") or "").strip().casefold(), node.get("automation_id") or "")
+        if chain and chain[0].get("control_type") in {"Text", "Image"}:
+            return (chain[0]["control_type"], chain[0].get("name"), "")
+        return None
+
+    @staticmethod
+    def _same_location(first, second):
+        if not second or any(first.get(k) != second.get(k) for k in ("name", "control_type")):
+            return False
+        # Allow only small layout jitter within both rectangles.
+        for axis, size in (("x", "width"), ("y", "height")):
+            margin = min(first.get(size, 0), second.get(size, 0)) / 4
+            if abs(first[axis] - second[axis]) > min(5, margin):
+                return False
+        return True
+
     def _press_guard(self, nx, ny, target=None, hwnd=None):
         """Bind a click to this window and point, then recheck after hover."""
         if hwnd is None:
@@ -436,15 +468,35 @@ class OSExecutor:
         if target is None and self.grounding and self.grounding.hwnd and self.grounding.hwnd != hwnd:
             raise SafetyViolation("Window changed since the screenshot. Inspect again.")
 
-        def verify():
+        # Bind raw clicks to a known control only when both the last sent
+        # rectangle and a live hit agree. Never snap to a nearby guess.
+        if target is None and self.grounding:
+            matches = [el for el in self.grounding.elements
+                       if abs(el.x - nx) < el.width / 2 and abs(el.y - ny) < el.height / 2
+                       and self._hit_matches(el, initial)]
+            if len(matches) == 1:
+                target = matches[0]
+
+        def verify(actual=None):
             if self.controller.get_active_window().get("hwnd") != hwnd:
                 raise SafetyViolation("Window changed before click. Inspect again.")
-            chain = self.ui_inspector.elements_at_point(nx, ny)
-            if chain != initial:
-                raise SafetyViolation("Target changed during hover. Inspect again.")
+            x, y = actual or (nx, ny)
+            chain = self.ui_inspector.elements_at_point(x, y)
+            before = self._control_identity(initial)
+            after = self._control_identity(chain)
+            if actual is not None:
+                # More than one pixel of drift requires an interior point and a fresh hit.
+                if (not target or abs(x - target.x) >= target.width / 2
+                        or abs(y - target.y) >= target.height / 2 or not self._hit_matches(target, chain)):
+                    raise SafetyViolation("Cursor moved away from the verified control.")
+            if before != after:
+                same_target = (target and self._hit_matches(target, initial)
+                               and self._hit_matches(target, chain))
+                id_changed = before and after and before[2] and after[2] and before[2] != after[2]
+                if not same_target or id_changed:
+                    raise SafetyViolation("Target changed during hover. Inspect again.")
             if target is None:
-                top = chain[0] if chain else {}
-                if top.get("name") and top.get("control_type") not in {"Document", "Pane", "Window", "Group", "Custom"}:
+                if after and after[1]:
                     return
                 if self._screen is None or not self._screen.unchanged_detail(nx, ny):
                     raise SafetyViolation("Cannot verify coordinate target. Use a named or numbered control.")
@@ -461,8 +513,9 @@ class OSExecutor:
                     return
             else:
                 fresh = self.ui_inspector.scan_elements(timeout_s=0.6)
-                if any(e["name"] == target.name and e["control_type"] == target.control_type
-                       and e["x"] == nx and e["y"] == ny for e in fresh):
+                title = self.controller.get_active_window().get("title", "")
+                can_rescan = not chain or self._is_foreground_doc_hit(chain, title)
+                if can_rescan and any(self._same_location(vars(target), e) for e in fresh):
                     return
             raise SafetyViolation("Could not confirm the target after hover. Inspect again.")
 
@@ -518,7 +571,7 @@ class OSExecutor:
             raise SafetyViolation("id must be an element number.")
         el = snap.get(raw_id)
         if el is None:
-            raise SafetyViolation(f"Element [{raw_id}] is not in the latest UI element table (valid 1..{len(snap)}).")
+            raise SafetyViolation(f"Element [{raw_id}] is not in the latest UI element table. Inspect the latest badges.")
         if snap.age_s() > _GROUNDING_MAX_AGE_S:
             raise SafetyViolation("Element map is stale; re-observe the screen before clicking by id.")
         active = self.controller.get_active_window()
@@ -927,6 +980,13 @@ class OSExecutor:
                 clicks = max(1, min(3, int(1 if raw_clicks is None else raw_clicks)))
                 before_window = self.controller.get_active_window()
                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                # Models may guess the wrong role. Only accept a unique exact label across roles.
+                if match is None and control_type.casefold() in {"button", "hyperlink", "link", "menuitem", "tabitem"}:
+                    candidates = self.ui_inspector.find_ui_elements(query=query, limit=32)
+                    exact = [e for e in candidates if self._matches_query(query, e["name"])]
+                    if len(exact) == 1 and exact[0]["control_type"] in {"Button", "Hyperlink", "MenuItem", "TabItem"}:
+                        control_type = exact[0]["control_type"]
+                        match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 matched_via_ocr = False
                 if match is None and not control_type and not self.ui_inspector.find_ui_elements(query=query, limit=1):
                     ocr_match = self._resolve_via_ocr(query)
@@ -970,8 +1030,9 @@ class OSExecutor:
                 if not matched_via_ocr:
                     refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                     final_window = self.controller.get_active_window()
-                    if final_window.get("hwnd") != before_window.get("hwnd") or refreshed != match:
+                    if final_window.get("hwnd") != before_window.get("hwnd") or not self._same_location(match, refreshed):
                         raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
+                    match = refreshed
                 nx, ny = match["x"], match["y"]
                 self._notify_point(nx, ny, "click_element")
                 px, py = self.controller.click(

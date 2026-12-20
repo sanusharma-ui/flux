@@ -87,6 +87,51 @@ class ClickSafetyTests(TestCase):
         self.assertFalse(self.executor.execute("double_click", {"x": 500, "y": 500})["ok"])
         self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
 
+    def test_hover_help_and_parent_changes_are_harmless(self):
+        def hover(*_):
+            self.hit = [dict(self.hit[0], help="New tooltip"), {"control_type": "Pane", "name": "Sidebar"}]
+            return 500, 500
+        self.ctrl.move.side_effect = hover
+        self.assertTrue(self.executor.execute("click_id", {"id": 1})["ok"])
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
+    def test_same_name_different_automation_id_is_rejected(self):
+        self.hit[0]["automation_id"] = "first"
+        def hover(*_):
+            self.hit[0]["automation_id"] = "second"
+            return 500, 500
+        self.ctrl.move.side_effect = hover
+        self.assertFalse(self.executor.execute("click_id", {"id": 1})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_drift_requires_same_control_and_interior(self):
+        self.ctrl.get_screen_size = Mock(return_value=(1001, 1001))
+        self.ctrl.get_cursor_pos.return_value = (502, 500)
+        self.assertTrue(self.executor.execute("click", {"x": 500, "y": 500})["ok"])
+        self.flags.clear()
+        tiny = GroundedElement(2, "Save", "Button", 500, 500, 4, 20)
+        self.executor.set_grounding(GroundingSnapshot((tiny,), hwnd=7))
+        self.assertFalse(self.executor.execute("click_id", {"id": 2})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_unique_exact_label_can_resolve_across_action_roles(self):
+        self.hit = [dict(name="Export", control_type="Hyperlink", x=500, y=500, width=50, height=25)]
+        self.inspector._element_provider = lambda _: self.hit
+        result = self.executor.execute("click_element", {"query": "Export", "control_type": "Button"})
+        self.assertTrue(result["ok"], result)
+        self.flags.clear()
+        self.inspector._element_provider = lambda _: [self.hit[0], dict(self.hit[0], x=300)]
+        result = self.executor.execute("click_element", {"query": "Export", "control_type": "Button"})
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.flags)
+
+    def test_small_layout_jitter_uses_fresh_center(self):
+        original = dict(self.hit[0], x=498, y=500, width=40, height=25)
+        self.inspector.resolve_element = Mock(side_effect=[original, dict(original, x=500)])
+        result = self.executor.execute("click_element", {"query": "Save"})
+        self.assertTrue(result["ok"], result)
+        self.ctrl.move.assert_called_once_with(500, 500)
+
     def test_custom_icon_changes_since_capture(self):
         self.hit = []
         img = Image.new("RGB", (100, 100))

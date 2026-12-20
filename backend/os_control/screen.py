@@ -30,6 +30,8 @@ class CapturedFrame:
     timestamp: float
     changed: bool
     diff_score: float
+    # Deferred references are published only after a Live frame actually goes out.
+    reference: Optional[Image.Image] = field(default=None, compare=False, repr=False)
     # Small grayscale copy of the raw (un-annotated) frame for local before/after verification.
     gray: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
 
@@ -206,6 +208,9 @@ class ScreenCapture:
         self._prev_thumb = None
         self._last_view = None
 
+    def publish_reference(self, frame: CapturedFrame) -> None:
+        self._last_view = frame.reference
+
     def unchanged_detail(self, nx: float, ny: float) -> bool:
         """Require a nonblank, unchanged patch for icons with no accessible label."""
         previous = self._last_view
@@ -219,12 +224,18 @@ class ScreenCapture:
         box = (max(0, x - 12), max(0, y - 12), min(w, x + 13), min(h, y + 13))
         patch = previous.crop(box)
         low, high = patch.getextrema()
-        return high - low >= 20 and patch.tobytes() == current.crop(box).convert("L").tobytes()
+        if high - low < 20:
+            return False
+        # Ignore small rendering noise, but reject moved edges or replaced icons.
+        delta = np.abs(np.asarray(patch, dtype=np.int16) -
+                       np.asarray(current.crop(box).convert("L"), dtype=np.int16))
+        return bool(delta.mean() <= 3 and delta.max() <= 24)
 
     def capture(
         self,
         draw_grid: Optional[bool] = None,
         annotate: Optional[Callable[[Image.Image], Image.Image]] = None,
+        defer_reference: bool = False,
     ) -> CapturedFrame:
         img = self._grab_pil()
         if img.mode != "RGB":
@@ -243,7 +254,9 @@ class ScreenCapture:
             changed = diff_score >= self.diff_threshold
         self._prev_thumb = thumb
         gray = _to_gray_small(img)
-        self._last_view = img.convert("L")
+        reference = img.convert("L")
+        if not defer_reference:
+            self._last_view = reference
 
         encoded = img
         if max(screen_w, screen_h) > self.max_edge:
@@ -274,6 +287,7 @@ class ScreenCapture:
             changed=changed,
             diff_score=round(diff_score, 3),
             gray=gray,
+            reference=reference if defer_reference else None,
         )
 
     def capture_zoom(

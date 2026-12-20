@@ -166,6 +166,85 @@ def _server_content_msg(
     return SimpleNamespace(server_content=content, tool_call=None, tool_call_cancellation=None)
 
 
+class LiveClickTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.elements = [dict(name="Open library", control_type="Button", x=400, y=210, width=110, height=36)]
+        executor, self.ctrl, safety, *_ = _make_mock_executor(self.elements)
+        executor.ui_inspector._point_provider = lambda x, y: [
+            el for el in self.elements if (x, y) == (el["x"], el["y"])
+        ]
+        self.original = executor
+        self.image = Image.new("RGB", (640, 360))
+        self.image.putpixel((320, 180), (255, 255, 255))
+        self.live = GeminiLiveSession(os_executor=executor, safety=safety,
+                                      screen=ScreenCapture(grabber=lambda: self.image))
+        self.live._post_action_settle_delay = lambda _: 0
+        self.session = FakeLiveAsyncSession()
+        await self.publish()
+
+    async def publish(self):
+        frame, snap = await self.live._capture_screen_frame()
+        await self.live._publish_frame(self.session, frame, snap)
+        return snap
+
+    async def call(self, name, **args):
+        call = SimpleNamespace(name=name, args=args, id="test")
+        await self.live._execute_tool_calls_locked(self.session, [call])
+        return self.session.tool_responses[-1].response
+
+    async def test_only_published_frames_update_the_reference_and_ids(self):
+        exe = self.live.os_executor
+        self.assertIsNone(self.original.grounding)
+        self.assertIs(exe._screen, self.live.screen)
+        original = exe.grounding.elements[0].id
+        self.assertEqual((await self.publish()).elements[0].id, original)
+        self.elements[0]["name"] = "Replace file"
+        self.image.putpixel((320, 180), (0, 0, 0))
+        frame, snap = await self.live._capture_screen_frame()
+        self.assertEqual(exe.grounding.elements[0].id, original)
+        self.assertFalse(exe._screen.unchanged_detail(500, 500))
+        await self.live._publish_frame(self.session, frame, snap)
+        self.assertNotEqual(exe.grounding.elements[0].id, original)
+        result = await self.call("click_id", id=original)
+        self.assertFalse(result["ok"])
+        self.ctrl.click.assert_not_called()
+
+    async def test_failure_refreshes_before_response_and_blocks_nearby_guess(self):
+        events = []
+        send = self.session.send_tool_response
+        async def record(function_responses):
+            events.append(len(self.session.realtime_inputs))
+            await send(function_responses)
+        self.session.send_tool_response = record
+        self.ctrl.click.side_effect = RuntimeError("blocked")
+        result = await self.call("click", x=700, y=300)
+        self.assertFalse(result["ok"])
+        self.assertIn("Open library", result["visible_controls"])
+        self.assertEqual(events, [2])
+        repeated = await self.call("click", x=703, y=302)
+        self.assertTrue(repeated["retry_blocked"])
+        self.assertEqual(self.ctrl.click.call_count, 1)
+        self.image.paste((255, 255, 255), (410, 88, 480, 145))
+        await self.publish()
+        self.ctrl.click.side_effect = None
+        self.assertTrue((await self.call("click", x=700, y=300))["ok"])
+
+    async def test_failed_click_stops_dependent_input_in_batch(self):
+        calls = [SimpleNamespace(name="click_id", args={"id": 999}, id="1"),
+                 SimpleNamespace(name="type_text", args={"text": "test"}, id="2")]
+        await self.live._execute_tool_calls_locked(self.session, calls)
+        self.ctrl.type_text.assert_not_called()
+        self.assertEqual(len(self.session.tool_responses), 2)
+        self.assertFalse(self.session.tool_responses[-1].response["ok"])
+
+    async def test_numbered_action_sends_new_map(self):
+        el = self.live.os_executor.grounding.elements[0]
+        result = await self.call("click_id", id=el.id)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(self.session.realtime_inputs), 2)
+        self.assertFalse(self.live.os_executor._grounding_dirty)
+
+
 class GeminiLiveSessionTests(unittest.TestCase):
     def test_live_config_protocol_and_non_blocking_tools(self):
         executor, _ctrl, guard, _hl, _clr = _make_mock_executor()

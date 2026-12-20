@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import webbrowser
 
 from backend.os_control.safety import SafetyGuard, SafetyViolation
-from backend.os_control.screen import norm_to_pixel
+from backend.os_control.screen import norm_to_pixel, pixel_to_norm
 from backend.telemetry import trace
 
 
@@ -446,7 +446,7 @@ class WindowsController:
 
     def click(
         self, nx: float, ny: float, button: str = "left", clicks: int = 1,
-        *, before_press: Optional[Callable[[], None]] = None,
+        *, before_press: Optional[Callable[..., None]] = None,
     ) -> Tuple[int, int]:
         btn = button.strip().lower()
         if btn not in {"left", "right", "middle"}:
@@ -466,13 +466,25 @@ class WindowsController:
 
         for idx in range(count):
             self.safety.check()
+            check_x, check_y = px, py
             if before_press:
-                before_press()
+                cx, cy = self.get_cursor_pos()
+                drift = max(abs(cx - px), abs(cy - py))
+                if drift > 4:
+                    self._verify_cursor_at(px, py)
+                if drift > 1:
+                    before_press(pixel_to_norm(cx, cy, *self.get_screen_size()))
+                    check_x, check_y = cx, cy
+                else:
+                    before_press()
             # A scan can take time. Check physical input again after it finishes.
             if self.get_active_window().get("hwnd") != expected_window:
                 raise SafetyViolation("Foreground window changed during mouse movement. Inspect again.")
-            self.validate_pointer_target(nx, ny)
-            self._verify_cursor_at(px, py)
+            if (check_x, check_y) == (px, py):
+                self.validate_pointer_target(nx, ny)
+            else:
+                self.validate_pointer_target(*pixel_to_norm(check_x, check_y, *self.get_screen_size()))
+            self._verify_cursor_at(check_x, check_y)
             self.safety.check()
             # Press and release as separate events with a short, human-like hold: some Electron/web
             # widgets ignore zero-duration clicks delivered in a single SendInput burst.
