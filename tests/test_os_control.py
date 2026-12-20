@@ -3,7 +3,7 @@
 from io import BytesIO
 import time
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import numpy as np
 from PIL import Image
@@ -277,7 +277,7 @@ class OSExecutorTests(unittest.TestCase):
         res = executor.execute("click", {"x": 500, "y": 500})
         self.assertTrue(res["ok"])
         self.assertEqual(points[-1], (500.0, 500.0, "click"))
-        ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1, before_press=ANY)
 
     def test_scroll_requires_target_and_reports_delivery_not_success(self):
         from unittest.mock import patch
@@ -417,7 +417,7 @@ class OSExecutorTests(unittest.TestCase):
         self.assertEqual((hit["x"], hit["y"]), (450, 58))
         self.assertEqual(hit["focused_element"], focused)
         self.assertEqual(points[-1], (450.0, 58.0, "click_element"))
-        ctrl.click.assert_called_once_with(450, 58, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(450, 58, button="left", clicks=1, before_press=ANY)
 
         # click_element miss: returns ok=False with available_elements, does NOT click or emit point
         ctrl.click.reset_mock()

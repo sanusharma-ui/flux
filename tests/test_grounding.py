@@ -1,7 +1,7 @@
 """Unit tests for Set-of-Mark grounding, click_id/type_into_id, OCR fallback, CDP bridge, and zoom/diff."""
 
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from PIL import Image
 
@@ -144,8 +144,9 @@ class GroundedExecutorTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertIn("verified by hit-test", res["detail"])
         self.assertEqual(points[-1], (45.0, 615.0, "click_id"))
-        ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1, before_press=ANY)
 
+        executor.set_grounding(_snap)
         # Popup covers the element -> hit-test rejects click
         point_map[(45, 615)] = [{"name": "Turn on Notifications", "control_type": "Dialog", "help": "", "automation_id": ""}]
         blocked = executor.execute("click_id", {"id": 1})
@@ -175,6 +176,7 @@ class GroundedExecutorTests(unittest.TestCase):
         ctrl.press_key.assert_called_once_with("backspace")
         ctrl.type_text.assert_called_once_with("arijit", press_enter=True)
 
+        executor.set_grounding(_snap)
         pw_res = executor.execute("type_into_id", {"id": 2, "text": "secret123"})
         self.assertFalse(pw_res["ok"])
         self.assertIn("password", pw_res["error"].lower())

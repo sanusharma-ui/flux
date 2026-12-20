@@ -11,7 +11,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from google.genai import types
 import numpy as np
@@ -425,7 +425,7 @@ class GeminiLiveSessionTests(unittest.TestCase):
         self.assertEqual(highlights[0]["y"], 180.0)
         self.assertEqual(highlights[0]["label"], "Click Dark Mode here")
         self.assertEqual(len(clears), 1)
-        ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(500, 500, button="left", clicks=1, before_press=ANY)
 
         self.assertEqual(len(fake_session.tool_responses), 3)
         by_id = {resp.id: resp for resp in fake_session.tool_responses}

@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from PIL import Image
 
@@ -227,7 +227,7 @@ class GeminiVisionAgentTests(unittest.TestCase):
         self.assertIn("100", sys_prompt)
         self.assertIn("Hinglish", sys_prompt)
         ctrl.open_app.assert_called_once_with("WhatsApp")
-        ctrl.click.assert_called_once_with(210, 150, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(210, 150, button="left", clicks=1, before_press=ANY)
         ctrl.type_text.assert_called_once_with("Rahul", press_enter=True)
         self.assertEqual(points, [(210.0, 150.0, "click")])
         self.assertEqual(len(steps), 3)
@@ -274,7 +274,7 @@ class GeminiVisionAgentTests(unittest.TestCase):
 
         reply2 = flux.handle("haan bhej do")
         self.assertEqual(reply2, "Message bhej diya!")
-        ctrl.click.assert_called_once_with(920, 930, button="left", clicks=1)
+        ctrl.click.assert_called_once_with(920, 930, button="left", clicks=1, before_press=ANY)
 
         # Now test local cancel without hitting API
         fake_client.models.generate_content.side_effect = [

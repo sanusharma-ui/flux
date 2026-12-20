@@ -186,6 +186,7 @@ class ScreenCapture:
         self._grabber = grabber
         self.draw_grid = bool(draw_grid)
         self._prev_thumb: Optional[np.ndarray] = None
+        self._last_view: Optional[Image.Image] = None
 
     def _grab_pil(self) -> Image.Image:
         if self._grabber is not None:
@@ -200,6 +201,22 @@ class ScreenCapture:
 
     def reset_diff(self) -> None:
         self._prev_thumb = None
+        self._last_view = None
+
+    def unchanged_detail(self, nx: float, ny: float) -> bool:
+        """Require a nonblank, unchanged patch for icons with no accessible label."""
+        previous = self._last_view
+        if previous is None:
+            return False
+        current = self._grab_pil()
+        if previous.size != current.size:
+            return False
+        w, h = previous.size
+        x, y = norm_to_pixel(nx, ny, w, h)
+        box = (max(0, x - 12), max(0, y - 12), min(w, x + 13), min(h, y + 13))
+        patch = previous.crop(box)
+        low, high = patch.getextrema()
+        return high - low >= 20 and patch.tobytes() == current.crop(box).convert("L").tobytes()
 
     def capture(
         self,
@@ -223,6 +240,7 @@ class ScreenCapture:
             changed = diff_score >= self.diff_threshold
         self._prev_thumb = thumb
         gray = _to_gray_small(img)
+        self._last_view = img.convert("L")
 
         encoded = img
         if max(screen_w, screen_h) > self.max_edge:

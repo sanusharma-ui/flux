@@ -353,15 +353,110 @@ class OSExecutor:
         self._grounding_dirty = False
 
     @staticmethod
-    def _label_matches(target: GroundedElement, node: Dict[str, Any]) -> bool:
+    def _matches_query(query: str, label: str) -> bool:
+        # Fuzzy ranking helps discovery, but "Save" and "Save As" are different actions.
+        return bool(query.strip()) and " ".join(query.casefold().split()) == " ".join(label.casefold().split())
+
+    @staticmethod
+    def _hit_matches(target: GroundedElement, chain: List[Dict[str, Any]]) -> bool:
         want = target.name.strip().casefold()
         if not want:
             return False
-        for key in ("name", "help", "automation_id"):
-            if str(node.get(key, "") or "").strip().casefold() == want:
+        for node in chain:
+            kind = node.get("control_type")
+            label = str(node.get("name") or "").strip().casefold()
+            if kind in {"Window", "Document", "Pane", "Group", "Dialog"}:
+                break
+            if label == want and (kind == target.control_type or target.source in {"ocr", "cdp"}):
                 return True
-        # Unnamed inputs are labelled with their control type ("Edit") by the scanner.
-        return want == target.control_type.casefold() and str(node.get("control_type", "")) == target.control_type
+            if kind == "Text" and target.control_type == "Hyperlink" and label:
+                if label == want or (len(label) >= 6 and want.startswith(label + " | ")):
+                    return True
+            # A different actionable child wins over any matching ancestor.
+            if kind not in {"Text", "Image"}:
+                return False
+        return False
+
+    def _press_guard(self, nx, ny, target=None, hwnd=None):
+        """Bind a click to this window and point, then recheck after hover."""
+        if hwnd is None:
+            hwnd = self.controller.get_active_window().get("hwnd")
+        initial = self.ui_inspector.elements_at_point(nx, ny)
+        if target is None and self.grounding and self.grounding.hwnd and self.grounding.hwnd != hwnd:
+            raise SafetyViolation("Window changed since the screenshot. Inspect again.")
+
+        def verify():
+            if self.controller.get_active_window().get("hwnd") != hwnd:
+                raise SafetyViolation("Window changed before click. Inspect again.")
+            chain = self.ui_inspector.elements_at_point(nx, ny)
+            if chain != initial:
+                raise SafetyViolation("Target changed during hover. Inspect again.")
+            if target is None:
+                top = chain[0] if chain else {}
+                if top.get("name") and top.get("control_type") not in {"Document", "Pane", "Window", "Group", "Custom"}:
+                    return
+                if self._screen is None or not self._screen.unchanged_detail(nx, ny):
+                    raise SafetyViolation("Cannot verify coordinate target. Use a named or numbered control.")
+                return
+            if self._hit_matches(target, chain):
+                return
+            if chain and chain[0].get("control_type") not in {"Document", "Pane", "Group", "Custom"}:
+                raise SafetyViolation("Different control under cursor. Inspect again.")
+            if target.source in {"ocr", "cdp"}:
+                fresh = self._resolve_via_ocr(target.name)
+                if fresh and fresh["name"].casefold() == target.name.casefold() and (
+                    abs(fresh["x"] - nx) <= 2 and abs(fresh["y"] - ny) <= 2
+                ):
+                    return
+            else:
+                fresh = self.ui_inspector.scan_elements(timeout_s=0.6)
+                if any(e["name"] == target.name and e["control_type"] == target.control_type
+                       and e["x"] == nx and e["y"] == ny for e in fresh):
+                    return
+            raise SafetyViolation("Could not confirm the target after hover. Inspect again.")
+
+        return verify
+
+    def _named_guard(self, query, match, hwnd):
+        if not self._matches_query(query, match["name"]):
+            raise SafetyViolation("Only a fuzzy label match was found. Inspect and use the exact label or id.")
+        target = GroundedElement(
+            0, match["name"], match["control_type"], match["x"], match["y"],
+            match.get("width", 0), match.get("height", 0),
+            source="ocr" if match["control_type"] == "Text (OCR)" else "uia",
+        )
+        return self._press_guard(target.x, target.y, target, hwnd)
+
+    @staticmethod
+    def _bbox_probe_points(el: GroundedElement) -> List[Tuple[float, float]]:
+        """Return alternate interior points inside wide/tall elements in case the center is occluded (e.g. by FLUX HUD)."""
+        pts: List[Tuple[float, float]] = []
+        nx, ny = float(el.x), float(el.y)
+        if el.width >= 60:
+            dx = max(20.0, min(el.width * 0.34, el.width / 2.0 - 8.0))
+            pts.append((max(1.0, nx - dx), ny))
+            pts.append((min(999.0, nx + dx), ny))
+        if el.height >= 45:
+            dy = max(14.0, min(el.height * 0.32, el.height / 2.0 - 6.0))
+            pts.append((nx, max(1.0, ny - dy)))
+            pts.append((nx, min(999.0, ny + dy)))
+        return pts
+
+    @staticmethod
+    def _is_foreground_doc_hit(chain: List[Dict[str, Any]], active_title: str) -> bool:
+        """True when ElementFromPoint only resolved the browser's own Document/Pane container instead of a child node."""
+        if not chain or not active_title:
+            return False
+        top = chain[0]
+        ctype = str(top.get("control_type", "") or "").strip()
+        if ctype not in {"Document", "Pane", "Window", ""}:
+            return False
+        top_name = str(top.get("name", "") or "").strip().casefold()
+        if not top_name:
+            return False
+        title_cf = active_title.strip().casefold()
+        # e.g. top_name="(1448) musicmusic - YouTube", active_title="(1448) musicmusic - YouTube - Google Chrome"
+        return top_name in title_cf or title_cf.startswith(top_name)
 
     def _resolve_grounded(self, raw_id: Any) -> Tuple[GroundedElement, float, float, str]:
         """Map an element number to fresh, verified click coordinates or raise SafetyViolation."""
@@ -380,21 +475,43 @@ class OSExecutor:
             raise SafetyViolation(
                 "Foreground window changed since the element map was built; re-observe before clicking by id."
             )
+        if self._grounding_dirty:
+            raise SafetyViolation("Element map already used. Re-observe before clicking by id.")
+        active_title = str(active.get("title", "") or "")
 
         nx, ny = float(el.x), float(el.y)
         # 1) Exact hit-test: is the intended element really the topmost thing at that pixel?
-        chain = self.ui_inspector.elements_at_point(nx, ny) if hasattr(self.ui_inspector, "elements_at_point") else []
+        hit_fn = getattr(self.ui_inspector, "elements_at_point", None)
+        chain = hit_fn(nx, ny) if callable(hit_fn) else []
         if chain:
-            if any(self._label_matches(el, node) for node in chain):
+            if self._hit_matches(el, chain):
                 return el, nx, ny, "verified by hit-test"
-            found = next((str(n.get("name") or n.get("control_type") or "") for n in chain if n.get("name")), "")
-            raise SafetyViolation(
-                f"Element [{el.id}] {el.name!r} is no longer under its expected position"
-                + (f" (found {found!r} there)" if found else "")
-                + ". A popup may cover it or the page changed; re-observe."
-            )
 
-        # 2) Hit-test unavailable: fall back to a fresh scan, allowing small layout shifts.
+            # 1b) If the center of a wide/tall element (e.g. YouTube video card) is covered by FLUX HUD
+            #     or hits an inner container, try unobstructed interior points inside the same element box.
+            if callable(hit_fn):
+                for px, py in self._bbox_probe_points(el):
+                    alt_chain = hit_fn(px, py) or []
+                    if alt_chain and self._hit_matches(el, alt_chain):
+                        return el, px, py, "verified by hit-test (unobstructed offset)"
+
+            # 1c) Chromium/Edge ElementFromPoint sometimes returns the page's own Document wrapper instead of
+            #     the deep child hyperlink/input. Only in that case (or for non-UIA OCR/CDP elements on a clean
+            #     snapshot), fall through to Step 2 instead of falsely rejecting the click.
+            doc_hit = self._is_foreground_doc_hit(chain, active_title)
+            if not doc_hit:
+                if el.source in {"ocr", "cdp"}:
+                    top_ct = str(chain[0].get("control_type", "") or "").strip()
+                    if top_ct in {"Document", "Pane", "Custom", "Group"}:
+                        return el, nx, ny, f"grounded via {el.source}"
+                found = next((str(n.get("name") or n.get("control_type") or "") for n in chain if n.get("name")), "")
+                raise SafetyViolation(
+                    f"Element [{el.id}] {el.name!r} is no longer under its expected position"
+                    + (f" (found {found!r} there)" if found else "")
+                    + ". A popup may cover it or the page changed; re-observe."
+                )
+
+        # 2) Hit-test unavailable or returned generic browser Document: fall back to a fresh scan.
         fresh: List[Dict[str, Any]] = []
         scan = getattr(self.ui_inspector, "scan_elements", None)
         if callable(scan):
@@ -411,12 +528,14 @@ class OSExecutor:
             if same:
                 best = min(same, key=lambda e: (float(e["x"]) - nx) ** 2 + (float(e["y"]) - ny) ** 2)
                 dist = ((float(best["x"]) - nx) ** 2 + (float(best["y"]) - ny) ** 2) ** 0.5
-                if dist <= 40.0:
+                if dist <= 2.0:
                     return el, float(best["x"]), float(best["y"]), "verified by rescan"
+            if el.source in {"ocr", "cdp"}:
+                return el, nx, ny, f"grounded via {el.source}"
             raise SafetyViolation(f"Element [{el.id}] {el.name!r} is no longer visible where expected; re-observe.")
-        if self._grounding_dirty:
-            raise SafetyViolation("Screen may have changed after the previous action; re-observe before clicking by id.")
-        return el, nx, ny, "unverified (UI Automation unavailable)"
+        if el.source in {"ocr", "cdp"}:
+            return el, nx, ny, f"grounded via {el.source}"
+        raise SafetyViolation("Cannot verify this element. Re-observe the screen.")
 
     def _safe_focused_element(self, timeout_s: float = 0.12) -> Optional[Dict[str, Any]]:
         try:
@@ -446,19 +565,19 @@ class OSExecutor:
                 button = str(params.get("button", "left"))
                 clicks = int(params.get("clicks", 1))
                 self._notify_point(nx, ny, name)
-                px, py = self.controller.click(nx, ny, button=button, clicks=clicks)
+                px, py = self.controller.click(nx, ny, button=button, clicks=clicks, before_press=self._press_guard(nx, ny))
                 detail = f"Clicked ({px}, {py}) [{button} x{clicks}]"
 
             elif name == "double_click":
                 nx, ny = params["x"], params["y"]
                 self._notify_point(nx, ny, name)
-                px, py = self.controller.double_click(nx, ny)
+                px, py = self.controller.click(nx, ny, clicks=2, before_press=self._press_guard(nx, ny))
                 detail = f"Double-clicked ({px}, {py})"
 
             elif name == "right_click":
                 nx, ny = params["x"], params["y"]
                 self._notify_point(nx, ny, name)
-                px, py = self.controller.right_click(nx, ny)
+                px, py = self.controller.click(nx, ny, button="right", before_press=self._press_guard(nx, ny))
                 detail = f"Right-clicked ({px}, {py})"
 
             elif name == "move":
@@ -639,7 +758,7 @@ class OSExecutor:
                 before_window = self.controller.get_active_window()
                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 matched_via_ocr = False
-                if match is None:
+                if match is None and not control_type and not self.ui_inspector.find_ui_elements(query=query, limit=1):
                     ocr_match = self._resolve_via_ocr(query)
                     if ocr_match is not None:
                         match = ocr_match
@@ -685,7 +804,10 @@ class OSExecutor:
                         raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                 nx, ny = match["x"], match["y"]
                 self._notify_point(nx, ny, "click_element")
-                px, py = self.controller.click(nx, ny, button="left", clicks=clicks)
+                px, py = self.controller.click(
+                    nx, ny, button="left", clicks=clicks,
+                    before_press=self._named_guard(query, match, before_window.get("hwnd")),
+                )
                 fe = self._safe_focused_element(timeout_s=0.12)
                 detail = (
                     f"Clicked element {match['name']!r} ({match['control_type']}) "
@@ -732,7 +854,10 @@ class OSExecutor:
                     clicks = max(1, min(2, int(1 if raw_clicks is None else raw_clicks)))
                 self._grounding_dirty = True
                 self._notify_point(nx, ny, name)
-                px, py = self.controller.click(nx, ny, button=button, clicks=clicks)
+                px, py = self.controller.click(
+                    nx, ny, button=button, clicks=clicks,
+                    before_press=self._press_guard(nx, ny, el, self.grounding.hwnd or None),
+                )
                 detail = f"Clicked [{el.id}] {el.name!r} ({el.control_type}) at ({nx:g}, {ny:g}) [{how}]"
                 if name == "type_into_id":
                     self.safety.sleep_interruptible(0.12)

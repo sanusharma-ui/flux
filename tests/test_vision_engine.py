@@ -3,7 +3,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 from PIL import Image
 
@@ -116,7 +116,7 @@ class VisionControlEngineTests(unittest.TestCase):
             self.assertIn("profile", outcome.reply.lower())
             self.assertIn("App Guide — Instagram", prompts[0])
             self.assertIn("[2] Hyperlink \"Profile\"", prompts[0])
-            ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1)
+            ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1, before_press=ANY)
 
             # Workflow should now be persisted in episodic memory
             saved = mem.retrieve("instagram profile kholo")

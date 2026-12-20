@@ -1,12 +1,13 @@
 """Native Windows OS controller using Win32 SendInput, DPI-aware coordinates, and window APIs."""
 
 import ctypes
+import math
 from ctypes import wintypes
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 import webbrowser
 
@@ -191,6 +192,9 @@ def resolve_vk(key_name: str) -> int:
 class WindowsController:
     """Controls mouse, keyboard, apps, and windows natively on Windows."""
 
+    HOVER_DWELL_S = 0.04
+    BUTTON_HOLD_S = 0.035
+
     def __init__(self, safety: Optional[SafetyGuard] = None):
         self.user32 = ctypes.windll.user32 if os.name == "nt" else None
         self.safety = safety or SafetyGuard(cursor_provider=self.get_cursor_pos)
@@ -359,34 +363,79 @@ class WindowsController:
             mi=MOUSEINPUT(dx=ax, dy=ay, mouseData=0, dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, time=0, dwExtraInfo=0),
         )
         self._send_inputs([inp])
-        # Record the actual OS cursor position after SendInput to avoid false mouse-takeover aborts.
         actual_x, actual_y = self.get_cursor_pos()
+        # SendInput is asynchronous and 0..65535 quantization can drift 1-2px on scaled displays;
+        # snap synchronously via SetCursorPos when the OS cursor hasn't landed on the exact pixel.
+        if self.user32 and (abs(actual_x - px) > 1 or abs(actual_y - py) > 1):
+            try:
+                self.user32.SetCursorPos(int(px), int(py))
+                actual_x, actual_y = self.get_cursor_pos()
+            except Exception:
+                pass
+        # Record the actual OS cursor position to avoid false mouse-takeover aborts.
         self.safety.record_agent_cursor(actual_x, actual_y)
+
+    # Human-like pointer motion: glide along an eased path so apps receive a realistic stream of
+    # WM_MOUSEMOVE events (hover menus, YouTube thumbnails, tooltips) instead of a teleport.
+    GLIDE_MIN_DISTANCE_PX = 24
+    GLIDE_STEP_DELAY_S = 0.006
+
+    @staticmethod
+    def _glide_path(x0: int, y0: int, x1: int, y1: int) -> List[Tuple[int, int]]:
+        """Intermediate points (excluding the exact target) along an ease-in-out path."""
+        dist = math.hypot(x1 - x0, y1 - y0)
+        if dist < WindowsController.GLIDE_MIN_DISTANCE_PX:
+            return []
+        steps = int(max(4, min(28, math.sqrt(dist) * 0.65)))
+        points: List[Tuple[int, int]] = []
+        for i in range(1, steps):
+            t = i / steps
+            eased = 3 * t * t - 2 * t * t * t  # smoothstep: slow start, fast middle, gentle landing
+            pt = (int(round(x0 + (x1 - x0) * eased)), int(round(y0 + (y1 - y0) * eased)))
+            if not points or points[-1] != pt:
+                points.append(pt)
+        return points
+
+    def _glide_pixel(self, px: int, py: int) -> None:
+        if self.user32:
+            try:
+                x0, y0 = self.get_cursor_pos()
+            except Exception:
+                x0, y0 = px, py
+            for ix, iy in self._glide_path(x0, y0, px, py):
+                self._move_pixel(ix, iy)
+                self.safety.sleep_interruptible(self.GLIDE_STEP_DELAY_S)
+        self._move_pixel(px, py)
 
     def move(self, nx: float, ny: float) -> Tuple[int, int]:
         nx = self.safety.validate_norm_coord(nx, "x")
         ny = self.safety.validate_norm_coord(ny, "y")
         w, h = self.get_screen_size()
         px, py = norm_to_pixel(nx, ny, w, h)
-        self._move_pixel(px, py)
+        self._glide_pixel(px, py)
         return px, py
 
     def _verify_cursor_at(self, px: int, py: int) -> None:
         """Do not send pointer input if the cursor moved away from the intended pixel."""
         x, y = self.get_cursor_pos()
-        if abs(x - px) > 2 or abs(y - py) > 2:
-            raise SafetyViolation("Cursor moved away from the target; inspect the screen and try again.")
+        if abs(x - px) > 1 or abs(y - py) > 1:
+            raise SafetyViolation(
+                f"Cursor moved away from the target (expected ({px}, {py}), got ({x}, {y})); inspect the screen and try again."
+            )
 
-    def click(self, nx: float, ny: float, button: str = "left", clicks: int = 1) -> Tuple[int, int]:
+    def click(
+        self, nx: float, ny: float, button: str = "left", clicks: int = 1,
+        *, before_press: Optional[Callable[[], None]] = None,
+    ) -> Tuple[int, int]:
         btn = button.strip().lower()
         if btn not in {"left", "right", "middle"}:
             raise SafetyViolation(f"Unsupported mouse button: {button!r}")
         count = max(1, min(3, int(clicks)))
         self.validate_pointer_target(nx, ny)
+        expected_window = self.get_active_window().get("hwnd")
         px, py = self.move(nx, ny)
-        self.safety.sleep_interruptible(0.01)
-        self.validate_pointer_target(nx, ny)
-        self._verify_cursor_at(px, py)
+        # Brief hover dwell so hover-activated UI (menus, video cards, tooltips) settles before pressing.
+        self.safety.sleep_interruptible(self.HOVER_DWELL_S)
 
         down_flag, up_flag = {
             "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -396,12 +445,28 @@ class WindowsController:
 
         for idx in range(count):
             self.safety.check()
+            if before_press:
+                before_press()
+            # A scan can take time. Check physical input again after it finishes.
+            if self.get_active_window().get("hwnd") != expected_window:
+                raise SafetyViolation("Foreground window changed during mouse movement. Inspect again.")
+            self.validate_pointer_target(nx, ny)
+            self._verify_cursor_at(px, py)
+            self.safety.check()
+            # Press and release as separate events with a short, human-like hold: some Electron/web
+            # widgets ignore zero-duration clicks delivered in a single SendInput burst.
             self._send_inputs([
                 INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=down_flag, time=0, dwExtraInfo=0)),
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
             ])
+            try:
+                self.safety.sleep_interruptible(self.BUTTON_HOLD_S)
+            finally:
+                # Never leave a mouse button stuck down, even if the user aborts mid-click.
+                self._send_inputs([
+                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=up_flag, time=0, dwExtraInfo=0)),
+                ])
             if idx + 1 < count:
-                self.safety.sleep_interruptible(0.035)
+                self.safety.sleep_interruptible(0.045)
         return px, py
 
     def double_click(self, nx: float, ny: float) -> Tuple[int, int]:
