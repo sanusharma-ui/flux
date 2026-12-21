@@ -8,7 +8,7 @@ import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from PIL import Image
+from backend.os_control.observation import observe, ObservationError
 
 from backend.knowledge import EpisodicMemory, format_playbook_hints
 from backend.personality import FLUX_PERSONALITY
@@ -16,7 +16,6 @@ from backend.os_control import (
     AbortRequested,
     BrowserCdpBridge,
     GROUNDED_TOOL_DECLARATIONS,
-    GroundingSnapshot,
     OSExecutor,
     SafetyGuard,
     ScreenCapture,
@@ -242,34 +241,6 @@ class VisionControlEngine:
             except Exception:
                 pass
 
-    def _ground_active_window(
-        self,
-        active_info: Dict[str, Any],
-        *,
-        image: Optional[Image.Image] = None,
-        force_ocr: bool = False,
-        goal: str = "",
-    ) -> GroundingSnapshot:
-        if self.grounder is None:
-            return GroundingSnapshot()
-        try:
-            snap = self.grounder.ground(
-                hwnd=active_info.get("hwnd", 0),
-                window_title=str(active_info.get("title", "") or ""),
-                image=image,
-                force_ocr=force_ocr,
-                goal=goal,
-            )
-        except Exception:
-            snap = GroundingSnapshot()
-        setter = getattr(self.os_executor, "set_grounding", None)
-        if callable(setter):
-            try:
-                setter(snap)
-            except Exception:
-                pass
-        return snap
-
     @staticmethod
     def _build_verification_note(
         *,
@@ -357,33 +328,13 @@ class VisionControlEngine:
                 for w in raw_wins
             ]
 
-            self.os_executor.observe_input_focus(active_info.get("hwnd"))
-            snapshot = self._ground_active_window(active_info, goal=user_goal)
-
-            # If UIA + CDP returned sparse elements and OCR is configured, enrich with WinRT OCR on the raw frame
-            if (
-                self.grounder is not None
-                and self.grounder.ocr_grounder is not None
-                and (len(snapshot) < self.grounder.OCR_SPARSE_THRESHOLD or consecutive_noops >= 1)
-            ):
-                try:
-                    raw_img = self.screen._grab_pil()
-                    snapshot = self._ground_active_window(
-                        active_info,
-                        image=raw_img,
-                        force_ocr=consecutive_noops >= 1,
-                        goal=user_goal,
-                    )
-                except Exception:
-                    pass
-
-            if len(snapshot) > 0:
-                frame = self.screen.capture(
-                    draw_grid=True,
-                    annotate=lambda img, _snap=snapshot: ScreenGrounder.annotate(img, _snap),
-                )
-            else:
-                frame = self.screen.capture(draw_grid=True)
+            try:
+                frame, snapshot = observe(self.os_executor, self.screen, self.grounder,
+                                          active=active_info, goal=user_goal, force_ocr=consecutive_noops == 1)
+            except ObservationError as exc:
+                return VisionOutcome(reply=str(exc), steps_taken=step - 1, status="blocked")
+            self.screen.publish_reference(frame)
+            self.os_executor.set_grounding(snapshot)
 
             frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
             trace(
@@ -421,6 +372,8 @@ class VisionControlEngine:
                 f"Screen: {frame.screen_width}x{frame.screen_height} (0..1000 coordinate grid + numbered [id] tags)",
                 f"Active window: {active_win}",
             ]
+            if snapshot.truncated:
+                lines.append("Partial scan. Use find_ui_elements with the exact label before guessing a target.")
             if snapshot.current_url:
                 lines.append(f"Active browser URL: {snapshot.current_url}")
             lines.append(f"Open windows: {', '.join(open_wins_display) if open_wins_display else '(none)'}")

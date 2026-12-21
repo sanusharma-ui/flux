@@ -71,6 +71,13 @@ class ClickSafetyTests(TestCase):
             self.assertFalse(self.executor.execute("click_id", {"id": 1})["ok"])
         self.assertFalse(self.flags)
 
+    def test_occluding_dialog_never_receives_the_background_click(self):
+        self.hit = [dict(name="Save", control_type="Button", dialog="New dialog")]
+        for tool in ("click", "click_id"):
+            self.bind("Save")
+            self.assertFalse(self.executor.execute(tool, dict(id=1, x=500, y=500))["ok"])
+        self.assertFalse(self.flags)
+
     def test_no_hit_and_no_scan(self):
         self.hit = []
         self.assertFalse(self.executor.execute("click_id", {"id": 1})["ok"])

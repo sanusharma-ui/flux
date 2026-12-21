@@ -209,6 +209,23 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.ctrl.click.assert_not_called()
 
+    async def test_moved_window_and_changed_document_invalidate_badges(self):
+        for key, value in [("bounds", (10, 0, 610, 360)), ("document_id", "new")]:
+            active = dict(hwnd=1, title="Settings", bounds=(0, 0, 600, 360), document_id="old")
+            self.ctrl.get_active_window.return_value = active
+            snap = await self.publish()
+            active[key] = value
+            result = await self.call("click_id", id=snap.elements[0].id)
+            self.assertFalse(result["ok"])
+        self.ctrl.click.assert_not_called()
+
+    async def test_same_label_replacement_before_move_is_rejected(self):
+        self.elements[0]["automation_id"] = "old"
+        snap = await self.publish()
+        self.elements[0]["automation_id"] = "replacement"
+        self.assertFalse((await self.call("click_id", id=snap.elements[0].id))["ok"])
+        self.ctrl.click.assert_not_called()
+
     async def test_live_animation_and_unchanged_form_both_lack_proof(self):
         self.ctrl.click.side_effect = [(400, 210), (400, 210)]
         for changed, shade in [(True, "white"), (False, "white")]:

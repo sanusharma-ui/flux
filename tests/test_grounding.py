@@ -20,6 +20,22 @@ from backend.os_control.grounding import draw_marks, select_elements
 
 
 class GroundingAndZoomTests(unittest.TestCase):
+    def test_dialog_scope_and_equal_labels(self):
+        button = dict(name="Continue", control_type="Button", x=120, y=410, width=80, height=25)
+        dialog = dict(button, dialog="Registration", automation_id="confirm", x=530)
+        elements = [button, dialog, dict(dialog, x=620, enabled=False)]
+        inspector = UIAutomationInspector(element_provider=lambda _: elements)
+        self.assertEqual(inspector.resolve_element("Continue")["x"], 530)
+        snap = ScreenGrounder(inspector).ground()
+        self.assertEqual([el.x for el in snap.elements], [530])
+        self.assertEqual(snap.elements[0].automation_id, "confirm")
+        elements.append(dict(dialog, x=300, control_type="Hyperlink"))
+        self.assertIsNone(inspector.resolve_element("Continue"))
+
+    def test_overlapping_actions_keep_role_and_identity(self):
+        el = dict(name="Continue", control_type="Button", x=120, y=410, width=80, height=25)
+        self.assertEqual(len(select_elements([el, dict(el, control_type="Hyperlink")], 20)), 2)
+
     def test_select_elements_dedupes_nested_and_sorts_reading_order(self):
         raw = [
             {"name": "Profile", "control_type": "Hyperlink", "x": 45, "y": 615, "width": 120, "height": 42},

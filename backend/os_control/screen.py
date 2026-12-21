@@ -228,7 +228,9 @@ class ScreenCapture:
             return self._grabber()
         if _mss is not None:
             with _mss.mss() as sct:
-                monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+                monitor = next((m for m in sct.monitors[1:] if m["left"] == 0 and m["top"] == 0), None)
+                if monitor is None:
+                    raise RuntimeError("Unsupported display: cannot identify the primary screen.")
                 shot = sct.grab(monitor)
                 return Image.frombytes("RGB", shot.size, shot.rgb)
         img = ImageGrab.grab(all_screens=False)
@@ -266,8 +268,9 @@ class ScreenCapture:
         draw_grid: Optional[bool] = None,
         annotate: Optional[Callable[[Image.Image], Image.Image]] = None,
         defer_reference: bool = False,
+        image: Optional[Image.Image] = None,
     ) -> CapturedFrame:
-        img = self._grab_pil()
+        img = self._grab_pil() if image is None else image
         if img.mode != "RGB":
             img = img.convert("RGB")
         screen_w, screen_h = img.size

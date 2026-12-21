@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 import json
 import re
 import time
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -54,6 +54,9 @@ class GroundedElement:
     help: str = ""
     is_password: bool = False
     source: str = "uia"
+    automation_id: str = ""
+    dialog: str = ""
+    enabled: bool = True
 
     @property
     def area(self) -> int:
@@ -62,6 +65,8 @@ class GroundedElement:
     def describe(self) -> str:
         label = json.dumps(self.name[:70], ensure_ascii=False)
         parts = [f"[{self.id}] {self.control_type} {label} @({self.x},{self.y}) {self.width}x{self.height}"]
+        if self.dialog:
+            parts.append(f"dialog={json.dumps(self.dialog[:48], ensure_ascii=False)}")
         if self.help:
             parts.append(f"hint={json.dumps(self.help[:60], ensure_ascii=False)}")
         if self.is_password:
@@ -76,6 +81,13 @@ class GroundingSnapshot:
     window_title: str = ""
     current_url: str = ""
     created_at: float = field(default_factory=time.monotonic)
+    context: Optional[Tuple[Any, ...]] = None
+    image_size: Tuple[int, int] = (0, 0)
+    truncated: bool = False
+    candidates: int = 0
+    dialog_visible: bool = False
+    scan_ms: int = 0
+    document_valid: Optional[Callable[[], bool]] = field(default=None, repr=False, compare=False)
 
     def __len__(self) -> int:
         return len(self.elements)
@@ -171,6 +183,7 @@ def select_elements(
     raw: Iterable[Dict[str, Any]],
     max_elements: int = 80,
     focus_terms: Sequence[str] = (),
+    *, reading_order: bool = True,
 ) -> List[Dict[str, Any]]:
     """Deduplicate overlapping controls, keep the most useful ones, and order them in reading order.
 
@@ -179,7 +192,7 @@ def select_elements(
     """
     items = [
         e for e in raw
-        if isinstance(e, dict) and str(e.get("name", "")).strip() and float(e.get("width", 0) or 0) >= 1
+        if isinstance(e, dict) and e.get("enabled", True) and str(e.get("name", "")).strip() and float(e.get("width", 0) or 0) >= 1
         and float(e.get("height", 0) or 0) >= 1
     ]
     items.sort(key=lambda e: _priority(e, focus_terms), reverse=True)
@@ -190,11 +203,21 @@ def select_elements(
         name_l = str(el.get("name", "")).strip().casefold()
         duplicate = False
         for other, obox in zip(kept, kept_boxes):
+            # Distinct actions may share a rectangle. Collapse only equivalent
+            # candidates or a decorative Text/Image nested under the action.
+            if name_l != str(other.get("name", "")).strip().casefold():
+                continue
+            if el.get("dialog") != other.get("dialog"):
+                continue
+            if el.get("control_type") not in {"Text", "Image"} and (
+                    el.get("control_type") != other.get("control_type")
+                    or el.get("automation_id") != other.get("automation_id")):
+                continue
             if _iou(box, obox) >= 0.7:
                 duplicate = True
                 break
             # e.g. Hyperlink "Profile" wrapping an Image/Text also named "Profile"
-            if name_l == str(other.get("name", "")).strip().casefold() and (_contains(obox, box) or _contains(box, obox)):
+            if _contains(obox, box) or _contains(box, obox):
                 duplicate = True
                 break
         if duplicate:
@@ -203,7 +226,8 @@ def select_elements(
         kept_boxes.append(box)
         if len(kept) >= max(1, int(max_elements)):
             break
-    kept.sort(key=lambda e: (int(e.get("y", 0)) // 25, int(e.get("x", 0))))
+    if reading_order:
+        kept.sort(key=lambda e: (int(e.get("y", 0)) // 25, int(e.get("x", 0))))
     return kept
 
 
@@ -293,6 +317,7 @@ class ScreenGrounder:
         window_title: str = "",
         *,
         image: Optional[Image.Image] = None,
+        capture_image: Optional[Callable[[], Image.Image]] = None,
         force_ocr: bool = False,
         goal: str = "",
     ) -> GroundingSnapshot:
@@ -309,10 +334,20 @@ class ScreenGrounder:
                 pass
 
         # 2. Deep Windows UI Automation
-        combined.extend(self._raw_elements())
+        ui = self._raw_elements()
+        dialog = getattr(self.inspector, "dialog_visible", False) is True or any(e.get("dialog") for e in ui)
+        if dialog:
+            combined = [e for e in ui if e.get("dialog")]
+        else:
+            combined.extend(ui)
+
+        # Capture after establishing the document identity. The observer checks
+        # that identity again after encoding and uses this exact image for badges.
+        if capture_image is not None:
+            image = capture_image()
 
         # 3. Native Windows WinRT OCR fallback when UIA + CDP are sparse (or explicitly requested)
-        if self.ocr_grounder is not None and image is not None and (force_ocr or len(combined) < self.OCR_SPARSE_THRESHOLD):
+        if not dialog and self.ocr_grounder is not None and image is not None and (force_ocr or len(combined) < self.OCR_SPARSE_THRESHOLD):
             try:
                 ocr_els = self.ocr_grounder.scan_image(image)
                 if isinstance(ocr_els, list):
@@ -320,7 +355,10 @@ class ScreenGrounder:
             except Exception:
                 pass
 
-        selected = select_elements(combined, max_elements=self.max_elements, focus_terms=focus_terms_from_goal(goal))
+        selected = select_elements(combined, max_elements=self.max_elements + 1,
+                                   focus_terms=focus_terms_from_goal(goal), reading_order=False)
+        truncated = len(selected) > self.max_elements or getattr(self.inspector, "scan_truncated", False) is True
+        selected = sorted(selected[:self.max_elements], key=lambda e: (int(e.get("y", 0)) // 25, int(e.get("x", 0))))
         elements = tuple(
             GroundedElement(
                 id=idx,
@@ -333,6 +371,9 @@ class ScreenGrounder:
                 help=str(e.get("help", "") or ""),
                 is_password=bool(e.get("is_password", False)),
                 source=str(e.get("source", "uia") or "uia"),
+                automation_id=str(e.get("automation_id") or ""),
+                dialog=str(e.get("dialog") or ""),
+                enabled=bool(e.get("enabled", True)),
             )
             for idx, e in enumerate(selected, start=1)
         )
@@ -345,6 +386,9 @@ class ScreenGrounder:
             hwnd=hwnd_i,
             window_title=str(window_title or ""),
             current_url=current_url,
+            truncated=truncated,
+            candidates=len(combined),
+            dialog_visible=dialog,
         )
 
     @staticmethod

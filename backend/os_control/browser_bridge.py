@@ -99,7 +99,7 @@ _DOM_INSPECT_JS = r"""
       source: 'cdp',
     });
   }
-  return { url: location.href, title: document.title, elements: out };
+  return { url: location.href, title: document.title, document_id: performance.timeOrigin, focused: document.hasFocus(), elements: out };
 })()
 """
 
@@ -237,10 +237,12 @@ class BrowserCdpBridge:
         self.timeout_s = max(0.08, float(timeout_s))
         self.retry_cooldown_s = max(1.0, float(retry_cooldown_s))
         self._page_provider = page_provider
+        self.document_stamp = None
         self._unavailable_until: float = 0.0
 
     def inspect_active_tab(self, window_title: str) -> Tuple[str, List[Dict[str, Any]]]:
         """Return (current_url, dom_elements) when a browser window is active & CDP is reachable."""
+        self.document_stamp = None
         if not _is_browser_window(window_title):
             return "", []
 
@@ -250,6 +252,7 @@ class BrowserCdpBridge:
                 if isinstance(res, dict):
                     url = str(res.get("url", "") or "")
                     els = [e for e in (res.get("elements") or []) if isinstance(e, dict)]
+                    self.document_stamp = ("", url, res.get("document_id"))
                     return url, els
             except Exception:
                 return "", []
@@ -292,8 +295,22 @@ class BrowserCdpBridge:
         ws_url = str(chosen.get("webSocketDebuggerUrl", ""))
         fallback_url = str(chosen.get("url", "") or "")
         dom_res = _cdp_ws_eval(ws_url, _DOM_INSPECT_JS, timeout_s=max(0.6, self.timeout_s * 3))
-        if not isinstance(dom_res, dict):
-            return fallback_url, []
+        if not isinstance(dom_res, dict) or not dom_res.get("focused"):
+            return "", []
         url = str(dom_res.get("url") or fallback_url)
+        self.document_stamp = (ws_url, url, dom_res.get("document_id"))
         elements = [e for e in (dom_res.get("elements") or []) if isinstance(e, dict)]
         return url, elements
+
+    def document_matches(self, window_title, stamp):
+        """Check the same document without walking the DOM again."""
+        try:
+            if self._page_provider is not None:
+                page = self._page_provider(window_title)
+            else:
+                page = _cdp_ws_eval(stamp[0], "({url:location.href, document_id:performance.timeOrigin,"
+                                    "focused:document.hasFocus()})", timeout_s=self.timeout_s)
+            return bool(page and page.get("focused", True)
+                        and (page.get("url"), page.get("document_id")) == stamp[1:])
+        except Exception:
+            return False

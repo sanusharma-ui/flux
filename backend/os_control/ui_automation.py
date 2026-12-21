@@ -277,6 +277,8 @@ if os.name == "nt":
     _ole32.CoCreateInstance.restype = ctypes.c_long
 
     _oleaut32 = ctypes.WinDLL("oleaut32")
+    _oleaut32.VariantClear.argtypes = [ctypes.c_void_p]
+    _oleaut32.VariantClear.restype = ctypes.c_long
     _oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
     _oleaut32.SysFreeString.restype = None
 
@@ -313,6 +315,7 @@ if os.name == "nt":
     _PROTO_WALK_ELEM_CACHE = ctypes.WINFUNCTYPE(
         ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
     )
+    _PROTO_PROPERTY = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
     _PROTO_PATTERN_AS = ctypes.WINFUNCTYPE(
         ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
     )
@@ -566,6 +569,7 @@ def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
         "y": int(elem.get("y", 0)),
         "width": int(elem.get("width", 0)),
         "height": int(elem.get("height", 0)),
+        **{k: elem[k] for k in ("dialog", "enabled", "automation_id") if k in elem},
     }
 
 
@@ -630,6 +634,7 @@ def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.
                 UIA_AutomationIdPropertyId,
                 UIA_HelpTextPropertyId,
                 UIA_IsPasswordPropertyId,
+                30174,  # UIA_IsDialogPropertyId
             ):
                 add_prop(p_cache, prop_id)
         else:
@@ -666,6 +671,17 @@ def _extract_element_fields(
         rect = _read_rect_prop(elem_ptr, 43)
     ct_name = CONTROL_TYPE_NAMES.get(ct_id, f"Control({ct_id})" if ct_id else "Unknown")
     return name, ct_name, auto_id, rect, offscreen, enabled, focusable
+
+
+def _is_dialog(ptr, cached):
+    # GetCachedPropertyValue / GetCurrentPropertyValue. VARIANT is at most
+    # 24 bytes on Windows. Unsupported properties can return an interface.
+    value = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(ptr)[12 if cached else 10])(ptr, 30174, ctypes.byref(value))
+        return hr >= 0 and value[0] & 0xffff == 11 and bool(value[1] & 0xffff)
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value))
 
 
 def _writable_value(elem_ptr: ctypes.c_void_p) -> bool:
@@ -725,6 +741,8 @@ class UIAutomationInspector:
         self._element_provider = element_provider
         self._focused_provider = focused_provider
         self._point_provider = point_provider
+        self.scan_truncated = False
+        self.dialog_visible = False
 
     def elements_at_point(self, nx: float, ny: float, max_ancestors: int = 7) -> List[Dict[str, Any]]:
         """Hit-test the topmost UI element at normalized (nx, ny) and return it plus its ancestors.
@@ -762,12 +780,17 @@ class UIAutomationInspector:
                     for _ in range(max(1, int(max_ancestors))):
                         name, ct_name, auto_id, _rect, _off, _en, _foc = _extract_element_fields(p_elem, cached=False)
                         help_text, _pw = _extract_extra_fields(p_elem, cached=False)
+                        if ct_name in {"Window", "Pane", "Group", "Custom"} and _is_dialog(p_elem, False):
+                            for descendant in chain:
+                                descendant["dialog"] = name or auto_id or "(dialog)"
+                            break
                         if ct_name == "Window":
                             break
                         chain.append({
                             "name": name,
                             "help": help_text,
                             "automation_id": auto_id,
+                            "enabled": _en and not _off,
                             "control_type": ct_name,
                         })
                         if get_parent is None:
@@ -798,7 +821,10 @@ class UIAutomationInspector:
             return []
 
     def _scan_foreground_elements(self, timeout_s: float) -> List[Dict[str, Any]]:
-        return [_compact_element(e) for e in self._scan_raw(timeout_s=timeout_s)]
+        visible = self._scan_raw(timeout_s=timeout_s)
+        in_dialog = self.dialog_visible or any(e.get("dialog") for e in visible)
+        return [_compact_element(e) for e in visible if e.get("enabled", True)
+                and (not in_dialog or e.get("dialog"))]
 
     @staticmethod
     def _find_main_sibling_hwnd(fg_hwnd: int, screen_w: int, screen_h: int) -> int:
@@ -847,10 +873,14 @@ class UIAutomationInspector:
             return 0
 
     def _scan_raw(self, timeout_s: float) -> List[Dict[str, Any]]:
+        self.scan_truncated = False
+        self.dialog_visible = False
         if self._element_provider is not None:
             try:
                 raw = self._element_provider(timeout_s)
-                return [_full_element(e) for e in raw if isinstance(e, dict)]
+                elements = [_full_element(e) for e in raw if isinstance(e, dict)]
+                self.dialog_visible = any(e.get("dialog") for e in elements)
+                return elements
             except Exception:
                 return []
 
@@ -865,7 +895,7 @@ class UIAutomationInspector:
         results = self._scan_hwnd(hwnd, timeout_s=timeout_s, screen_w=screen_w, screen_h=screen_h)
         # If foreground is a tiny floating popup (e.g. Google One-Tap "Continue as ..."), also scan
         # the owning app's main window so buttons behind the popup (e.g. "Log in") remain clickable.
-        if len(results) <= 8:
+        if len(results) <= 8 and not self.dialog_visible:
             sibling = self._find_main_sibling_hwnd(hwnd, screen_w, screen_h)
             if sibling:
                 sib_results = self._scan_hwnd(sibling, timeout_s=max(0.45, timeout_s * 0.8), screen_w=screen_w, screen_h=screen_h)
@@ -875,7 +905,7 @@ class UIAutomationInspector:
     def _scan_hwnd(self, hwnd: int, *, timeout_s: float, screen_w: int, screen_h: int) -> List[Dict[str, Any]]:
         deadline = time.monotonic() + max(0.05, float(timeout_s))
         results: List[Dict[str, Any]] = []
-        seen_keys: List[Tuple[str, str, int, int]] = []
+        seen_keys = []
 
         # Visible bounds of the window itself; web/Electron Documents narrow this further to their viewport.
         window_clip: Optional[Tuple[int, int, int, int]] = None
@@ -895,8 +925,9 @@ class UIAutomationInspector:
                 p_walker = ctypes.c_void_p()
                 p_root = ctypes.c_void_p()
                 ClipRect = Optional[Tuple[int, int, int, int]]
-                queue: deque[Tuple[ctypes.c_void_p, int, bool, ClipRect]] = deque()
-                content_queue: deque[Tuple[ctypes.c_void_p, int, bool, ClipRect]] = deque()
+                Node = Tuple[ctypes.c_void_p, int, bool, ClipRect, str]
+                queue: deque[Node] = deque()
+                content_queue: deque[Node] = deque()
                 try:
                     vt_uia = _vtable(p_uia)
                     # IUIAutomation::ControlViewWalker is slot 14
@@ -931,7 +962,7 @@ class UIAutomationInspector:
                     # Instagram/YouTube/WhatsApp buttons) get most of the time budget so they are
                     # not starved by browser chrome (tabs, bookmarks), while app chrome still gets
                     # a guaranteed share.
-                    queue.append((p_root, 0, False, window_clip))
+                    queue.append((p_root, 0, False, window_clip, ""))
                     p_root = ctypes.c_void_p()  # ownership transferred to queue
                     visited = 0
                     turn = 0
@@ -942,9 +973,9 @@ class UIAutomationInspector:
 
                         turn += 1
                         if content_queue and (not queue or turn % 4 != 0):
-                            elem_ptr, depth, in_doc, clip = content_queue.popleft()
+                            elem_ptr, depth, in_doc, clip, dialog = content_queue.popleft()
                         else:
-                            elem_ptr, depth, in_doc, clip = queue.popleft()
+                            elem_ptr, depth, in_doc, clip, dialog = queue.popleft()
                         visited += 1
                         try:
                             descend = True
@@ -954,6 +985,11 @@ class UIAutomationInspector:
                                 name, ct_name, auto_id, rect, offscreen, enabled, focusable = _extract_element_fields(
                                     elem_ptr, cached=use_cache
                                 )
+                                if (not offscreen and ct_name in {"Window", "Pane", "Group", "Custom"}
+                                        and _is_dialog(elem_ptr, use_cache)):
+                                    self.dialog_visible = True
+                                    dialog = name or auto_id or "(dialog)"
+                                    child_clip = _intersect_rects(clip, rect)
                                 if ct_name == "Document":
                                     child_in_doc = True
                                     # Page content is only visible inside the document viewport.
@@ -965,7 +1001,7 @@ class UIAutomationInspector:
                                 is_candidate = ct_name in INTERACTIVE_CONTROL_TYPES or (
                                     ct_name in FOCUSABLE_EXTRA_TYPES and focusable
                                 )
-                                if is_candidate and enabled and not offscreen and rect is not None:
+                                if is_candidate and not offscreen and rect is not None:
                                     box = _rect_to_norm_box(rect, screen_w, screen_h, clip=clip)
                                     if box is not None:
                                         nx, ny, nw, nh = box
@@ -979,7 +1015,7 @@ class UIAutomationInspector:
                                             label = ct_name
                                         if label:
                                             # Deduplicate near-identical overlapping controls
-                                            lbl_l = label.lower()
+                                            lbl_l = (label.casefold(), dialog, auto_id, enabled)
                                             dup = False
                                             for sk_lbl, sk_ct, sk_x, sk_y in seen_keys:
                                                 if sk_lbl == lbl_l and sk_ct == ct_name and abs(sk_x - nx) <= 4 and abs(sk_y - ny) <= 4:
@@ -996,9 +1032,14 @@ class UIAutomationInspector:
                                                     "height": nh,
                                                     "help": help_text if help_text != label else "",
                                                     "is_password": bool(is_password),
+                                                    "enabled": enabled,
+                                                    "automation_id": auto_id,
+                                                    "dialog": dialog,
                                                 })
 
                             pending = len(queue) + len(content_queue)
+                            if depth >= self.max_depth or visited + pending >= self.max_nodes:
+                                self.scan_truncated = True
                             # Enqueue children for BFS if within depth & budget
                             if descend and depth < self.max_depth and (visited + pending) < self.max_nodes and time.monotonic() < deadline:
                                 target_q = content_queue if child_in_doc else queue
@@ -1012,7 +1053,7 @@ class UIAutomationInspector:
                                     if time.monotonic() >= deadline or (visited + len(queue) + len(content_queue)) >= self.max_nodes:
                                         _com_release(child)
                                         break
-                                    target_q.append((child, depth + 1, child_in_doc, child_clip))
+                                    target_q.append((child, depth + 1, child_in_doc, child_clip, dialog))
                                     next_sib = ctypes.c_void_p()
                                     if use_cache:
                                         hr_c = get_next_sibling(p_walker, child, p_cache, ctypes.byref(next_sib))
@@ -1022,6 +1063,8 @@ class UIAutomationInspector:
                         finally:
                             _com_release(elem_ptr)
                 finally:
+                    if queue or content_queue or time.monotonic() >= deadline:
+                        self.scan_truncated = True
                     for pending_q in (queue, content_queue):
                         while pending_q:
                             _com_release(pending_q.popleft()[0])
@@ -1089,6 +1132,12 @@ class UIAutomationInspector:
             elements = self._scan_foreground_elements(timeout_s=timeout_s)
         except Exception:
             return None
+
+        label = " ".join(q.casefold().split())
+        exact = [e for e in elements if (not ct or _matches_control_type(e["control_type"], ct))
+                 and " ".join(e["name"].casefold().split()) == label]
+        if exact:
+            return _compact_element(exact[0]) if len(exact) == 1 else None
 
         ranked: List[Tuple[float, Dict[str, Any]]] = []
         for elem in elements:

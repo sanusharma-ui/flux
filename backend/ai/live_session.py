@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-from dataclasses import replace
 from itertools import count
 import threading
 import time
@@ -21,6 +20,7 @@ from backend.os_control import (
     TOOL_DECLARATIONS,
 )
 from backend.os_control.grounding import ScreenGrounder
+from backend.os_control.observation import observe
 from backend.os_control.screen import region_diff
 from backend.telemetry import trace, trace_attempt
 
@@ -312,7 +312,12 @@ class GeminiLiveSession:
                 self._rejected_points.clear()
                 self._last_left_click = None
                 self._failed_targets.clear()
-                self.os_executor.set_grounding(None)
+                if self.video_enabled:
+                    self.os_executor.invalidate_observation()
+                else:
+                    # No initial stream frame is expected in tool-only sessions.
+                    self.os_executor.set_grounding(None)
+                    self.os_executor.reset_input_binding()
                 self._input_transcript_buf.clear()
                 self._output_transcript_buf.clear()
                 self._cancelled_tool_ids.clear()
@@ -629,22 +634,7 @@ class GeminiLiveSession:
                 await asyncio.sleep(step)
 
     def _observe(self):
-        active = self.os_executor.controller.get_active_window()
-        self.os_executor.observe_input_focus(active.get("hwnd"))
-        snap = self._grounder.ground(hwnd=active.get("hwnd"), window_title=active.get("title", ""))
-        # Never recycle a badge for another control while an older frame is in flight.
-        previous = self.os_executor.grounding
-        prior_ids = {}
-        if previous is not None and previous.hwnd == snap.hwnd:
-            prior_ids = {replace(el, id=0): el.id for el in previous.elements}
-        elements = tuple(replace(el, id=prior_ids.get(replace(el, id=0)) or next(self._ids))
-                         for el in snap.elements)
-        snap = replace(snap, elements=elements)
-        frame = self.screen.capture(draw_grid=True, defer_reference=True,
-                                    annotate=lambda img: self._grounder.annotate(img, snap))
-        if self.os_executor.controller.get_active_window().get("hwnd") != active.get("hwnd"):
-            raise RuntimeError("Foreground window changed during capture")
-        return frame, snap
+        return observe(self.os_executor, self.screen, self._grounder, live_ids=self._ids)
 
     async def _capture_screen_frame(self):
         if self._capture_lock is None:
@@ -735,7 +725,7 @@ class GeminiLiveSession:
                         self._last_frame_ts == 0.0
                         or bool(frame.changed)
                         or getattr(self.os_executor.grounding, "elements", None) != snap.elements
-                        or getattr(self.os_executor.grounding, "hwnd", None) != snap.hwnd
+                        or getattr(self.os_executor.grounding, "context", None) != snap.context
                         or (now - self._last_frame_ts) >= self.video_keepalive
                     )
                     if should_send and frame.jpeg_bytes and not self._async_stop.is_set():
@@ -1169,6 +1159,7 @@ class GeminiLiveSession:
                             diff_score = round(float(frame.diff_score), 4)
                             if frame.jpeg_bytes and not self._is_stopped_or_aborted():
                                 await self._publish_frame(session, frame, snap)
+                                result["scan_truncated"] = snap.truncated
                                 if name in _COORDINATE_CLICKS | {"click_id", "click_element"} and result.get("ok"):
                                     old_ids = {el.id for el in prior_map.elements} if prior_map else set()
                                     ordered = sorted(snap.elements, key=lambda el: el.id in old_ids)[:24]
@@ -1209,7 +1200,7 @@ class GeminiLiveSession:
                             result["effect_verified"] = False
                             mutation_failed = True
                             result["verification_error"] = str(exc)
-                            self.os_executor.set_grounding(None)
+                            self.os_executor.invalidate_observation()
                             self.screen.reset_diff()
                             self._last_gray = None
                             self._last_frame_ts = 0.0

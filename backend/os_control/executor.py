@@ -1,11 +1,13 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
 from copy import copy
+import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
+from backend.os_control.observation import context_key
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
 from backend.os_control.screen import ScreenCapture, vertical_motion, _to_gray_small, region_diff
 from backend.os_control.ui_automation import UIAutomationInspector, score_element_match
@@ -366,6 +368,7 @@ class OSExecutor:
         self._ocr_grounder = ocr_grounder
         self._screen = screen
         self.grounding: Optional[GroundingSnapshot] = None
+        self._observation_invalid = False
         self._input_binding = None
         # Set after any pointer action: later click_id calls in the same batch must be re-verified
         # strictly because the screen may have changed since the element map was built.
@@ -386,16 +389,29 @@ class OSExecutor:
             return None
         grounder = self._ocr_grounder or WindowsOcrGrounder(timeout_s=2.0)
         screen = self._screen or ScreenCapture()
+        # OCR has no parent hierarchy. Never use it to escape a modal scope.
+        if (getattr(self.ui_inspector, "dialog_visible", False) is True
+                or (self.grounding is not None and self.grounding.dialog_visible)):
+            trace("OS", "target_probe", "OCR skipped inside dialog", meta={"reason": "dialog_scope"})
+            return None
+        started = time.monotonic()
+        bounds = self.controller.get_active_window().get("bounds")
         try:
             img = screen._grab_pil()
-            ocr_elements = grounder.scan_image(img)
+            if bounds and isinstance(grounder, WindowsOcrGrounder):
+                ocr_elements = grounder.scan_region(img, bounds, query=query)
+            else:
+                ocr_elements = grounder.scan_image(img)
         except Exception:
             return None
-        if not ocr_elements:
-            return None
-
         exact = [el for el in ocr_elements if self._matches_query(query, el["name"])]
-        if len(exact) != 1:
+        cap = getattr(grounder, "max_elements", None)
+        capped = isinstance(cap, int) and len(ocr_elements) >= cap
+        reason = "truncated" if capped else "ambiguous" if len(exact) > 1 else "exact" if exact else "missing"
+        trace("OS", "target_probe", "OCR label probe", meta={
+            "resolution": "ocr", "reason": reason, "cropped": bool(bounds), "truncated": capped,
+            "scan_ms": int((time.monotonic() - started) * 1000), "exact_count": len(exact)})
+        if capped or len(exact) != 1:
             return None
         best = exact[0]
         return {
@@ -408,7 +424,24 @@ class OSExecutor:
     def set_grounding(self, snapshot: Optional[GroundingSnapshot]) -> None:
         """Bind the numbered element map that the model saw on the latest screenshot."""
         self.grounding = snapshot
+        self._observation_invalid = False
         self._grounding_dirty = False
+
+    def invalidate_observation(self):
+        self.grounding = None
+        self._observation_invalid = True
+        self.reset_input_binding()
+
+    def _check_context(self):
+        snap = self.grounding
+        if self._observation_invalid:
+            raise SafetyViolation("No valid screen observation. Refresh the frame first.")
+        if snap is not None and snap.context is not None:
+            if (snap.age_s() > _GROUNDING_MAX_AGE_S
+                    or (snap.document_valid is not None and not snap.document_valid())
+                    or context_key(self.controller.get_active_window()) != snap.context):
+                self.invalidate_observation()
+                raise SafetyViolation("Stale screen: window, document or display changed. Inspect again.")
 
     @staticmethod
     def _matches_query(query: str, label: str) -> bool:
@@ -420,14 +453,20 @@ class OSExecutor:
         want = target.name.strip().casefold()
         if not want:
             return False
+        if chain and target.dialog != (chain[0].get("dialog") or ""):
+            return False
         for node in chain:
             kind = node.get("control_type")
             label = str(node.get("name") or "").strip().casefold()
             if kind in {"Window", "Document", "Pane", "Group", "Dialog"}:
                 break
+            if node.get("enabled") is False:
+                return False
             if label == want and (kind == target.control_type or target.source in {"ocr", "cdp"}):
+                if target.automation_id and target.automation_id != node.get("automation_id"):
+                    return False
                 return True
-            if kind == "Text" and target.control_type == "Hyperlink" and label:
+            if kind == "Text" and target.control_type == "Hyperlink" and label and not target.automation_id:
                 if label == want or (len(label) >= 6 and want.startswith(label + " | ")):
                     return True
             # A different actionable child wins over any matching ancestor.
@@ -452,6 +491,10 @@ class OSExecutor:
     def _same_location(first, second):
         if not second or any(first.get(k) != second.get(k) for k in ("name", "control_type")):
             return False
+        if any((first.get(k) or "") != (second.get(k) or "") for k in ("automation_id", "dialog")):
+            return False
+        if second.get("enabled") is False:
+            return False
         # Allow only small layout jitter within both rectangles.
         for axis, size in (("x", "width"), ("y", "height")):
             margin = min(first.get(size, 0), second.get(size, 0)) / 4
@@ -469,7 +512,9 @@ class OSExecutor:
 
         # Bind raw clicks to a known control only when both the last sent
         # rectangle and a live hit agree. Never snap to a nearby guess.
-        if target is None and self.grounding:
+        if target is None and self.grounding is not None:
+            if initial and initial[0].get("dialog") and not self.grounding.dialog_visible:
+                raise SafetyViolation("A new dialog covers the displayed controls. Inspect again.")
             under_point = [el for el in self.grounding.elements
                            if abs(el.x - nx) < el.width / 2 and abs(el.y - ny) < el.height / 2]
             if (self._control_identity(initial) is None and len(under_point) == 1
@@ -484,8 +529,15 @@ class OSExecutor:
             matches = [el for el in under_point if self._hit_matches(el, initial)]
             if len(matches) == 1:
                 target = matches[0]
+            elif (self.grounding.dialog_visible or any(el.control_type in {
+                    "Button", "Hyperlink", "Edit", "MenuItem", "TabItem", "CheckBox"
+            } for el in under_point)):
+                trace("OS", "click_guard", "Displayed target is covered or changed", level="warn",
+                      meta={"reason": "hit_conflict", "matches": len(matches)})
+                raise SafetyViolation("Displayed control is covered or changed. Inspect the current dialog.")
 
         def verify(actual=None):
+            self._check_context()
             if self.controller.get_active_window().get("hwnd") != hwnd:
                 raise SafetyViolation("Window changed before click. Inspect again.")
             x, y = actual or (nx, ny)
@@ -526,6 +578,8 @@ class OSExecutor:
                 return
             if self._hit_matches(target, chain):
                 return
+            if target.dialog or (chain and chain[0].get("dialog")):
+                raise SafetyViolation("Active dialog changed or covers the intended target.")
             if chain and chain[0].get("control_type") not in {"Document", "Pane", "Group", "Custom"}:
                 raise SafetyViolation("Different control under cursor. Inspect again.")
             if target.source in {"ocr", "cdp"}:
@@ -557,6 +611,7 @@ class OSExecutor:
             0, match["name"], match["control_type"], match["x"], match["y"],
             match.get("width", 0), match.get("height", 0),
             source="ocr" if match["control_type"] == "Text (OCR)" else "uia",
+            automation_id=match.get("automation_id", ""), dialog=match.get("dialog", ""),
         )
         return self._press_guard(target.x, target.y, target, hwnd)
 
@@ -601,6 +656,10 @@ class OSExecutor:
         el = snap.get(raw_id)
         if el is None:
             raise SafetyViolation(f"Element [{raw_id}] is not in the latest UI element table. Inspect the latest badges.")
+        if snap.dialog_visible and not el.dialog:
+            raise SafetyViolation("Control is outside the active dialog.")
+        if not el.enabled:
+            raise SafetyViolation("Disabled control. Inspect the current dialog.")
         if snap.age_s() > _GROUNDING_MAX_AGE_S:
             raise SafetyViolation("Element map is stale; re-observe the screen before clicking by id.")
         active = self.controller.get_active_window()
@@ -658,6 +717,9 @@ class OSExecutor:
                 e for e in fresh
                 if str(e.get("name", "")).strip().casefold() == el.name.strip().casefold()
                 and str(e.get("control_type", "")) == el.control_type
+                and e.get("enabled", True)
+                and (not el.automation_id or el.automation_id == e.get("automation_id"))
+                and el.dialog == (e.get("dialog") or "")
             ]
             if same:
                 best = min(same, key=lambda e: (float(e["x"]) - nx) ** 2 + (float(e["y"]) - ny) ** 2)
@@ -929,6 +991,9 @@ class OSExecutor:
 
         try:
             self.safety.check()
+            if name in {"click", "double_click", "right_click", "click_id", "click_element", "type_into_id",
+                        "type_text", "drag", "move", "scroll", "scroll_until_visible", "press_key", "hotkey"}:
+                self._check_context()
             if name not in _NON_MUTATING_TOOLS and name not in {"click_id", "type_into_id"}:
                 self._grounding_dirty = True
             if name in {"open_app", "open_url", "focus_window", "maximize_window"}:
@@ -1192,6 +1257,8 @@ class OSExecutor:
                         }
                         for e in raw_avail[:12]
                     ]
+                    exact_count = sum(self._matches_query(query, e["name"]) for e in raw_avail)
+                    reason = "ambiguous" if exact_count > 1 else "missing" if not exact_count else "unstable"
                     detail = f"No unambiguous visible UI element matching {query!r} found in active window; inspect candidates before acting."
                     self.safety.log_action(name, detail, ok=False)
                     trace(
@@ -1199,7 +1266,8 @@ class OSExecutor:
                         name,
                         detail,
                         level="warn",
-                        meta={"tool": name, "query": query, "available_count": len(available)},
+                        meta={"tool": name, "reason": reason, "available_count": len(available),
+                              "exact_count": exact_count, "truncated": len(raw_avail) >= 12},
                     )
                     return {
                         "ok": False,
@@ -1207,12 +1275,15 @@ class OSExecutor:
                         "detail": detail,
                         "error": detail,
                         "available_elements": available,
+                        "target_status": reason,
                         "active_window": self.controller.get_active_window().get("title", ""),
                     }
 
                 after_window = self.controller.get_active_window()
                 if before_window.get("hwnd") != after_window.get("hwnd"):
                     raise SafetyViolation("Foreground window changed while resolving the target; inspect the screen again.")
+                if self.grounding is not None and self.grounding.dialog_visible and not match.get("dialog"):
+                    raise SafetyViolation("Target is outside the displayed dialog. Inspect again.")
                 if not matched_via_ocr:
                     refreshed = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                     final_window = self.controller.get_active_window()
@@ -1294,6 +1365,7 @@ class OSExecutor:
                 trace("OS", name, detail, level="ok", meta={
                     "tool": name, "element_id": el.id, "element_name": el.name,
                     "control_type": el.control_type, "x": nx, "y": ny, "verification": how,
+                    "resolution": el.source,
                 })
                 result_ok: Dict[str, Any] = {
                     "ok": True,

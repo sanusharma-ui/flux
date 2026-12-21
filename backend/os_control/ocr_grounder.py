@@ -128,14 +128,39 @@ class WindowsOcrGrounder:
                 break
         return out
 
-    def scan_image(self, img: Image.Image) -> List[Dict[str, Any]]:
+    def scan_region(self, img: Image.Image, bounds, *, query: str = "") -> List[Dict[str, Any]]:
+        """OCR only the visible foreground window. Return primary-screen coordinates."""
+        left, top, right, bottom = bounds
+        box = (max(0, left), max(0, top), min(img.width, right), min(img.height, bottom))
+        if box[2] - box[0] < 2 or box[3] - box[1] < 2:
+            return []
+        crop = img.crop(box)
+        found = self.scan_image(crop, query=query)
+        for item in found:
+            for axis, offset, extent, total in (("x", box[0], crop.width, img.width),
+                                                 ("y", box[1], crop.height, img.height)):
+                item[axis] = round((offset * 1000 + item[axis] * (extent - 1)) / (total - 1))
+            item["width"] = max(1, round(item["width"] * crop.width / img.width))
+            item["height"] = max(1, round(item["height"] * crop.height / img.height))
+        return found
+
+    def scan_image(self, img: Image.Image, *, query: str = "") -> List[Dict[str, Any]]:
         """Run OCR on a PIL Image and return normalized interactive text elements."""
+        def normalize(items):
+            # Apply the exact label filter before the badge limit. A duplicate
+            # near the bottom of a dense page must still veto the match.
+            if query:
+                want = " ".join(query.casefold().split())
+                items = [e for e in items if isinstance(e, dict) and
+                         " ".join(str(e.get("text") or e.get("name") or "").casefold().split()) == want]
+            return self._normalize_items(items, img.width, img.height, self.max_elements)
+
         if img is None:
             return []
         if self._ocr_provider is not None:
             try:
                 raw = self._ocr_provider(img)
-                return self._normalize_items(raw if isinstance(raw, list) else [], img.size[0], img.size[1], self.max_elements)
+                return normalize(raw if isinstance(raw, list) else [])
             except Exception:
                 return []
 
@@ -172,7 +197,7 @@ class WindowsOcrGrounder:
                 parsed = [parsed]
             if not isinstance(parsed, list):
                 return []
-            return self._normalize_items(parsed, img.size[0], img.size[1], self.max_elements)
+            return normalize(parsed)
         except Exception:
             return []
         finally:

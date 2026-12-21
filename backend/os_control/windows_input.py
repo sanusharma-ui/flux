@@ -760,7 +760,11 @@ class WindowsController:
             ui_pid = os.environ.get("FLUX_UI_PID", "")
             if ui_pid and str(self._window_pid(hwnd)) == ui_pid:
                 title = "FLUX HUD"
-        return {"title": title, "hwnd": hwnd}
+        rect = wintypes.RECT()
+        bounds = None
+        if self.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            bounds = (rect.left, rect.top, rect.right, rect.bottom)
+        return {"title": title, "hwnd": hwnd, "bounds": bounds, "display": self.get_screen_size()}
 
     def window_layout(self, hwnd: int) -> Dict[str, object]:
         if not hwnd or not self.user32:
