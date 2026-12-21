@@ -1,13 +1,4 @@
-"""Optional Chrome/Edge DevTools Protocol (CDP) DOM Grounder for near-100% Web App accuracy.
-
-When Chrome or Edge is launched with ``--remote-debugging-port=9222`` (configurable via
-``FLUX_CDP_PORT``), this bridge reads the active tab's live URL and visible interactive DOM
-elements (``aria-label``, ``alt``, ``placeholder``, ``href``, ``role``, exact viewport boxes)
-using pure Python stdlib (no extra pip dependencies).
-
-When remote debugging is NOT enabled, it caches unavailability for 30 seconds and returns cleanly
-in ~0ms so FLUX seamlessly falls back to Deep Windows UIA + WinRT OCR.
-"""
+"""Opt-in CDP for one explicitly authorized disposable browser and origin."""
 
 from __future__ import annotations
 
@@ -109,8 +100,8 @@ def _is_browser_window(title: str) -> bool:
     return any(hint in low for hint in _BROWSER_HINTS)
 
 
-def _cdp_ws_eval(ws_url: str, expression: str, timeout_s: float = 1.0) -> Optional[Dict[str, Any]]:
-    """Minimal RFC 6455 localhost-only WebSocket client for a single CDP Runtime.evaluate call."""
+def _cdp_ws_eval(ws_url: str, expression: str, timeout_s: float = 1.0, *, expected=None, guard=None) -> Optional[Dict[str, Any]]:
+    """Evaluate in a top-frame isolated world bound to the current loader."""
     parsed = urlparse(ws_url)
     host = parsed.hostname or "127.0.0.1"
     if host not in {"127.0.0.1", "localhost", "::1"}:
@@ -145,28 +136,11 @@ def _cdp_ws_eval(ws_url: str, expression: str, timeout_s: float = 1.0) -> Option
             return None
 
         # Validate accept header if present (sanity check)
-        expected = base64.b64encode(
+        accept_key = base64.b64encode(
             hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
         ).decode("ascii")
-        if expected.encode("ascii") not in header_part:
+        if accept_key.encode("ascii") not in header_part:
             return None
-
-        # Send masked client text frame
-        payload = json.dumps({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {"expression": expression, "returnByValue": True},
-        }).encode("utf-8")
-        mask = os.urandom(4)
-        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        n = len(payload)
-        if n < 126:
-            frame = bytes([0x81, 0x80 | n]) + mask + masked
-        elif n < 65536:
-            frame = bytes([0x81, 0x80 | 126]) + struct.pack("!H", n) + mask + masked
-        else:
-            frame = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", n) + mask + masked
-        sock.sendall(frame)
 
         # Read server text frame(s) until id == 1 arrives
         data_buf = bytearray(leftover)
@@ -184,35 +158,67 @@ def _cdp_ws_eval(ws_url: str, expression: str, timeout_s: float = 1.0) -> Option
             del data_buf[:count]
             return out
 
-        while time.monotonic() < deadline:
-            hdr = _recv_exact(2)
-            if not hdr:
-                return None
-            opcode = hdr[0] & 0x0F
-            length = hdr[1] & 0x7F
-            if length == 126:
-                ext = _recv_exact(2)
-                if not ext:
+        def call(seq, method, **params):
+            payload = json.dumps(dict(id=seq, method=method, params=params)).encode("utf-8")
+            mask = os.urandom(4)
+            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            n = len(payload)
+            if n < 126:
+                frame = bytes([0x81, 0x80 | n]) + mask + masked
+            elif n < 65536:
+                frame = bytes([0x81, 0x80 | 126]) + struct.pack("!H", n) + mask + masked
+            else:
+                frame = bytes([0x81, 0x80 | 127]) + struct.pack("!Q", n) + mask + masked
+            sock.sendall(frame)
+
+            while time.monotonic() < deadline:
+                hdr = _recv_exact(2)
+                if not hdr:
                     return None
-                length = struct.unpack("!H", ext)[0]
-            elif length == 127:
-                ext = _recv_exact(8)
-                if not ext:
+                opcode = hdr[0] & 0x0F
+                length = hdr[1] & 0x7F
+                if length == 126:
+                    ext = _recv_exact(2)
+                    if not ext:
+                        return None
+                    length = struct.unpack("!H", ext)[0]
+                elif length == 127:
+                    ext = _recv_exact(8)
+                    if not ext:
+                        return None
+                    length = struct.unpack("!Q", ext)[0]
+                body = _recv_exact(length)
+                if body is None:
                     return None
-                length = struct.unpack("!Q", ext)[0]
-            body = _recv_exact(length)
-            if body is None:
-                return None
-            if opcode == 0x8:  # close
-                return None
-            if opcode != 0x1:  # non-text
-                continue
-            msg = json.loads(body.decode("utf-8", errors="replace"))
-            if msg.get("id") == 1:
-                val = msg.get("result", {}).get("result", {}).get("value")
-                return val if isinstance(val, dict) else None
+                if opcode == 0x8:  # close
+                    return None
+                if opcode != 0x1:  # non-text
+                    continue
+                msg = json.loads(body.decode("utf-8", errors="replace"))
+                if msg.get("id") == seq:
+                    return msg.get("result")
+            return None
+
+        def identity():
+            frame = call(1, "Page.getFrameTree")["frameTree"]["frame"]
+            return frame["id"], frame["loaderId"], frame["url"]
+
+        stamp = identity()
+        if expected and stamp != expected:
+            return None
+        context = call(2, "Page.createIsolatedWorld", frameId=stamp[0], worldName="FLUX")
+        if identity() != stamp:
+            return None
+        if guard:
+            guard()
+        result = call(3, "Runtime.evaluate", expression=expression, returnByValue=True,
+                      contextId=context["executionContextId"], timeout=500)
+        value = result["result"]["value"]
+        if isinstance(value, dict):
+            value["frame"] = stamp
+            return value
         return None
-    except Exception:
+    except (OSError, KeyError, TypeError, json.JSONDecodeError):
         return None
     finally:
         try:
@@ -232,10 +238,14 @@ class BrowserCdpBridge:
         retry_cooldown_s: float = 30.0,
         page_provider: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ):
-        raw_port = port if port is not None else int(os.getenv("FLUX_CDP_PORT", "9222") or "9222")
-        self.port = max(1, min(65535, int(raw_port)))
+        try:
+            self.port = int(port if port is not None else os.getenv("FLUX_CDP_PORT", "9222"))
+        except ValueError:
+            self.port = 0
         self.timeout_s = max(0.08, float(timeout_s))
         self.retry_cooldown_s = max(1.0, float(retry_cooldown_s))
+        self.session = os.getenv("FLUX_CDP_SESSION", "")
+        self.origin = os.getenv("FLUX_CDP_ORIGIN", "")
         self._page_provider = page_provider
         self.document_stamp = None
         self._unavailable_until: float = 0.0
@@ -258,58 +268,74 @@ class BrowserCdpBridge:
                 return "", []
             return "", []
 
-        now = time.monotonic()
-        if now < self._unavailable_until:
+        page = self.foreground(window_title)
+        if not page:
             return "", []
+        _, frame = page
+        dom = self.evaluate(page, _DOM_INSPECT_JS)
+        if not dom or not dom.get("focused") or dom.get("url") != frame[2]:
+            return "", []
+        self.document_stamp = page
+        return frame[2], dom["elements"]
 
+    def _get(self, path):
+        response = requests.get(f"http://127.0.0.1:{self.port}/json/{path}",
+                                timeout=self.timeout_s, allow_redirects=False)
+        response.raise_for_status()
+        return response.json()
+
+    def foreground(self, title):
+        """Require one focused page. A title alone never selects a tab."""
+        if not 1 <= self.port <= 65535 or not self.session or not self.origin or not _is_browser_window(title):
+            return None
+        if time.monotonic() < self._unavailable_until:
+            return None
         try:
-            resp = requests.get(
-                f"http://127.0.0.1:{self.port}/json/list",
-                timeout=(self.timeout_s, self.timeout_s),
-            )
-            resp.raise_for_status()
-            targets = resp.json()
-            if not isinstance(targets, list):
-                return "", []
-        except Exception:
-            self._unavailable_until = now + self.retry_cooldown_s
-            return "", []
+            base = f"ws://127.0.0.1:{self.port}/devtools/"
+            if self._get("version")["webSocketDebuggerUrl"] != base + "browser/" + self.session:
+                return None
+            pages = [p for p in self._get("list") if p["type"] == "page"]
+            deadline = time.monotonic() + max(1.0, self.timeout_s * 2)
+            if len(pages) > 32:
+                return None
+            matches = []
+            for page in pages:
+                if time.monotonic() > deadline:
+                    return None
+                url = urlparse(page["url"])
+                if url.scheme not in ("http", "https") or f"{url.scheme}://{url.netloc}" != self.origin:
+                    continue
+                ws = base + "page/" + page["id"]
+                if ws != page["webSocketDebuggerUrl"]:
+                    return None
+                probe = _cdp_ws_eval(ws, "({focused:document.hasFocus() && !document.hidden,"
+                                      "url:location.href,origin:location.origin,title:document.title})",
+                                      timeout_s=self.timeout_s)
+                if not probe:
+                    return None
+                if probe["focused"]:
+                    if (not probe["title"] or not title.startswith(probe["title"])
+                            or probe["origin"] != self.origin
+                            or probe["url"] != page["url"] or probe["frame"][2] != probe["url"]):
+                        return None
+                    matches.append((ws, probe["frame"]))
+            return matches[0] if len(matches) == 1 else None
+        except (OSError, KeyError, TypeError, IndexError, ValueError):
+            self._unavailable_until = time.monotonic() + self.retry_cooldown_s
+            return None
 
-        pages = [
-            t for t in targets
-            if isinstance(t, dict) and t.get("type") == "page" and t.get("webSocketDebuggerUrl")
-        ]
-        if not pages:
-            return "", []
-
-        win_l = window_title.lower()
-        chosen = None
-        for p in pages:
-            ptitle = str(p.get("title") or "").strip().lower()
-            if ptitle and ptitle in win_l:
-                chosen = p
-                break
-        if chosen is None:
-            chosen = pages[0]
-
-        ws_url = str(chosen.get("webSocketDebuggerUrl", ""))
-        fallback_url = str(chosen.get("url", "") or "")
-        dom_res = _cdp_ws_eval(ws_url, _DOM_INSPECT_JS, timeout_s=max(0.6, self.timeout_s * 3))
-        if not isinstance(dom_res, dict) or not dom_res.get("focused"):
-            return "", []
-        url = str(dom_res.get("url") or fallback_url)
-        self.document_stamp = (ws_url, url, dom_res.get("document_id"))
-        elements = [e for e in (dom_res.get("elements") or []) if isinstance(e, dict)]
-        return url, elements
+    def evaluate(self, stamp, expression, guard=None):
+        try:
+            return _cdp_ws_eval(stamp[0], expression, max(0.6, self.timeout_s),
+                                expected=stamp[1], guard=guard)
+        except OSError:
+            return None
 
     def document_matches(self, window_title, stamp):
-        """Check the same document without walking the DOM again."""
+        if self._page_provider is None:
+            return self.foreground(window_title) == stamp
         try:
-            if self._page_provider is not None:
-                page = self._page_provider(window_title)
-            else:
-                page = _cdp_ws_eval(stamp[0], "({url:location.href, document_id:performance.timeOrigin,"
-                                    "focused:document.hasFocus()})", timeout_s=self.timeout_s)
+            page = self._page_provider(window_title)
             return bool(page and page.get("focused", True)
                         and (page.get("url"), page.get("document_id")) == stamp[1:])
         except Exception:

@@ -20,6 +20,10 @@ class ActionOutcome:
             reason = "retry_blocked" if result.get("retry_blocked") else "tool_failed"
         elif result.get("verification_error"):
             reason = "capture_failed"
+        elif tool == "browser_control" and result.get("confirmed"):
+            effect, reason = "verified", "registration_confirmed"
+        elif tool == "browser_control" and result.get("effect_verified"):
+            effect, reason = "verified", result["state"]
         elif tool == "scroll" and result.get("effect_verified") is True:
             effect, reason = "verified", "pane_moved"
         elif tool in {"click_id", "click_element", "click"} and result.get("focus_matched"):

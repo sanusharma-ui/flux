@@ -1,0 +1,19 @@
+<!doctype html>
+<title>Test</title>
+<h1>Register</h1>
+<form>
+  <label>Email <input type=email required></label>
+  <label>Language <select><option>English</option><option>Hindi</option></select></label>
+  <button>Create account</button>
+</form>
+<div role=status></div>
+<script>
+document.addEventListener('submit', async e => {
+  e.preventDefault()
+  const status = document.querySelector('[role=status]')
+  status.textContent = 'Loading'
+  const email = document.querySelector('input').value
+  await fetch(location.pathname, {method:'POST', body:email + '/' + document.querySelector('select').value})
+  status.textContent = 'Account created for ' + email
+})
+</script>

@@ -236,6 +236,15 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["effect_verified"])
             self.assertEqual(result["screen_changed"], changed)
 
+    async def test_browser_status_survives_live_response(self):
+        self.assertIs(self.original.browser, self.live.os_executor.browser)
+        with patch.object(self.original.browser, "run", return_value={
+            "ok": True, "state": "loading", "pending": True, "detail": "Browser loading",
+        }):
+            response = await self.call("browser_control", operation="inspect")
+        self.assertTrue(response["pending"])
+        self.assertEqual(response["goal_status"], "unknown")
+
     async def test_live_click_correlates_focus_proof_without_recording_input(self):
         field = dict(name="Email", control_type="Edit", x=500, y=400, width=120, height=30,
                      is_password=False, editable=True)

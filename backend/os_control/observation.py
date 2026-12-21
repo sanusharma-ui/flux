@@ -57,7 +57,7 @@ def observe(executor, screen, grounder, *, active=None, goal="", force_ocr=False
             previous = executor.grounding
             prior = {}
             if (previous is not None and previous.context == key and previous.image_size == image.size
-                    and previous.current_url == snap.current_url):
+                    and previous.browser_stamp == snap.browser_stamp and previous.current_url == snap.current_url):
                 prior = {replace(el, id=0): el.id for el in previous.elements}
             snap = replace(snap, elements=tuple(
                 replace(el, id=prior.get(replace(el, id=0)) or next(live_ids)) for el in snap.elements))
@@ -66,7 +66,7 @@ def observe(executor, screen, grounder, *, active=None, goal="", force_ocr=False
         if snap.current_url and grounder.browser_bridge:
             bridge, title, url = grounder.browser_bridge, snap.window_title, snap.current_url
             if isinstance(bridge, BrowserCdpBridge) and bridge.document_stamp:
-                stamp = bridge.document_stamp
+                stamp = snap.browser_stamp
                 def document_valid():
                     return bridge.document_matches(title, stamp)
             else:

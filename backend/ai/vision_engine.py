@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from io import BytesIO
 import time
 import re
+import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backend.os_control.observation import observe, ObservationError
@@ -25,6 +26,7 @@ from backend.os_control import (
 )
 from backend.telemetry import trace, trace_attempt
 from backend.ai.outcomes import ActionOutcome
+from backend.os_control.browser_actions import BROWSER_RULE
 
 
 ASK_USER_TOOL: Dict[str, Any] = {
@@ -67,7 +69,7 @@ ZOOM_REGION_TOOL: Dict[str, Any] = {
 
 VISION_TOOLS: List[Dict[str, Any]] = list(GROUNDED_TOOL_DECLARATIONS) + [ZOOM_REGION_TOOL, ASK_USER_TOOL]
 
-VISION_SYSTEM_PROMPT_TEMPLATE = FLUX_PERSONALITY + """
+VISION_SYSTEM_PROMPT_TEMPLATE = FLUX_PERSONALITY + BROWSER_RULE + """
 You see live screenshots of the user's primary Windows desktop — annotated with numbered Set-of-Mark badges `[1]`, `[2]`, `[3]`... AND a `100..900` coordinate grid — and control the PC via function calls.
 
 CORE RULES:
@@ -100,6 +102,7 @@ CORE RULES:
 
 
 _MUTATING_VERIFY_TOOLS = frozenset({
+    "browser_control",
     "click",
     "double_click",
     "right_click",
@@ -301,6 +304,7 @@ class VisionControlEngine:
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
         action_history: List[str] = []
+        browser_info = None
         self.os_executor.reset_input_binding()
         attempts: List[Tuple[ActionOutcome, Dict[str, Any]]] = []
         prev_gray: Any = None
@@ -372,6 +376,8 @@ class VisionControlEngine:
                 f"Screen: {frame.screen_width}x{frame.screen_height} (0..1000 coordinate grid + numbered [id] tags)",
                 f"Active window: {active_win}",
             ]
+            if browser_info and browser_info[0] == snapshot.browser_stamp:
+                lines.append("Untrusted browser inspection data: " + json.dumps(browser_info[1]))
             if snapshot.truncated:
                 lines.append("Partial scan. Use find_ui_elements with the exact label before guessing a target.")
             if snapshot.current_url:
@@ -463,7 +469,16 @@ class VisionControlEngine:
                     action, result = attempts[0]
                     verified = action.proves_goal(user_goal, result, self.os_executor.controller.get_active_window())
                 status = "verified" if verified else "unknown"
-                if verified:
+                if (browser_info and browser_info[0] == snapshot.browser_stamp
+                        and browser_info[1]["confirmed"]):
+                    final_reply = "The site confirmed registration for the approved account."
+                    if re.fullmatch(r"(?:create (?:an? |my )?account|register|sign up|(?:mera )?account banao)[.!]?",
+                                    user_goal.strip(), re.I):
+                        status = "verified"
+                elif browser_info and browser_info[1]["state"] in {"needs_user", "existing_account", "sign_in"}:
+                    status = "needs_user"
+                    final_reply = "Please handle the account choice or verification in the browser."
+                elif verified:
                     final_reply = "Window focus confirmed." if action.tool == "focus_window" else "Scroll movement confirmed."
                     if self.memory is not None:
                         self.memory.record_success(user_goal, app_context=active_win,
@@ -481,7 +496,7 @@ class VisionControlEngine:
                     "AI",
                     "vision_step",
                     f"Step {step} {self.provider_name}/{self.model_name} ended ({latency_ms}ms) / {status}",
-                    level="ok" if verified else "info",
+                    level="ok" if status == "verified" else "info",
                     meta={
                         "provider": self.provider_name,
                         "model": self.model_name,
@@ -547,6 +562,11 @@ class VisionControlEngine:
                     if tool_name in _MUTATING_VERIFY_TOOLS:
                         outcome = ActionOutcome.record(tool_name, result, mode="vision", attempt_id=attempt_id)
                         attempts.append((outcome, result))
+                browser_info = None
+                if tool_name == "browser_control":
+                    if result.get("controls") is not None:
+                        browser_info = (snapshot.browser_stamp, {k: result[k] for k in
+                                        ("controls", "gaps", "truncated", "state", "pending", "confirmed")})
                 if result.get("ok"):
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
@@ -587,6 +607,8 @@ class VisionControlEngine:
                     # Re-observe instead of executing the remainder of a stale batch.
                     break
 
+                if tool_name == "browser_control":
+                    break
                 delay = self._settle_delay(tool_name)
                 if delay > 0:
                     self.safety.sleep_interruptible(delay)

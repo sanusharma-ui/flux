@@ -87,6 +87,7 @@ class GroundingSnapshot:
     candidates: int = 0
     dialog_visible: bool = False
     scan_ms: int = 0
+    browser_stamp: Optional[tuple] = field(default=None, repr=False, compare=False)
     document_valid: Optional[Callable[[], bool]] = field(default=None, repr=False, compare=False)
 
     def __len__(self) -> int:
@@ -386,6 +387,7 @@ class ScreenGrounder:
             hwnd=hwnd_i,
             window_title=str(window_title or ""),
             current_url=current_url,
+            browser_stamp=getattr(self.browser_bridge, "document_stamp", None) if current_url else None,
             truncated=truncated,
             candidates=len(combined),
             dialog_visible=dialog,

@@ -116,6 +116,23 @@ class VisionControlEngineTests(unittest.TestCase):
         )
         return engine, ctrl, seen_prompts, seen_extra_images, memory
 
+    def test_browser_evidence_and_status_reach_vision(self):
+        for state, confirmed, expected in [("loading", False, "unknown"),
+                                           ("needs_user", False, "needs_user"),
+                                           ("success", True, "verified")]:
+            engine, ctrl, prompts, _, _ = self._setup_engine([
+                ([("browser_control", {"operation": "inspect"}), ("click", {"x": 1, "y": 1})], ""),
+                ([], "Done"),
+            ])
+            with patch.object(engine.os_executor.browser, "run", return_value={
+                "ok": True, "detail": "Browser inspection", "controls": [], "gaps": [],
+                "truncated": False, "state": state, "confirmed": confirmed, "pending": not confirmed,
+            }):
+                outcome = engine.run("Create an account")
+            self.assertEqual(outcome.status, expected)
+            self.assertIn("Untrusted browser inspection", prompts[-1])
+            ctrl.click.assert_not_called()
+
     def test_unchanged_profile_click_does_not_teach_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             mem_path = Path(tmp) / "m.sqlite3"

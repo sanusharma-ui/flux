@@ -1,6 +1,8 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
 from copy import copy
+import os
+from backend.os_control.browser_actions import BrowserActions, BROWSER_TOOL
 import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -268,6 +270,9 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
 
 # Extra tools available to the screenshot-based vision engine, which shows the model a numbered
 # Set-of-Mark element map every step. (Gemini Live keeps the base TOOL_DECLARATIONS.)
+if os.getenv("FLUX_CDP_SESSION") and os.getenv("FLUX_CDP_ORIGIN"):
+    TOOL_DECLARATIONS.append(BROWSER_TOOL)
+
 GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
     {
         "name": "click_id",
@@ -360,6 +365,7 @@ class OSExecutor:
         screen: Optional[ScreenCapture] = None,
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
+        self.browser = BrowserActions()
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point
         self.on_highlight = on_highlight
@@ -985,12 +991,41 @@ class OSExecutor:
                 "active_window": active}
 
     def execute(self, tool_name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Validate and execute one OS tool call. Raises AbortRequested if halted."""
+        # Live copies share the activation lock and pending status with Vision.
+        with self.browser.lock:
+            return self._execute_locked(tool_name, args)
+
+    def _execute_locked(self, tool_name, args):
         params = args if isinstance(args, dict) else {}
         name = str(tool_name).strip().lower()
 
         try:
             self.safety.check()
+            if name == "browser_control":
+                self._check_context()
+                snapshot = self.grounding
+
+                def guard():
+                    self.safety.check()
+                    if (snapshot is None or not snapshot.hwnd or not snapshot.context
+                            or context_key(self.controller.get_active_window()) != snapshot.context):
+                        raise SafetyViolation("Browser window changed.")
+
+                guard()
+                response = self.browser.run(params, snapshot, guard)
+                if params.get("operation") != "inspect":
+                    self.invalidate_observation()
+                self.safety.log_action(name, response.get("detail") or response["error"], ok=response["ok"])
+                return response
+            if name not in _NON_MUTATING_TOOLS:
+                if self.browser.pending or ((self.browser.handoff or self.browser.completed)
+                        and self.controller.get_active_window().get("hwnd") == self.browser.locked_hwnd):
+                    raise SafetyViolation("Browser submission or user handoff locked. Inspect status only.")
+                if (self.browser.enabled and self.grounding is not None and self.grounding.browser_stamp
+                        and name in {"click", "click_id", "click_element", "right_click", "double_click",
+                                     "drag", "type_text", "type_into_id", "press_key", "hotkey"}):
+                    raise SafetyViolation("Use browser_control for the authorized document.")
+                self.browser.refs.clear()
             if name in {"click", "double_click", "right_click", "click_id", "click_element", "type_into_id",
                         "type_text", "drag", "move", "scroll", "scroll_until_visible", "press_key", "hotkey"}:
                 self._check_context()
