@@ -5,16 +5,24 @@ import os from "node:os";
 import path from "node:path";
 import type { BackendConfig, FluxSnapshot, PdfExportResult, TraceCategory, TraceEvent, TraceLevel } from "../src/shared/types";
 
-const SECRET_PATTERNS = [
-  /AIza[0-9A-Za-z\-_]{16,}/g,
-  /gsk_[0-9A-Za-z\-_]{16,}/g,
-  /nvapi-[0-9A-Za-z\-_]{16,}/g,
-  /sk-[0-9A-Za-z\-_]{20,}/g,
-  /\b\d{8,12}:[A-Za-z0-9_-]{30,}\b/g,
-  /Bearer\s+[0-9A-Za-z\-._~+/]+=*/gi,
+const SECRET_PATTERNS: Array<{ re: RegExp; replacement: string }> = [
+  { re: /AIza[0-9A-Za-z\-_]{16,}/g, replacement: "[REDACTED]" },
+  { re: /gsk_[0-9A-Za-z\-_]{16,}/g, replacement: "[REDACTED]" },
+  { re: /nvapi-[0-9A-Za-z\-_]{16,}/g, replacement: "[REDACTED]" },
+  { re: /sk-[0-9A-Za-z\-_]{20,}/g, replacement: "[REDACTED]" },
+  { re: /\b\d{8,12}:[A-Za-z0-9_-]{30,}\b/g, replacement: "[REDACTED]" },
+  { re: /Bearer\s+[0-9A-Za-z\-._~+/]+=*/gi, replacement: "Bearer [REDACTED]" },
+  { re: /([?&](?:api_)?(?:key|token|code|secret|password|otp)=)[^&\s"'#]+/gi, replacement: "$1[REDACTED]" },
+  { re: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, replacement: "[REDACTED]" },
+  { re: /\b(?:tok|pat|ghp|gho|xox[baprs])_[A-Za-z0-9_-]{4,}\b/g, replacement: "[REDACTED]" },
+  {
+    re: /\b(password|passwd|pwd|passcode|otp|one[-_\s]?time[-_\s]?(?:code|password)|verification[-_\s]?code|pin|cvv|token|secret)\b(\s*(?:is|[:=])\s*)([^\s,;'"\])}]+)/gi,
+    replacement: "$1$2[REDACTED]",
+  },
+  { re: /\b[\w.+-]+@[\w-]+\.[\w.-]+\b/g, replacement: "[REDACTED_EMAIL]" },
 ];
 
-const SENSITIVE_META_KEY_RE = /(?:api[_-]?key|secret|token|password|passwd|authorization|cookie)/i;
+const SENSITIVE_META_KEY_RE = /(?:api[_-]?key|secret|token|password|passwd|passcode|otp|pin|cvv|email|authorization|cookie)/i;
 const MAX_DETAIL_LEN = 4000;
 const MAX_META_LEN = 2000;
 const MAX_DATA_URL_LEN = 1_800_000;
@@ -55,8 +63,8 @@ function formatTraceTime(ts: number): string {
 
 export function redactSecrets(input: string): string {
   let out = input;
-  for (const re of SECRET_PATTERNS) {
-    out = out.replace(re, "[REDACTED]");
+  for (const { re, replacement } of SECRET_PATTERNS) {
+    out = out.replace(re, replacement);
   }
   return out;
 }

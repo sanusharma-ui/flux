@@ -142,6 +142,30 @@ class TelemetryHelperTests(unittest.TestCase):
         self.assertEqual(event["meta"]["inf_val"], "inf")
         self.assertIn("[REDACTED]", redact_secrets(f"key={gemini_key}"))
 
+    def test_trace_redacts_synthetic_email_token_password_and_otp_markers(self):
+        captured = []
+        set_trace_sink(captured.append)
+
+        email_marker = "phase6_audit_user@example.test"
+        token_marker = _k("tok_", "Phase6AuditToken9988")
+        password_marker = "P6_SuperPass_441!"
+        otp_marker = "739284"
+
+        event = trace(
+            "OS",
+            "audit_check",
+            f"user={email_marker} token={token_marker} password={password_marker} otp={otp_marker}",
+            meta={
+                "email": email_marker,
+                "otp": otp_marker,
+                "note": f"Verification code: {otp_marker} for {email_marker}",
+                "url": f"https://example.test/auth?token={token_marker}&otp={otp_marker}",
+            },
+        )
+        serialized = json.dumps(event)
+        for marker in (email_marker, token_marker, password_marker, otp_marker):
+            self.assertNotIn(marker, serialized)
+
     def test_trace_never_raises_when_sink_fails(self):
         def broken_sink(_event):
             raise RuntimeError("sink exploded")

@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Optional
 VALID_CATEGORIES = frozenset({"VOICE", "AI", "LIVE", "OS", "IPC", "ERROR"})
 VALID_LEVELS = frozenset({"info", "ok", "warn", "error"})
 
-# Match known provider key prefixes (including short test tokens) and bearer/query secrets.
+# Match known provider key prefixes (including short test tokens), emails, OTPs, and bearer/query secrets.
 _SECRET_PATTERNS = (
     re.compile(r"AIza[0-9A-Za-z_\-]{4,}"),
     re.compile(r"gsk_[0-9A-Za-z_\-]{4,}"),
@@ -22,11 +22,18 @@ _SECRET_PATTERNS = (
     re.compile(r"\bsk-[0-9A-Za-z_\-]{12,}"),
     re.compile(r"\b\d{8,12}:[A-Za-z0-9_\-]{25,}\b"),
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-]{6,}"),
-    re.compile(r"(?i)([?&](?:api_)?key=)[^&\s\"']+"),
+    re.compile(r"(?i)([?&](?:api_)?(?:key|token|code|secret|password|otp)=)[^&\s\"'#]+"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(r"\b(?:tok|pat|ghp|gho|xox[baprs])_[A-Za-z0-9_\-]{4,}\b"),
+    re.compile(
+        r"(?i)\b(password|passwd|pwd|passcode|otp|one[-_\s]?time[-_\s]?(?:code|password)|"
+        r"verification[-_\s]?code|pin|cvv|token|secret)\b(\s*(?:is|[:=])\s*)([^\s,;'\"\]\)}]+)"
+    ),
+    re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"),
 )
 
 _SECRET_META_KEY_RE = re.compile(
-    r"(api[_-]?key|token|secret|password|authorization|bearer)",
+    r"(api[_-]?key|token|secret|password|passwd|passcode|otp|pin|cvv|email|authorization|bearer)",
     re.IGNORECASE,
 )
 
@@ -35,7 +42,7 @@ _trace_sink: Optional[Callable[[Dict[str, Any]], None]] = None
 
 
 def redact_secrets(text: str) -> str:
-    """Strip anything resembling an API key, bearer token, or bot token from text."""
+    """Strip anything resembling an API key, bearer token, email, password, OTP, or bot token from text."""
     result = str(text)
     if not result:
         return result
@@ -46,6 +53,10 @@ def redact_secrets(text: str) -> str:
     result = _SECRET_PATTERNS[4].sub("[REDACTED]", result)
     result = _SECRET_PATTERNS[5].sub(r"\1[REDACTED]", result)
     result = _SECRET_PATTERNS[6].sub(r"\1[REDACTED]", result)
+    result = _SECRET_PATTERNS[7].sub("[REDACTED]", result)
+    result = _SECRET_PATTERNS[8].sub("[REDACTED]", result)
+    result = _SECRET_PATTERNS[9].sub(r"\1\2[REDACTED]", result)
+    result = _SECRET_PATTERNS[10].sub("[REDACTED_EMAIL]", result)
     return result
 
 

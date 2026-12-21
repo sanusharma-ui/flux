@@ -54,4 +54,21 @@ test("PDF uses monitor counts and preserves raw event rows", async () => {
   assert.match(html, /Distinct errors<\/span>\s*<span[^>]*>1<\/span>/);
   assert.ok(html.includes("2 errors"));
   assert.ok(html.includes("5 events"));
+
+  const emailMarker = "phase6_pdf_user@example.test";
+  const tokenMarker = "tok_" + "PdfAuditSecret7711";
+  const passMarker = "PdfPass_9981!";
+  const otpMarker = "614928";
+  const scrubbedHtml = mod.exports.buildDiagnosticReportHtml({
+    traces: [{
+      seq: 1, category: "OS", stage: "audit", level: "info", ts: Date.now(),
+      detail: `email=${emailMarker} token=${tokenMarker} password=${passMarker} otp=${otpMarker}`,
+      meta: { email: emailMarker, otp: otpMarker, url: `https://example.test/?token=${tokenMarker}` },
+    }],
+    snapshot: { status: "idle" },
+    backendConfig: null,
+  });
+  for (const marker of [emailMarker, tokenMarker, passMarker, otpMarker]) {
+    assert.ok(!scrubbedHtml.includes(marker), `Leaked marker into PDF: ${marker}`);
+  }
 });
