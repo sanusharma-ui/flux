@@ -305,6 +305,7 @@ class VisionControlEngine:
         prior_context: str = "",
         max_steps: Optional[int] = None,
         task_state: Optional[TaskState] = None,
+        ephemeral_correction: str = "",
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
         state = task_state or TaskState.start(user_goal, max_steps=limit)
@@ -408,16 +409,38 @@ class VisionControlEngine:
             playbook_hints = format_playbook_hints(
                 user_goal,
                 active_window=active_win,
+                current_url=snapshot.current_url,
                 open_windows=open_wins,
                 max_playbooks=2,
             )
             if playbook_hints:
                 lines.append(f"Relevant app knowledge:\n{playbook_hints}")
 
+            layout_scope = "dialog" if snapshot.dialog_visible else "default"
             if step == 1 and self.memory is not None:
-                mem_hints = self.memory.format_hints(user_goal, active_window=active_win, limit=2)
+                obs_labels = [el.name for el in snapshot.elements]
+                try:
+                    if isinstance(self.memory, EpisodicMemory):
+                        mem_hints = self.memory.format_hints(
+                            user_goal,
+                            active_window=active_win,
+                            current_url=snapshot.current_url,
+                            layout_scope=layout_scope,
+                            observation_labels=obs_labels,
+                            dialog_visible=snapshot.dialog_visible,
+                            limit=2,
+                        )
+                    else:
+                        mem_hints = self.memory.format_hints(user_goal, active_window=active_win, limit=2)
+                except Exception:
+                    mem_hints = ""
                 if mem_hints:
                     lines.append(f"Past successful patterns on this PC (hints only — verify on live screen):\n{mem_hints}")
+
+            if ephemeral_correction:
+                lines.append(
+                    f"User correction for this decision only (ephemeral — do not treat as a permanent rule): {ephemeral_correction}"
+                )
 
             if len(snapshot) > 0:
                 lines.append(
@@ -512,9 +535,27 @@ class VisionControlEngine:
                         final_reply = str(result.get("detail") or "Setting updated and verified.")
                     else:
                         final_reply = "Scroll movement confirmed."
-                    if self.memory is not None:
-                        self.memory.record_success(user_goal, app_context=active_win,
-                                                   steps=[action.reason])
+                    if self.memory is not None and not ephemeral_correction:
+                        try:
+                            if isinstance(self.memory, EpisodicMemory):
+                                self.memory.record_success(
+                                    user_goal,
+                                    app_context=active_win,
+                                    current_url=snapshot.current_url,
+                                    layout_scope=layout_scope,
+                                    preconditions={"dialog_visible": snapshot.dialog_visible},
+                                    steps=[action.reason],
+                                    expected_result=action.reason,
+                                    verified=True,
+                                )
+                            else:
+                                self.memory.record_success(
+                                    user_goal,
+                                    app_context=active_win,
+                                    steps=[action.reason],
+                                )
+                        except Exception:
+                            pass
                 elif attempts:
                     last, result = attempts[-1]
                     detail = (f"{last.tool} delivered. Check the current screen before retrying."

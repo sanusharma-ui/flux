@@ -283,20 +283,34 @@ class FluxAgent:
         return entry
 
     @staticmethod
-    def _invoke_vision_agent(agent: object, goal: str, prior_context: str, task_state: TaskState) -> VisionOutcome:
+    def _invoke_vision_agent(
+        agent: object,
+        goal: str,
+        prior_context: str,
+        task_state: TaskState,
+        ephemeral_correction: str = "",
+    ) -> VisionOutcome:
         run_fn = getattr(agent, "run")
+        kwargs: Dict[str, object] = {"prior_context": prior_context}
         try:
             sig = inspect.signature(run_fn)
-            supports_state = "task_state" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_var_kw or "task_state" in sig.parameters:
+                kwargs["task_state"] = task_state
+            if has_var_kw or "ephemeral_correction" in sig.parameters:
+                kwargs["ephemeral_correction"] = ephemeral_correction
         except (TypeError, ValueError):
-            supports_state = True
-        if supports_state:
-            return run_fn(goal, prior_context=prior_context, task_state=task_state)
-        return run_fn(goal, prior_context=prior_context)
+            kwargs["task_state"] = task_state
+            kwargs["ephemeral_correction"] = ephemeral_correction
+        return run_fn(goal, **kwargs)
 
-    def _run_vision_with_failover(self, goal: str, prior_context: str, task_state: TaskState) -> VisionOutcome:
+    def _run_vision_with_failover(
+        self,
+        goal: str,
+        prior_context: str,
+        task_state: TaskState,
+        ephemeral_correction: str = "",
+    ) -> VisionOutcome:
         providers = self._ordered_vision_providers()
         if not providers:
             trace("AI", "vision_error", "No Vision API key configured.", level="error")
@@ -309,7 +323,13 @@ class FluxAgent:
         last_outcome: Optional[VisionOutcome] = None
         for idx, (label, agent) in enumerate(providers):
             self.safety.check()
-            outcome: VisionOutcome = self._invoke_vision_agent(agent, goal, prior_context, task_state)
+            outcome: VisionOutcome = self._invoke_vision_agent(
+                agent,
+                goal,
+                prior_context,
+                task_state,
+                ephemeral_correction=ephemeral_correction,
+            )
             last_outcome = outcome
             if not outcome.rate_limited:
                 return outcome
@@ -412,6 +432,7 @@ class FluxAgent:
 
             prior_context = ""
             effective_goal = request
+            ephemeral_correction = ""
             if pending:
                 self._pending.pop(context, None)
                 effective_goal = str(pending["goal"])
@@ -421,18 +442,24 @@ class FluxAgent:
                     task_state.generation = generation
                     task_state.owner = context
                     task_state.transition("observe")
+                ephemeral_correction = sanitize_task_text(request, 200)
                 prior_context = (
                     f"Original goal: {pending['goal']}\n"
                     f"Prior actions:\n{pending['history']}\n"
                     f"Assistant asked: {pending['question']}\n"
-                    f"User replied: {sanitize_task_text(request, 200)}"
+                    f"User replied: {ephemeral_correction}"
                 )
 
             if task_state is None:
                 task_state = TaskState.start(effective_goal, owner=context, generation=generation)
             self.last_task_state = task_state
 
-            outcome = self._run_vision_with_failover(effective_goal, prior_context, task_state)
+            outcome = self._run_vision_with_failover(
+                effective_goal,
+                prior_context,
+                task_state,
+                ephemeral_correction=ephemeral_correction,
+            )
             if outcome.needs_followup:
                 self._pending[context] = {
                     "goal": effective_goal,

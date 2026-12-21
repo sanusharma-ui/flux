@@ -341,6 +341,7 @@ class NvidiaVisionAgent:
         prior_context: str = "",
         max_steps: Optional[int] = None,
         task_state: Optional[Any] = None,
+        ephemeral_correction: str = "",
     ) -> VisionOutcome:
         if not self.api_key:
             trace(
@@ -371,4 +372,5 @@ class NvidiaVisionAgent:
             prior_context=prior_context,
             max_steps=max_steps or self.MAX_STEPS,
             task_state=task_state,
+            ephemeral_correction=ephemeral_correction,
         )
