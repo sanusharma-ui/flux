@@ -164,6 +164,9 @@ class GeminiVisionAgentTests(unittest.TestCase):
         points = []
         steps = []
         executor = OSExecutor(controller=ctrl, safety=safety, on_action_point=lambda x, y, t: points.append((x, y, t)))
+        executor.ui_inspector._element_provider = lambda _: []
+        executor.ui_inspector._focused_provider = lambda _: dict(
+            name="Search", control_type="Edit", x=210, y=150, editable=True, is_password=False)
 
         responses = [
             SimpleNamespace(
@@ -217,7 +220,8 @@ class GeminiVisionAgentTests(unittest.TestCase):
 
         outcome = agent.run("WhatsApp me Rahul ki chat kholo")
         self.assertFalse(outcome.needs_followup)
-        self.assertIn("Rahul", outcome.reply)
+        self.assertEqual(outcome.status, "unknown")
+        self.assertNotIn("open kar di", outcome.reply)
         self.assertEqual(outcome.steps_taken, 2)
         self.assertTrue(draw_grid_calls)
         self.assertTrue(all(flag is True for flag in draw_grid_calls))
@@ -228,7 +232,8 @@ class GeminiVisionAgentTests(unittest.TestCase):
         self.assertIn("Hinglish", sys_prompt)
         ctrl.open_app.assert_called_once_with("WhatsApp")
         ctrl.click.assert_called_once_with(210, 150, button="left", clicks=1, before_press=ANY)
-        ctrl.type_text.assert_called_once_with("Rahul", press_enter=True)
+        ctrl.type_text.assert_called_once_with("Rahul", before_input=executor._check_input)
+        ctrl.press_key.assert_called_once_with("enter")
         self.assertEqual(points, [(210.0, 150.0, "click")])
         self.assertEqual(len(steps), 3)
 
@@ -273,7 +278,7 @@ class GeminiVisionAgentTests(unittest.TestCase):
         self.assertIn("bhej du", reply1)
 
         reply2 = flux.handle("haan bhej do")
-        self.assertEqual(reply2, "Message bhej diya!")
+        self.assertIn("unconfirmed", reply2)
         ctrl.click.assert_called_once_with(920, 930, button="left", clicks=1, before_press=ANY)
 
         # Now test local cancel without hitting API
@@ -377,7 +382,8 @@ class NvidiaVisionAndFailoverTests(unittest.TestCase):
 
         outcome = nv.run("Click submit")
         self.assertFalse(outcome.rate_limited)
-        self.assertIn("click kar diya", outcome.reply.lower())
+        self.assertEqual(outcome.status, "unknown")
+        self.assertNotIn("click kar diya", outcome.reply.lower())
         self.assertEqual(points, [(320.0, 480.0, "click")])
         self.assertTrue(nv_grid_calls)
         self.assertTrue(all(flag is True for flag in nv_grid_calls))

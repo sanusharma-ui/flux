@@ -6,7 +6,7 @@ from PIL import Image
 
 from backend.os_control.executor import OSExecutor
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
-from backend.os_control.safety import SafetyGuard
+from backend.os_control.safety import AbortRequested, SafetyGuard
 from backend.os_control.screen import ScreenCapture
 from backend.os_control.ui_automation import UIAutomationInspector
 from backend.os_control.windows_input import WindowsController, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
@@ -38,6 +38,31 @@ class ClickSafetyTests(TestCase):
         self.assertFalse(self.executor.execute("click_id", {"id": 1})["ok"])
         self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
 
+    def test_stop_mid_text_prevents_remaining_keys_and_enter(self):
+        self.inspector._focused_provider = lambda _: dict(
+            name="Subject", control_type="Edit", x=500, y=500, editable=True, is_password=False)
+        sent = []
+        def stop(inputs):
+            sent.append(inputs)
+            self.ctrl.safety.abort("Stop")
+        self.ctrl._send_inputs = stop
+        with self.assertRaises(AbortRequested):
+            self.executor.execute("type_text", {"text": "ab", "press_enter": True})
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0].ki.wScan, ord("a"))
+
+    def test_window_change_blocks_embedded_enter(self):
+        self.inspector._focused_provider = lambda _: dict(
+            name="Subject", control_type="Edit", x=500, y=500, editable=True, is_password=False)
+        sent = []
+        def switch(inputs):
+            sent.append(inputs)
+            self.ctrl.get_active_window.return_value = {"hwnd": 8, "title": "Demo"}
+        self.ctrl._send_inputs = switch
+        result = self.executor.execute("type_text", {"text": "a\nb"})
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(sent), 1)
+
     def test_conflicting_labels(self):
         for name, actual, source in [("Subscribe", "Unsubscribe", "uia"),
                                      ("Save", "Cancel", "ocr"), ("Save", "Cancel", "cdp")]:
@@ -53,8 +78,10 @@ class ClickSafetyTests(TestCase):
 
     def test_hover_changes_target(self):
         for tool in ("click_id", "click", "right_click", "double_click", "type_into_id"):
-            self.bind("Save")
-            self.hit = [{"name": "Save", "control_type": "Button"}]
+            role = "Edit" if tool == "type_into_id" else "Button"
+            self.executor.set_grounding(GroundingSnapshot(
+                (GroundedElement(1, "Save", role, 500, 500, 30, 20),), hwnd=7))
+            self.hit = [{"name": "Save", "control_type": role}]
             self.ctrl.move.side_effect = self.replace_button
             result = self.executor.execute(tool, {"id": 1, "x": 500, "y": 500, "text": "test"})
             self.assertFalse(result["ok"], result)

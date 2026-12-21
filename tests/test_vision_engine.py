@@ -3,7 +3,7 @@
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import ANY, MagicMock
+from unittest.mock import ANY, MagicMock, patch
 
 from PIL import Image
 
@@ -116,7 +116,7 @@ class VisionControlEngineTests(unittest.TestCase):
         )
         return engine, ctrl, seen_prompts, seen_extra_images, memory
 
-    def test_grounded_instagram_profile_flow_and_memory_save(self):
+    def test_unchanged_profile_click_does_not_teach_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             mem_path = Path(tmp) / "m.sqlite3"
             responses = [
@@ -126,14 +126,58 @@ class VisionControlEngineTests(unittest.TestCase):
             engine, ctrl, prompts, _extras, mem = self._setup_engine(responses, mem_path=mem_path)
             outcome = engine.run("instagram kholo aur meri profile me jaao")
             self.assertEqual(outcome.steps_taken, 1)
-            self.assertIn("profile", outcome.reply.lower())
+            self.assertIn("unconfirmed", outcome.reply.lower())
             self.assertIn("App Guide — Instagram", prompts[0])
             self.assertIn("[2] Hyperlink \"Profile\"", prompts[0])
             ctrl.click.assert_called_once_with(45.0, 615.0, button="left", clicks=1, before_press=ANY)
 
-            # Workflow should now be persisted in episodic memory
+            self.assertEqual(outcome.status, "unknown")
             saved = mem.retrieve("instagram profile kholo")
-            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved, [])
+
+    def test_animation_and_empty_answer_are_not_completion(self):
+        engine, _, prompts, _, _ = self._setup_engine([([("click_id", {"id": 2})], ""), ([], "")])
+        engine.screen._grabber = MagicMock(side_effect=[Image.new("RGB", (640, 360), c)
+                                                        for c in ("red", "blue")])
+        outcome = engine.run("Open profile")
+        self.assertNotIn("VERIFIED", prompts[-1])
+        self.assertEqual(outcome.status, "unknown")
+        self.assertNotEqual(outcome.reply, "Done.")
+
+    def test_lost_focus_stops_following_keys(self):
+        engine, ctrl, _, _, _ = self._setup_engine([
+            ([("type_text", {"text": "sample"}), ("press_key", {"key": "enter"})], ""),
+            ([], "Submitted")])
+        engine.os_executor.ui_inspector._focused_provider = lambda _: None
+        outcome = engine.run("Submit form")
+        ctrl.type_text.assert_not_called()
+        ctrl.press_key.assert_not_called()
+        self.assertEqual(outcome.status, "unknown")
+
+    def test_no_action_cannot_claim_success(self):
+        engine, *_ = self._setup_engine([([], "Done.")])
+        outcome = engine.run("Create an account")
+        self.assertNotIn("Done.", outcome.reply)
+        self.assertEqual(outcome.status, "unknown")
+
+    def test_only_matching_focus_goal_is_learned_and_correlated(self):
+        title = "Instagram - Google Chrome"
+        for goal, expected in [("Focus window " + title, "verified"), ("Open profile", "unknown")]:
+            engine, ctrl, *_ = self._setup_engine([
+                ([("focus_window", {"query": title})], ""), ([], "Done.")])
+            ctrl.focus_window.return_value = title
+            engine.memory = MagicMock()
+            engine.memory.format_hints.return_value = ""
+            events = []
+            with patch("backend.telemetry._trace_sink", events.append):
+                outcome = engine.run(goal)
+            self.assertEqual(outcome.status, expected)
+            self.assertEqual(engine.memory.record_success.call_count, int(expected == "verified"))
+            receipts = [e["meta"] for e in events if e["stage"] == "action_outcome"]
+            self.assertEqual(len(receipts), 1)
+            self.assertEqual(receipts[0]["effect"], "verified")
+            os_event = next(e for e in events if e["stage"] == "focus_window")
+            self.assertEqual(os_event["meta"]["attempt_id"], receipts[0]["attempt_id"])
 
     def test_consecutive_noop_clicks_trigger_warning_and_recovery_hint(self):
         responses = [

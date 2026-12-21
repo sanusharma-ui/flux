@@ -8,11 +8,21 @@ export function isError(e) {
 
 export function summarize(events) {
   const failures = new Set(), warnings = new Set(), results = new Set();
+  const outcomes = new Set();
   const stats = { issues: 0, errors: 0, warnings: 0, clicks: 0, failed: 0, retries: 0, recovered: 0,
     blocked: 0, dropped: Math.max(0, (events[0]?.seq || 1) - 1) };
   for (const e of events) {
     const meta = e.meta || {};
     const id = meta.attempt_id;
+    if (id && e.category === "OS" && e.stage === "action_outcome" && !outcomes.has(id)) {
+      outcomes.add(id);
+      stats.delivered ??= 0;
+      stats.verified ??= 0;
+      if (meta.delivery === "delivered") {
+        stats.delivered++;
+        if (meta.effect === "verified") stats.verified++;
+      }
+    }
     // Group only the OS action and its Live result. Keep transport and capture errors independent.
     const action = e.category === "LIVE" && e.stage === "tool_result";
     const key = id && (action || (e.category === "OS" && e.stage === meta.tool)) ? id : e;
@@ -45,6 +55,10 @@ export function summaryText(stats) {
     "Live clicks " + stats.clicks, "Failed " + stats.failed, "Retries " + stats.retries,
     "Retry succeeded " + stats.recovered, "Blocked " + stats.blocked,
   ];
+  if (stats.delivered !== undefined) {
+    parts.push("All modes: Delivered " + stats.delivered, "Verified effects " + stats.verified,
+      "Unknown effects " + (stats.delivered - stats.verified));
+  }
   if (stats.dropped) parts.push(stats.dropped + (stats.dropped === 1 ? " older event omitted" : " older events omitted"));
   return parts.join("  /  ");
 }

@@ -209,6 +209,35 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["ok"])
         self.ctrl.click.assert_not_called()
 
+    async def test_live_animation_and_unchanged_form_both_lack_proof(self):
+        self.ctrl.click.side_effect = [(400, 210), (400, 210)]
+        for changed, shade in [(True, "white"), (False, "white")]:
+            self.image.paste(shade, (0, 0, 640, 360))
+            result = await self.call("click_id", id=self.live.os_executor.grounding.elements[0].id)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["effect"], "unknown")
+            self.assertFalse(result["effect_verified"])
+            self.assertEqual(result["screen_changed"], changed)
+
+    async def test_live_click_correlates_focus_proof_without_recording_input(self):
+        field = dict(name="Email", control_type="Edit", x=500, y=400, width=120, height=30,
+                     is_password=False, editable=True)
+        self.elements[:] = [field]
+        self.live.os_executor.ui_inspector._focused_provider = lambda _: field
+        self.ctrl.type_text.return_value = 6
+        snap = await self.publish()
+        events = []
+        with patch("backend.telemetry._trace_sink", events.append):
+            result = await self.call("click_id", id=snap.elements[0].id)
+            typed = await self.call("type_text", text="marker-private")
+        self.assertTrue(typed["ok"], typed)
+        self.assertTrue(result["effect_verified"])
+        self.assertEqual(result["goal_status"], "unknown")
+        self.assertNotIn("marker-private", str(events))
+        linked = [e for e in events if e["meta"].get("attempt_id") == result["attempt_id"]]
+        self.assertEqual([e["stage"] for e in linked].count("action_outcome"), 1)
+        self.assertIn("tool_result", [e["stage"] for e in linked])
+
     async def test_failure_refreshes_before_response_and_blocks_nearby_guess(self):
         events = []
         send = self.session.send_tool_response
@@ -245,6 +274,21 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctrl.click.call_count, 1)
         self.ctrl.click.side_effect = None
         self.assertTrue((await self.call("click_id", id=result["new_control_ids"][0]))["ok"])
+
+    async def test_delivery_does_not_prove_effect(self):
+        result = await self.call("click", x=400, y=210)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["delivery"], "delivered")
+        self.assertEqual(result["effect"], "unknown")
+        self.assertEqual(result["goal_status"], "unknown")
+
+    async def test_focus_failure_stops_live_batch(self):
+        calls = [SimpleNamespace(name="type_text", args={"text": "sample"}, id="1"),
+                 SimpleNamespace(name="press_key", args={"key": "enter"}, id="2")]
+        await self.live._execute_tool_calls_locked(self.session, calls)
+        self.ctrl.type_text.assert_not_called()
+        self.ctrl.press_key.assert_not_called()
+        self.assertFalse(self.session.tool_responses[-1].response["ok"])
 
     async def test_failed_click_stops_dependent_input_in_batch(self):
         calls = [SimpleNamespace(name="click_id", args={"id": 999}, id="1"),

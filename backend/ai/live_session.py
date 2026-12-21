@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 import numpy as np
 
 from backend import config
+from backend.ai.outcomes import ActionOutcome
 from backend.personality import LIVE_STYLE
 from backend.os_control import (
     AbortRequested,
@@ -62,7 +63,8 @@ CORE RULES:
    - CLOSING APPS & SAVE DIALOGS: After pressing `Alt+F4` (`hotkey(["alt", "f4"])`), if a Save / Don't save / Cancel dialog appears (check `visible_buttons` or the screen), DO NOT keep pressing `Alt+F4` or switching windows. Either click the exact button label (`click_element("Don't save")` / `click_element("Save")`) if the user already told you, or ask the user briefly whether to Save or Don't save.
    - POPUP / ONE-TAP GUARD: If a floating popup (like Google "Continue as ..." or a notification bubble) appears over a page when the user asked to click a specific button (e.g. "Log in"), click the EXACT button the user requested — do NOT click a different popup button unless the user asks for it, and NEVER say "logged in" until you visually confirm the logged-in page.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
-   - HONEST VERIFICATION: After a visual action, inspect the fresh frame and relevant UI or focus state to confirm the intended outcome. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
+   - INPUT: On a focus or protected-field error, stop dependent input. Re-identify the field. Never simulate typing via other keys to bypass a refusal.
+   - HONEST VERIFICATION: A delivered tool with goal_status unknown requires independent confirmation. After a visual action, inspect the fresh frame and relevant UI or focus state to confirm the intended outcome. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
    - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
 4. HARD SAFETY:
    - {safety_rule}
@@ -628,6 +630,7 @@ class GeminiLiveSession:
 
     def _observe(self):
         active = self.os_executor.controller.get_active_window()
+        self.os_executor.observe_input_focus(active.get("hwnd"))
         snap = self._grounder.ground(hwnd=active.get("hwnd"), window_title=active.get("title", ""))
         # Never recycle a badge for another control while an older frame is in flight.
         previous = self.os_executor.grounding
@@ -1017,7 +1020,7 @@ class GeminiLiveSession:
     async def _execute_tool_calls_locked(self, session: Any, calls: List[Any]) -> None:
         from google.genai import types
 
-        click_failed = False
+        mutation_failed = False
         for call in calls:
             with trace_attempt() as attempt_id:
                 if self._async_stop is not None and self._async_stop.is_set():
@@ -1033,13 +1036,13 @@ class GeminiLiveSession:
                 if not name:
                     continue
 
-                if click_failed and name not in {"list_windows", "find_ui_elements", "wait"}:
+                if mutation_failed and name not in {"list_windows", "find_ui_elements", "wait"}:
                     trace("LIVE", "tool_skipped", f"Skipped {name} after earlier failure",
                           meta={"tool": name, "call_id": str(call_id or "")})
                     skipped = types.FunctionResponse(
                         id=call_id, name=name,
                         response={"ok": False, "action": name,
-                                  "error": "Previous click failed. Inspect the refreshed frame before continuing."},
+                                  "error": "Previous action failed. Inspect the refreshed frame before continuing."},
                     )
                     await self._send_tool_response(session, [skipped])
                     continue
@@ -1051,8 +1054,9 @@ class GeminiLiveSession:
                 call_meta = {"tool": name, "call_id": str(call_id or "")}
                 if retry_of:
                     call_meta["retry_of"] = retry_of
-                args_preview = str({k: ("[hidden]" if k == "text" else v)
-                                    for k, v in args.items()})[:160]
+                args_preview = str({k: v for k, v in args.items()
+                                    if k in {"id", "x", "y", "clicks", "button", "amount", "seconds"}
+                                    and isinstance(v, (int, float, str))})[:160]
                 trace(
                     "LIVE",
                     "tool_call",
@@ -1141,8 +1145,9 @@ class GeminiLiveSession:
                     if self._is_stopped_or_aborted():
                         return
 
+                    if is_visual_mutation and not result.get("ok"):
+                        mutation_failed = True
                     if name in _CLICK_TOOLS and not result.get("ok"):
-                        click_failed = True
                         result["recovery"] = "Inspect the new frame. Use the exact control id or label, not adjacent coordinates."
                         if name in _COORDINATE_CLICKS and not result.get("retry_blocked") and all(
                                 isinstance(args.get(k), (int, float)) for k in ("x", "y")):
@@ -1202,6 +1207,7 @@ class GeminiLiveSession:
                         except Exception as exc:
                             # Never let a screen-capture error break tool response delivery.
                             result["effect_verified"] = False
+                            mutation_failed = True
                             result["verification_error"] = str(exc)
                             self.os_executor.set_grounding(None)
                             self.screen.reset_diff()
@@ -1210,6 +1216,8 @@ class GeminiLiveSession:
                             if name in _CLICK_TOOLS:
                                 result["recovery"] = "Frame refresh failed. Wait for a fresh frame before continuing."
                             trace("LIVE", "verification_error", f"Cannot verify {name}: {exc}", level="error", meta={"tool": name, "call_id": str(call_id or "")})
+                    if is_visual_mutation:
+                        ActionOutcome.record(name, result, mode="live", attempt_id=attempt_id)
                 finally:
                     if is_visual_mutation:
                         self._visual_action_in_progress = False

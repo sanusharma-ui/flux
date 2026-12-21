@@ -265,12 +265,11 @@ function registerIpc(): void {
       pushMessage("system", "Backend is offline. Restart FLUX with `python main.py`.");
       return false;
     }
-    const preview = text.length > 120 ? `${text.slice(0, 120)}...` : text;
     pushTrace({
       category: "IPC",
       level: "info",
       stage: "ipc:chat",
-      detail: `Sent chat (${text.length} chars): ${preview}`,
+      detail: `Sent chat (${text.length} chars)`,
     });
     return backend.send({ type: "chat", text });
   });

@@ -366,6 +366,7 @@ class OSExecutor:
         self._ocr_grounder = ocr_grounder
         self._screen = screen
         self.grounding: Optional[GroundingSnapshot] = None
+        self._input_binding = None
         # Set after any pointer action: later click_id calls in the same batch must be re-verified
         # strictly because the screen may have changed since the element map was built.
         self._grounding_dirty = False
@@ -374,6 +375,7 @@ class OSExecutor:
         """Share the controller and safety guard, isolate each session's observation."""
         executor = copy(self)
         executor._screen = screen
+        executor.reset_input_binding()
         executor.set_grounding(None)
         return executor
 
@@ -676,6 +678,88 @@ class OSExecutor:
         except Exception:
             return None
 
+    def reset_input_binding(self):
+        self._input_binding = None
+
+    def observe_input_focus(self, hwnd):
+        """Pin the initial destination before the model call, never while dispatching keys."""
+        if self._input_binding is None:
+            field = self._safe_focused_element()
+            self._input_binding = (hwnd, self._field_identity(field))
+
+    @staticmethod
+    def _field_identity(field):
+        if not field:
+            return None
+        return (field.get("control_type"), str(field.get("name") or "").strip().casefold(),
+                field.get("x"), field.get("y"), field.get("automation_id", ""))
+
+    def _bind_click(self, hwnd, field, *, target=None, point=None):
+        # Never silently redirect a following type_text to an unrelated focused edit.
+        matches = False
+        if (field and field.get("control_type") in _TEXT_INPUT_TYPES
+                and field.get("editable") is True and field.get("is_password") is False
+                and hwnd and hwnd == self.controller.get_active_window().get("hwnd")):
+            if target:
+                matches = (not target.get("is_password") and target["control_type"] == field["control_type"]
+                           and self._matches_query(target["name"], field["name"])
+                           and abs(target["x"] - field["x"]) <= 3 and abs(target["y"] - field["y"]) <= 3)
+            elif point:
+                matches = all(abs(a - b) <= 3 for a, b in zip(point, (field["x"], field["y"])))
+                if self.grounding and self.grounding.hwnd == hwnd:
+                    matches = any(
+                        not el.is_password and self._field_identity(field)[:4] == self._field_identity(vars(el))[:4]
+                        and abs(point[0] - el.x) < el.width / 2 and abs(point[1] - el.y) < el.height / 2
+                        for el in self.grounding.elements)
+        self._input_binding = (hwnd, self._field_identity(field) if matches else None)
+        return matches
+
+    def _check_input(self):
+        self.safety.check()
+        hwnd = self.controller.get_active_window().get("hwnd")
+        field = self._safe_focused_element()
+        identity = self._field_identity(field)
+        if (not hwnd or not identity or identity[0] not in _TEXT_INPUT_TYPES
+                or not (identity[1] or identity[4]) or field.get("editable") is not True
+                or field.get("is_password") is not False
+                or re.search(r"\b(password|passcode|pin|otp|one.time (code|password)|verification code|"
+                             r"security code|cvv|card number)\b", identity[1])):
+            raise SafetyViolation("Cannot prove an editable, non-protected input. Focus the intended field first.")
+        if (self.controller.get_active_window().get("hwnd") != hwnd
+                or (self.grounding is not None and self.grounding.hwnd and self.grounding.hwnd != hwnd)
+                or (self._input_binding is not None and self._input_binding != (hwnd, identity))):
+            raise SafetyViolation("Input focus changed. Re-select the field before typing or submitting.")
+        self.safety.check()
+        self._input_binding = (hwnd, identity)
+
+    def _type_checked(self, text, *, clear=False, submit=False):
+        if len(text) > 4000:
+            raise SafetyViolation("Text exceeds the input limit.")
+        if clear:
+            self._check_input()
+            self.controller.hotkey(["ctrl", "a"])
+            self._check_input()
+            self.controller.press_key("backspace")
+        self._check_input()
+        count = self.controller.type_text(text, before_input=self._check_input)
+        if submit:
+            self._check_input()
+            self.controller.press_key("enter")
+        return count
+
+    def _guard_keys(self, keys):
+        combo = {str(k).strip().casefold() for k in keys}
+        editing = {"enter", "return", "backspace", "bs", "delete", "del", "space"}
+        modified = combo & {"ctrl", "control", "alt", "win", "windows", "super", "meta"}
+        if (combo & editing or combo & {"ctrl", "control"} and combo & {"a", "v", "x", "z", "y"}
+                or "shift" in combo and "insert" in combo
+                or not modified and any(len(k) == 1 or k in {"slash", "comma", "period", "minus", "equal",
+                                                             "semicolon"} for k in combo)):
+            self._check_input()
+        elif "tab" in combo or combo & {"win", "windows", "super", "meta"} or (
+                modified and combo & {"l", "f", "n", "t", "w", "f4"}):
+            self.reset_input_binding()
+
     def _notify_point(self, nx: float, ny: float, tool: str) -> None:
         self.controller.clear_hud(nx, ny)
         if self.on_action_point:
@@ -847,6 +931,11 @@ class OSExecutor:
             self.safety.check()
             if name not in _NON_MUTATING_TOOLS and name not in {"click_id", "type_into_id"}:
                 self._grounding_dirty = True
+            if name in {"open_app", "open_url", "focus_window", "maximize_window"}:
+                self.reset_input_binding()
+            if name in {"click", "double_click", "click_id", "click_element", "type_into_id"}:
+                input_hwnd = self.controller.get_active_window().get("hwnd")
+                self._input_binding = (input_hwnd, None)
             if name == "click":
                 nx, ny = params["x"], params["y"]
                 button = str(params.get("button", "left"))
@@ -901,18 +990,24 @@ class OSExecutor:
             elif name == "type_text":
                 text = str(params["text"])
                 press_enter = bool(params.get("press_enter", False))
-                count = self.controller.type_text(text, press_enter=press_enter)
+                count = self._type_checked(text, submit=press_enter)
                 detail = f"Typed {count} chars" + (" + Enter" if press_enter else "")
 
             elif name == "press_key":
+                self._guard_keys([params["key"]])
                 key = self.controller.press_key(str(params["key"]))
+                if self._input_binding is None:
+                    self.observe_input_focus(self.controller.get_active_window().get("hwnd"))
                 detail = f"Pressed {key}"
 
             elif name == "hotkey":
                 keys = params["keys"]
                 if not isinstance(keys, list):
                     raise SafetyViolation("hotkey 'keys' must be a list of strings.")
+                self._guard_keys(keys)
                 combo = self.controller.hotkey([str(k) for k in keys])
+                if self._input_binding is None:
+                    self.observe_input_focus(self.controller.get_active_window().get("hwnd"))
                 detail = f"Pressed {'+'.join(combo)}"
                 # After close shortcuts (Alt+F4 / Ctrl+W), check if a Save / Don't save dialog popped up
                 # so the model sees the exact dialog button labels immediately instead of retrying Alt+F4.
@@ -1131,6 +1226,7 @@ class OSExecutor:
                     before_press=self._named_guard(query, match, before_window.get("hwnd")),
                 )
                 fe = self._safe_focused_element(timeout_s=0.12)
+                focus_match = self._bind_click(input_hwnd, fe, target=match)
                 detail = (
                     f"Clicked element {match['name']!r} ({match['control_type']}) "
                     f"at ({nx}, {ny}) -> px ({px}, {py}) [x{clicks}]"
@@ -1160,12 +1256,15 @@ class OSExecutor:
                     "control_type": match["control_type"],
                     "active_window": self.controller.get_active_window().get("title", ""),
                     "focused_element": fe,
+                    "focus_matched": focus_match,
                 }
 
             elif name in {"click_id", "type_into_id"}:
                 el, nx, ny, how = self._resolve_grounded(params.get("id"))
                 if name == "type_into_id":
                     text = str(params["text"])
+                    if el.control_type not in _TEXT_INPUT_TYPES:
+                        raise SafetyViolation("Select an editable input before typing.")
                     if el.is_password:
                         raise SafetyViolation("Refusing to type into a password field. Ask the user to enter it themselves.")
                     button, clicks = "left", 1
@@ -1184,15 +1283,13 @@ class OSExecutor:
                 detail = f"Clicked [{el.id}] {el.name!r} ({el.control_type}) at ({nx:g}, {ny:g}) [{how}]"
                 if name == "type_into_id":
                     self.safety.sleep_interruptible(0.12)
-                    if bool(params.get("clear_first", False)):
-                        self.controller.hotkey(["ctrl", "a"])
-                        self.controller.press_key("backspace")
-                    count = self.controller.type_text(text, press_enter=bool(params.get("press_enter", False)))
+                    self._bind_click(input_hwnd, self._safe_focused_element(), target=vars(el))
+                    count = self._type_checked(text, clear=bool(params.get("clear_first")),
+                                               submit=bool(params.get("press_enter")))
                     detail += f", typed {count} chars" + (" + Enter" if params.get("press_enter") else "")
                 fe = self._safe_focused_element(timeout_s=0.12)
-                if name == "type_into_id" and el.control_type not in _TEXT_INPUT_TYPES and fe is not None \
-                        and str(fe.get("control_type", "")) not in _TEXT_INPUT_TYPES:
-                    detail += " (warning: focused control is not a text field; verify the text landed correctly)"
+                if name == "click_id":
+                    focus_match = self._bind_click(input_hwnd, fe, target=vars(el))
                 self.safety.log_action(name, detail, ok=True)
                 trace("OS", name, detail, level="ok", meta={
                     "tool": name, "element_id": el.id, "element_name": el.name,
@@ -1208,6 +1305,8 @@ class OSExecutor:
                     "control_type": el.control_type,
                     "active_window": self.controller.get_active_window().get("title", ""),
                 }
+                if name == "click_id":
+                    result_ok["focus_matched"] = focus_match
                 if fe is not None:
                     result_ok["focused_element"] = fe
                 return result_ok
@@ -1266,6 +1365,9 @@ class OSExecutor:
                 active = self.controller.get_active_window()
                 title = str(active.get("title", ""))
                 hwnd = int(active.get("hwnd") or 0)
+                if name == "focus_window":
+                    result["focused_hwnd"] = hwnd
+                    result["effect_verified"] = bool(hwnd and title and title == focused == result["active_window"])
                 layout = self.controller.window_layout(hwnd)
                 if isinstance(layout, dict):
                     expected = launched if name == "open_app" else focused if name == "focus_window" else ""
@@ -1280,6 +1382,8 @@ class OSExecutor:
                 fe = self._safe_focused_element(timeout_s=0.12)
                 if fe is not None:
                     result["focused_element"] = fe
+                if name in {"click", "double_click"}:
+                    result["focus_matched"] = self._bind_click(input_hwnd, fe, point=(nx, ny))
             if name == "scroll":
                 result["effect_verified"] = scroll_verified is True
                 result["wheel_notches"] = moved

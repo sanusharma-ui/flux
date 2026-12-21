@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from io import BytesIO
 import time
+import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image
@@ -23,7 +24,8 @@ from backend.os_control import (
     WindowsOcrGrounder,
     region_diff,
 )
-from backend.telemetry import trace
+from backend.telemetry import trace, trace_attempt
+from backend.ai.outcomes import ActionOutcome
 
 
 ASK_USER_TOOL: Dict[str, Any] = {
@@ -128,6 +130,7 @@ class VisionOutcome:
     steps_taken: int = 0
     history_summary: str = ""
     rate_limited: bool = False
+    status: str = "unknown"
 
 
 def build_vision_system_instruction(confirm_sensitive: bool) -> str:
@@ -173,6 +176,13 @@ def format_elements_preview(elements: Any, limit: int = 8) -> str:
         elif name:
             parts.append(f"{name} [{ctype}]")
     return "; ".join(parts)
+
+
+def _inspection_request(goal: str) -> bool:
+    """Preserve screen Q&A without treating bare model text as an action receipt."""
+    return bool(re.search(
+        r"^\s*(?:what|why|which|where|how|who|describe|explain|inspect|read|identify|show me)\b"
+        r"|\b(?:kya|kaun|konsa|kaisa|batao|samjhao)\b", goal, re.I))
 
 
 class VisionControlEngine:
@@ -295,7 +305,7 @@ class VisionControlEngine:
                 parts.append(f"local_diff={l_diff:.1f}")
             if win_changed:
                 parts.append(f"window -> {curr_window!r}")
-            return f"Last action verification ({tool}): VERIFIED ({', '.join(parts)}).", 0
+            return f"Last action verification ({tool}): VISUAL CHANGE ONLY ({', '.join(parts)}).", 0
 
         new_noops = consecutive_noops + 1
         note = (
@@ -320,7 +330,8 @@ class VisionControlEngine:
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
         action_history: List[str] = []
-        verified_steps: List[str] = []
+        self.os_executor.reset_input_binding()
+        attempts: List[Tuple[ActionOutcome, Dict[str, Any]]] = []
         prev_gray: Any = None
         prev_action: Optional[Dict[str, Any]] = None
         consecutive_noops = 0
@@ -346,6 +357,7 @@ class VisionControlEngine:
                 for w in raw_wins
             ]
 
+            self.os_executor.observe_input_focus(active_info.get("hwnd"))
             snapshot = self._ground_active_window(active_info, goal=user_goal)
 
             # If UIA + CDP returned sparse elements and OCR is configured, enrich with WinRT OCR on the raw frame
@@ -489,30 +501,44 @@ class VisionControlEngine:
             self.safety.check()
             calls, text = self._extract(response)
 
-            # 5. No tool calls -> done! Record verified workflow into episodic memory
+            # A model stopping is not evidence of completion. Keep direct screen Q&A.
             if not calls:
-                final_reply = text or "Done."
-                if verified_steps and self.memory is not None:
-                    self.memory.record_success(
-                        user_goal,
-                        app_context=active_win,
-                        steps=verified_steps,
-                    )
+                self.safety.check()
+                verified = False
+                text = (text or "").strip()
+                if len(attempts) == 1 and text:
+                    action, result = attempts[0]
+                    verified = action.proves_goal(user_goal, result, self.os_executor.controller.get_active_window())
+                status = "verified" if verified else "unknown"
+                if verified:
+                    final_reply = "Window focus confirmed." if action.tool == "focus_window" else "Scroll movement confirmed."
+                    if self.memory is not None:
+                        self.memory.record_success(user_goal, app_context=active_win,
+                                                   steps=[action.reason])
+                elif attempts:
+                    last, result = attempts[-1]
+                    detail = (f"{last.tool} delivered. Check the current screen before retrying."
+                              if last.delivery == "delivered" else result.get("error", "Action failed."))
+                    final_reply = f"Task completion unconfirmed. {detail}"
+                elif text and _inspection_request(user_goal):
+                    final_reply = text
+                else:
+                    final_reply = "Task completion unconfirmed. No verified action was reported."
                 trace(
                     "AI",
                     "vision_step",
-                    f"Step {step} {self.provider_name}/{self.model_name} done ({latency_ms}ms): {final_reply[:140]}",
-                    level="ok",
+                    f"Step {step} {self.provider_name}/{self.model_name} ended ({latency_ms}ms) / {status}",
+                    level="ok" if verified else "info",
                     meta={
                         "provider": self.provider_name,
                         "model": self.model_name,
                         "step": step,
                         "latency_ms": latency_ms,
-                        "tools": [],
+                        "tools": [], "goal_status": status,
                     },
                 )
                 return VisionOutcome(
-                    reply=final_reply,
+                    reply=final_reply, status=status,
                     steps_taken=step - 1,
                     history_summary="\n".join(action_history[-6:]),
                 )
@@ -541,7 +567,7 @@ class VisionControlEngine:
                     action_history.append(f"Step {step}: asked user -> {question}")
                     return VisionOutcome(
                         reply=question,
-                        needs_followup=True,
+                        needs_followup=True, status="needs_user",
                         steps_taken=step,
                         history_summary="\n".join(action_history[-6:]),
                     )
@@ -563,7 +589,11 @@ class VisionControlEngine:
                         self._emit_step(f"zoom_region failed: {exc}")
                         break
 
-                result = self.os_executor.execute(tool_name, args)
+                with trace_attempt() as attempt_id:
+                    result = self.os_executor.execute(tool_name, args)
+                    if tool_name in _MUTATING_VERIFY_TOOLS:
+                        outcome = ActionOutcome.record(tool_name, result, mode="vision", attempt_id=attempt_id)
+                        attempts.append((outcome, result))
                 if result.get("ok"):
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
@@ -579,7 +609,8 @@ class VisionControlEngine:
                         f_type = str(focused.get("control_type") or "").strip()
                         history_entry += f" (focused: {f_name or '(unnamed)'} [{f_type}])"
                     action_history.append(history_entry)
-                    verified_steps.append(summary)
+                    if tool_name in _MUTATING_VERIFY_TOOLS:
+                        action_history[-1] += f" | delivery={outcome.delivery}, effect={outcome.effect}"
                     self._emit_step(f"{summary}")
 
                     if tool_name in _MUTATING_VERIFY_TOOLS:

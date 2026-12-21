@@ -159,6 +159,28 @@ class GroundedExecutorTests(unittest.TestCase):
         self.assertFalse(win_changed["ok"])
         self.assertIn("window changed", win_changed["error"].lower())
 
+    def test_focus_moves_before_clear_or_submit(self):
+        field = dict(name="Email", control_type="Edit", x=300, y=100, width=200, height=30,
+                     is_password=False, editable=True)
+        other = dict(field, name="Other")
+        for switch in ("click", "type_text"):
+            executor, ctrl, *_ = self._make_executor([field], {(300, 100): [field]})
+            current = [field]
+            executor.ui_inspector._focused_provider = lambda _: current[0]
+            def change(*args, **kwargs):
+                current[0] = other
+                return (300, 100) if switch == "click" else 2
+            getattr(ctrl, switch).side_effect = change
+            res = executor.execute("type_into_id", {"id": 1, "text": "hi", "clear_first": True, "press_enter": True})
+            self.assertFalse(res["ok"], res)
+            if switch == "click":
+                ctrl.hotkey.assert_not_called()
+                ctrl.type_text.assert_not_called()
+            else:
+                ctrl.type_text.assert_called_once()
+                self.assertFalse(ctrl.type_text.call_args.kwargs.get("press_enter"))
+            self.assertNotIn(("enter",), [c.args for c in ctrl.press_key.call_args_list])
+
     def test_type_into_id_clears_and_blocks_password_fields(self):
         elements = [
             {"name": "Search", "control_type": "Edit", "x": 300, "y": 100, "width": 200, "height": 30},
@@ -170,11 +192,12 @@ class GroundedExecutorTests(unittest.TestCase):
         }
         executor, ctrl, _points, _snap = self._make_executor(elements, point_map=point_map)
 
+        executor.ui_inspector._focused_provider = lambda _: dict(elements[0], editable=True, is_password=False)
         res = executor.execute("type_into_id", {"id": 1, "text": "arijit", "clear_first": True, "press_enter": True})
         self.assertTrue(res["ok"], res)
         ctrl.hotkey.assert_called_once_with(["ctrl", "a"])
-        ctrl.press_key.assert_called_once_with("backspace")
-        ctrl.type_text.assert_called_once_with("arijit", press_enter=True)
+        self.assertEqual([c.args for c in ctrl.press_key.call_args_list], [("backspace",), ("enter",)])
+        ctrl.type_text.assert_called_once_with("arijit", before_input=executor._check_input)
 
         executor.set_grounding(_snap)
         pw_res = executor.execute("type_into_id", {"id": 2, "text": "secret123"})

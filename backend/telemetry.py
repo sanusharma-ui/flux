@@ -98,7 +98,7 @@ _attempt = ContextVar("flux_attempt", default=None)
 
 @contextmanager
 def trace_attempt():
-    """Correlate a Live call and its worker-thread OS traces, including failures."""
+    """Correlate a Vision or Live call and its worker-thread OS traces, including failures."""
     attempt_id = uuid4().hex[:16]
     token = _attempt.set(attempt_id)
     try:

@@ -313,6 +313,9 @@ if os.name == "nt":
     _PROTO_WALK_ELEM_CACHE = ctypes.WINFUNCTYPE(
         ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
     )
+    _PROTO_PATTERN_AS = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+    )
     _PROTO_GET_INT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
     _PROTO_GET_BOOL = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))
     _PROTO_GET_BSTR = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
@@ -663,6 +666,18 @@ def _extract_element_fields(
         rect = _read_rect_prop(elem_ptr, 43)
     ct_name = CONTROL_TYPE_NAMES.get(ct_id, f"Control({ct_id})" if ct_id else "Unknown")
     return name, ct_name, auto_id, rect, offscreen, enabled, focusable
+
+
+def _writable_value(elem_ptr: ctypes.c_void_p) -> bool:
+    """Require UIA ValuePattern and an explicit writable result. Never read the value."""
+    iid = _make_guid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9")
+    pattern = ctypes.c_void_p()
+    try:
+        # IUIAutomationElement.GetCurrentPatternAs / IUIAutomationValuePattern.CurrentIsReadOnly
+        hr = _PROTO_PATTERN_AS(_vtable(elem_ptr)[14])(elem_ptr, 10002, ctypes.byref(iid), ctypes.byref(pattern))
+        return bool(hr >= 0 and pattern.value and not _read_bool_prop(pattern, 5, True))
+    finally:
+        _com_release(pattern)
 
 
 def _extract_extra_fields(elem_ptr: ctypes.c_void_p, cached: bool) -> Tuple[str, bool]:
@@ -1106,6 +1121,7 @@ class UIAutomationInspector:
                     "control_type": str(res.get("control_type", "")),
                     "x": int(res.get("x", 0)),
                     "y": int(res.get("y", 0)),
+                    **{k: res[k] for k in ("is_password", "editable", "automation_id") if k in res},
                 }
             except Exception:
                 return None
@@ -1145,12 +1161,15 @@ class UIAutomationInspector:
                     )
                     label = name or auto_id
                     box = _rect_to_norm_box(rect, screen_w, screen_h) if rect is not None else None
-                    if not label and box is None and not enabled:
+                    if not box or _offscreen or not enabled:
                         return None
                     nx, ny = (box[0], box[1]) if box is not None else (0, 0)
                     return {
                         "name": label,
                         "control_type": ct_name,
+                        "automation_id": auto_id,
+                        "is_password": _read_bool_prop(p_elem, 67 if use_cache else 35, True),
+                        "editable": ct_name in {"Edit", "ComboBox", "Document"} and _writable_value(p_elem),
                         "x": nx,
                         "y": ny,
                     }

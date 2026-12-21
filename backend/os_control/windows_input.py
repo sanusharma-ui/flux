@@ -617,7 +617,8 @@ class WindowsController:
                 self.safety.sleep_interruptible(0.025)
         return clamped
 
-    def type_text(self, text: str, press_enter: bool = False) -> int:
+    def type_text(self, text: str, press_enter: bool = False, *,
+                  before_input: Optional[Callable[[], None]] = None) -> int:
         """Type arbitrary Unicode text (English, Hindi, Hinglish, symbols) via KEYEVENTF_UNICODE."""
         if not isinstance(text, str):
             raise SafetyViolation("text must be a string.")
@@ -636,6 +637,8 @@ class WindowsController:
         idx = 0
         while idx < len(code_units):
             self.safety.check()
+            if before_input:
+                before_input()
             unit = code_units[idx]
             if unit == 0x000A:  # newline -> Enter
                 self.press_key("enter")
@@ -670,6 +673,8 @@ class WindowsController:
 
         if press_enter:
             self.safety.sleep_interruptible(0.025)
+            if before_input:
+                before_input()
             self.press_key("enter")
         return len(text)
 

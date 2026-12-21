@@ -24,6 +24,17 @@ test("related errors count once and blocked retries are separate", () => {
   assert.equal(summarize(rows.map(e => ({ ...e, meta: {} }))).issues, 2);
 });
 
+test("effect rows across both modes are counted once per attempt", () => {
+  const effect = { category: "OS", stage: "action_outcome",
+    meta: { attempt_id: "three", delivery: "delivered", effect: "unknown" } };
+  const verified = { ...effect, meta: { ...effect.meta, attempt_id: "four", effect: "verified" } };
+  const stats = summarize([...rows, effect, effect, verified]);
+  assert.equal(stats.delivered, 2);
+  assert.equal(stats.verified, 1);
+  assert.equal(stats.clicks, 2);
+  assert.match(summaryText(stats), /Delivered 2.*Verified effects 1/);
+});
+
 test("PDF uses monitor counts and preserves raw event rows", async () => {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL("../electron/pdfReport.ts", import.meta.url))],
@@ -33,11 +44,14 @@ test("PDF uses monitor counts and preserves raw event rows", async () => {
   const require = createRequire(import.meta.url);
   const stub = { app: { getVersion: () => "test" } };
   new Function("module", "require", outputFiles[0].text)(mod, name => name === "electron" ? stub : require(name));
+  const traces = [...rows, { ...rows[3], seq: 5, category: "OS", stage: "action_outcome",
+    meta: { attempt_id: "three", delivery: "delivered", effect: "unknown" } }];
   const html = mod.exports.buildDiagnosticReportHtml({
-    traces: rows, snapshot: { status: "idle" }, backendConfig: null,
+    traces, snapshot: { status: "idle" }, backendConfig: null,
   });
-  assert.ok(html.includes(summaryText(summarize(rows))));
+  assert.ok(html.includes(summaryText(summarize(traces))));
+  assert.match(html, /Delivered 1.*Verified effects 0.*Unknown effects 1/);
   assert.match(html, /Distinct errors<\/span>\s*<span[^>]*>1<\/span>/);
   assert.ok(html.includes("2 errors"));
-  assert.ok(html.includes("4 events"));
+  assert.ok(html.includes("5 events"));
 });

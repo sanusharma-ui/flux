@@ -192,8 +192,7 @@ class Runtime(QObject):
             )
         elif kind == "chat":
             text = str(request.get("text") or "").strip()
-            preview = text[:120] + ("..." if len(text) > 120 else "")
-            trace("IPC", stage, f'Chat request: "{preview}"', level="info", meta={"chars": len(text)})
+            trace("IPC", stage, "Chat request received", level="info", meta={"chars": len(text)})
         elif kind == "live_mute":
             muted = bool(request.get("muted", False))
             trace("IPC", stage, f"Live mute -> {muted}", level="info", meta={"muted": muted})

@@ -788,7 +788,7 @@ export function buildDiagnosticReportHtml(input: Omit<PdfReportInput, "parentWin
     </div>
     <p class="provider-text mono">${escapeHtml(summaryText(stats))}</p>
     <p>Distinct errors group OS failures with their Live tool results. Individual events appear below.
-    Retries link the same action and target within 30 seconds. Success means the tool completed. Confirm the outcome on screen.</p>
+    Retries link the same action and target within 30 seconds. Delivery counts completed actions. A verified effect confirms a step only. Check the final goal separately.</p>
     ${issuesHtml}
   </section>
 

@@ -412,11 +412,34 @@ class OSExecutorTests(unittest.TestCase):
             ctrl.scroll(-3, 500, 500)
         self.assertEqual(ctrl._send_inputs.call_count, 1)
 
+    def test_unknown_readonly_and_protected_fields_block_editing_keys(self):
+        field = dict(name="Editor", control_type="Edit", x=10, y=10, editable=True, is_password=False)
+        for focus in (None, dict(field, editable=False), dict(field, is_password=True),
+                      dict(field, name="OTP"), dict(field, is_password=None)):
+            executor, ctrl, *_ = self._mock_executor(focused_element=focus)
+            for name, args in [("type_text", {"text": "sample"}), ("press_key", {"key": "return"}),
+                               ("hotkey", {"keys": ["ctrl", "v"]}), ("press_key", {"key": "x"}),
+                               ("hotkey", {"keys": ["shift", "insert"]})]:
+                self.assertFalse(executor.execute(name, args)["ok"])
+            ctrl.type_text.assert_not_called()
+            ctrl.hotkey.assert_not_called()
+            ctrl.press_key.assert_not_called()
+
+    def test_focus_changed_after_observation_blocks_first_raw_write(self):
+        field = dict(name="Editor", control_type="Edit", x=10, y=10, editable=True, is_password=False)
+        executor, ctrl, *_ = self._mock_executor(focused_element=field)
+        executor.observe_input_focus(2)
+        field["x"] = 100
+        self.assertFalse(executor.execute("type_text", {"text": "sample"})["ok"])
+        ctrl.type_text.assert_not_called()
+
     def test_dispatches_text_hotkey_and_windows(self):
-        executor, ctrl, *_ = self._mock_executor()
+        executor, ctrl, *_ = self._mock_executor(focused_element=dict(
+            name="Editor", control_type="Edit", x=10, y=10, editable=True, is_password=False))
         res = executor.execute("type_text", {"text": "नमस्ते FLUX", "press_enter": True})
         self.assertTrue(res["ok"])
-        ctrl.type_text.assert_called_once_with("नमस्ते FLUX", press_enter=True)
+        ctrl.type_text.assert_called_once_with("नमस्ते FLUX", before_input=executor._check_input)
+        ctrl.press_key.assert_called_once_with("enter")
 
         res = executor.execute("hotkey", {"keys": ["ctrl", "c"]})
         self.assertTrue(res["ok"])
@@ -480,7 +503,8 @@ class OSExecutorTests(unittest.TestCase):
         ctrl.click.assert_not_called()
 
     def test_find_ui_elements_and_click_element_hit_miss_and_focused_element(self):
-        focused = {"name": "Search YouTube", "control_type": "Edit", "x": 450, "y": 58}
+        focused = {"name": "Search YouTube", "control_type": "Edit", "x": 450, "y": 58,
+                   "editable": True, "is_password": False}
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor(focused_element=focused)
 
         # find_ui_elements returns ranked visible elements
