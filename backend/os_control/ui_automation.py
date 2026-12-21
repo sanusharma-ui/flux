@@ -561,8 +561,18 @@ def score_element_match(
     return round(best_text + type_bonus, 3)
 
 
+def _normalize_element_state(elem: Dict[str, Any]) -> str:
+    raw = str(elem.get("state") or elem.get("toggle_state") or "").strip().lower()
+    if raw in {"on", "off", "indeterminate", "selected", "unselected"}:
+        return raw
+    if "selected" in elem and isinstance(elem["selected"], bool):
+        return "selected" if elem["selected"] else "unselected"
+    return ""
+
+
 def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
-    return {
+    state = _normalize_element_state(elem)
+    out = {
         "name": str(elem.get("name", "")),
         "control_type": str(elem.get("control_type", "")),
         "x": int(elem.get("x", 0)),
@@ -571,6 +581,9 @@ def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
         "height": int(elem.get("height", 0)),
         **{k: elem[k] for k in ("dialog", "enabled", "automation_id") if k in elem},
     }
+    if state:
+        out["state"] = state
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -634,6 +647,8 @@ def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.
                 UIA_AutomationIdPropertyId,
                 UIA_HelpTextPropertyId,
                 UIA_IsPasswordPropertyId,
+                30079,  # UIA_SelectionItemIsSelectedPropertyId
+                30086,  # UIA_ToggleToggleStatePropertyId
                 30174,  # UIA_IsDialogPropertyId
             ):
                 add_prop(p_cache, prop_id)
@@ -694,6 +709,41 @@ def _writable_value(elem_ptr: ctypes.c_void_p) -> bool:
         return bool(hr >= 0 and pattern.value and not _read_bool_prop(pattern, 5, True))
     finally:
         _com_release(pattern)
+
+
+def _extract_setting_state(elem_ptr: ctypes.c_void_p, ct_name: str, cached: bool) -> str:
+    """Read non-sensitive toggle/selection state via cached/current UIA VARIANT properties."""
+    if ct_name not in {"CheckBox", "RadioButton", "Button", "SplitButton", "ComboBox", "ListItem", "TabItem", "MenuItem"}:
+        return ""
+    slot = 12 if cached else 10
+    value = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(elem_ptr)[slot])(elem_ptr, 30086, ctypes.byref(value))
+        vt = value[0] & 0xFFFF
+        if hr >= 0 and vt == 3:
+            t_val = ctypes.c_int32(value[1] & 0xFFFFFFFF).value
+            if t_val in (0, 1, 2):
+                return ("off", "on", "indeterminate")[t_val]
+    except Exception:
+        pass
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value))
+
+    value2 = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(elem_ptr)[slot])(elem_ptr, 30079, ctypes.byref(value2))
+        vt = value2[0] & 0xFFFF
+        if hr >= 0 and vt == 11:
+            is_sel = bool(value2[1] & 0xFFFF)
+            if is_sel:
+                return "selected"
+            if ct_name == "RadioButton":
+                return "unselected"
+    except Exception:
+        pass
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value2))
+    return ""
 
 
 def _extract_extra_fields(elem_ptr: ctypes.c_void_p, cached: bool) -> Tuple[str, bool]:
@@ -786,13 +836,17 @@ class UIAutomationInspector:
                             break
                         if ct_name == "Window":
                             break
-                        chain.append({
+                        chain_item: Dict[str, Any] = {
                             "name": name,
                             "help": help_text,
                             "automation_id": auto_id,
                             "enabled": _en and not _off,
                             "control_type": ct_name,
-                        })
+                        }
+                        st = _extract_setting_state(p_elem, ct_name, cached=False)
+                        if st:
+                            chain_item["state"] = st
+                        chain.append(chain_item)
                         if get_parent is None:
                             break
                         parent = ctypes.c_void_p()
@@ -1023,7 +1077,8 @@ class UIAutomationInspector:
                                                     break
                                             if not dup:
                                                 seen_keys.append((lbl_l, ct_name, nx, ny))
-                                                results.append({
+                                                st = "" if is_password else _extract_setting_state(elem_ptr, ct_name, cached=use_cache)
+                                                entry_dict: Dict[str, Any] = {
                                                     "name": label,
                                                     "control_type": ct_name,
                                                     "x": nx,
@@ -1035,7 +1090,10 @@ class UIAutomationInspector:
                                                     "enabled": enabled,
                                                     "automation_id": auto_id,
                                                     "dialog": dialog,
-                                                })
+                                                }
+                                                if st:
+                                                    entry_dict["state"] = st
+                                                results.append(entry_dict)
 
                             pending = len(queue) + len(content_queue)
                             if depth >= self.max_depth or visited + pending >= self.max_nodes:

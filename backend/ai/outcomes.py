@@ -1,8 +1,22 @@
 """Shared evidence for desktop actions. No screen text or tool arguments in traces."""
 
 from dataclasses import dataclass
+import re
 
 from backend.telemetry import trace
+
+
+_DARK_MODE_GOAL_RE = re.compile(
+    r"\b(?:dark\s+mode|dark\s+theme)\b.*\b(?:on|enable|activate|chalu|laga|karo|kar\s+do|set|switch)\b"
+    r"|\b(?:turn\s+on|enable|activate|switch\s+to|set)\b.*\b(?:dark\s+mode|dark\s+theme)\b",
+    re.IGNORECASE,
+)
+_LIGHT_MODE_GOAL_RE = re.compile(
+    r"\b(?:light\s+mode|light\s+theme)\b.*\b(?:on|enable|activate|chalu|laga|karo|kar\s+do|set|switch)\b"
+    r"|\b(?:turn\s+on|enable|activate|switch\s+to|set)\b.*\b(?:light\s+mode|light\s+theme)\b"
+    r"|\b(?:dark\s+mode)\b.*\b(?:off|disable|band)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -17,9 +31,17 @@ class ActionOutcome:
         delivered = result.get("ok") is True
         effect, reason = "unknown", "no_readback"
         if not delivered:
-            reason = "retry_blocked" if result.get("retry_blocked") else "tool_failed"
+            if result.get("retry_blocked"):
+                reason = "retry_blocked"
+            elif tool == "setting_control" and result.get("reason"):
+                reason = str(result["reason"])
+            else:
+                reason = "tool_failed"
         elif result.get("verification_error"):
             reason = "capture_failed"
+        elif tool == "setting_control" and result.get("verified") is True:
+            effect = "verified"
+            reason = "already_correct" if result.get("already_correct") else "setting_verified"
         elif tool == "browser_control" and result.get("confirmed"):
             effect, reason = "verified", "registration_confirmed"
         elif tool == "browser_control" and result.get("effect_verified"):
@@ -42,6 +64,17 @@ class ActionOutcome:
         if self.effect != "verified":
             return False
         request = " ".join(goal.casefold().split())
+        if self.tool == "setting_control":
+            if result.get("verified") is not True or result.get("setting") != "apps_theme":
+                return False
+            if result.get("scope") != "windows_apps":
+                return False
+            val = str(result.get("value") or "").lower()
+            if val == "dark" and _DARK_MODE_GOAL_RE.search(request) and not _LIGHT_MODE_GOAL_RE.search(request):
+                return True
+            if val == "light" and _LIGHT_MODE_GOAL_RE.search(request):
+                return True
+            return False
         if self.tool == "focus_window":
             title = str(result.get("active_window") or "")
             return bool(title and active.get("hwnd") == result.get("focused_hwnd")

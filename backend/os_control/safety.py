@@ -1,13 +1,18 @@
 """Hard safety layer: instant kill-switch, mouse-takeover guard, and action validation."""
 
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import math
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Callable, Iterator, Optional, Tuple
 
 from backend.telemetry import trace
+
+
+_bound_task: ContextVar[Optional[Tuple[int, str, Optional[float]]]] = ContextVar("flux_bound_task", default=None)
 
 
 class AbortRequested(RuntimeError):
@@ -51,20 +56,75 @@ class SafetyGuard:
         self._cursor_provider = cursor_provider
         self._last_agent_cursor: Optional[Tuple[int, int]] = None
         self._abort_reason: str = ""
+        self._generation: int = 0
+        self._owner: Optional[str] = None
         self._lock = threading.Lock()
         self.history: deque[ActionRecord] = deque(maxlen=100)
 
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    @property
+    def current_owner(self) -> Optional[str]:
+        with self._lock:
+            return self._owner
+
+    def has_conflicting_owner(self, owner: str) -> bool:
+        with self._lock:
+            return self._owner is not None and self._owner != owner
+
+    def acquire_lease(self, owner: str) -> int:
+        """Grant revocable single-owner desktop input lease and advance task generation."""
+        clean_owner = str(owner or "desktop").strip() or "desktop"
+        with self._lock:
+            if self._owner is not None and self._owner != clean_owner:
+                raise SafetyViolation(f"Desktop input is currently owned by {self._owner!r}.")
+            self._generation += 1
+            self._owner = clean_owner
+            self.abort_event.clear()
+            self._abort_reason = ""
+            self._last_agent_cursor = None
+            return self._generation
+
+    def release_lease(self, owner: str, generation: Optional[int] = None) -> None:
+        clean_owner = str(owner or "desktop").strip() or "desktop"
+        with self._lock:
+            if self._owner == clean_owner and (generation is None or self._generation == generation):
+                self._owner = None
+
+    @staticmethod
+    def bound_task_info() -> Optional[Tuple[int, str, Optional[float]]]:
+        return _bound_task.get()
+
+    @contextmanager
+    def bind_task(
+        self,
+        generation: int,
+        *,
+        owner: str = "",
+        deadline: Optional[float] = None,
+    ) -> Iterator[int]:
+        token = _bound_task.set((int(generation), str(owner or ""), deadline))
+        try:
+            yield int(generation)
+        finally:
+            _bound_task.reset(token)
+
     def reset(self) -> None:
-        """Start a fresh task execution window."""
+        """Clear abort flag for new task generations without reviving invalidated generations."""
         with self._lock:
             self.abort_event.clear()
             self._abort_reason = ""
             self._last_agent_cursor = None
 
     def abort(self, reason: str = "Stopped by user.") -> None:
-        """Immediately signal all running OS actions to stop."""
+        """Immediately signal all running OS actions to stop and invalidate the active task generation."""
         with self._lock:
             self._abort_reason = reason
+            self._generation += 1
+            self._owner = None
             self.abort_event.set()
 
     @property
@@ -77,9 +137,22 @@ class SafetyGuard:
             return self._abort_reason or "Stopped by user."
 
     def check(self) -> None:
-        """Raise AbortRequested if aborted or if the user physically yanked the mouse away."""
+        """Raise AbortRequested if aborted, generation invalidated, lease revoked, or mouse taken over."""
         if self.abort_event.is_set():
             raise AbortRequested(self.abort_reason)
+        bound = _bound_task.get()
+        if bound is not None:
+            b_gen, b_owner, b_deadline = bound
+            with self._lock:
+                cur_gen = self._generation
+                cur_owner = self._owner
+                reason = self._abort_reason
+            if b_gen != cur_gen:
+                raise AbortRequested(reason or "Task generation invalidated after Stop.")
+            if b_owner and cur_owner is not None and cur_owner != b_owner:
+                raise AbortRequested("Desktop input lease revoked.")
+            if b_deadline is not None and time.monotonic() > b_deadline:
+                raise AbortRequested("Task time budget exceeded.")
         if self.mouse_takeover_enabled and self._cursor_provider and self._last_agent_cursor is not None:
             try:
                 cur_x, cur_y = self._cursor_provider()

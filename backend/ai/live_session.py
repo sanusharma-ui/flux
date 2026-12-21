@@ -12,6 +12,7 @@ import numpy as np
 from backend import config
 from backend.ai.outcomes import ActionOutcome
 from backend.os_control.browser_actions import BROWSER_RULE
+from backend.os_control.settings import SETTING_RULE
 from backend.personality import LIVE_STYLE
 from backend.os_control import (
     AbortRequested,
@@ -30,6 +31,7 @@ _COORDINATE_CLICKS = {"click", "double_click", "right_click"}
 _CLICK_TOOLS = _COORDINATE_CLICKS | {"click_element", "click_id", "type_into_id", "scroll_until_visible"}
 _VISUAL_MUTATION_TOOLS = {
     "browser_control",
+    "setting_control",
     "click_id",
     "type_into_id",
     "scroll_until_visible",
@@ -49,7 +51,7 @@ _VISUAL_MUTATION_TOOLS = {
 }
 
 
-LIVE_SYSTEM_PROMPT_TEMPLATE = LIVE_STYLE + BROWSER_RULE + """
+LIVE_SYSTEM_PROMPT_TEMPLATE = LIVE_STYLE + BROWSER_RULE + SETTING_RULE + """
 Use list_windows to distinguish minimized, restored and maximized windows. Focus minimized apps. If the visible target window is too small to expose controls, call maximize_window with its exact title and inspect the new layout before clicking. Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window, then inspect a fresh frame. Scroll requires the exact target_window title and coordinates inside its intended content pane, not the toolbar or navigation sidebar. On a pointer_target rejection (especially if the FLUX HUD covers those coordinates), NEVER repeat the same coordinates — immediately pick an unobstructed spot outside the reported HUD box or use a keyboard shortcut (e.g. `press_key("space")` / `press_key("k")` to pause/play video, `press_key("m")` to mute, `press_key("escape")` to close a video/modal).
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 

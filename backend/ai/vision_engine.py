@@ -10,6 +10,7 @@ import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backend.os_control.observation import observe, ObservationError
+from backend.control import TaskState
 
 from backend.knowledge import EpisodicMemory, format_playbook_hints
 from backend.personality import FLUX_PERSONALITY
@@ -27,6 +28,7 @@ from backend.os_control import (
 from backend.telemetry import trace, trace_attempt
 from backend.ai.outcomes import ActionOutcome
 from backend.os_control.browser_actions import BROWSER_RULE
+from backend.os_control.settings import SETTING_RULE
 
 
 ASK_USER_TOOL: Dict[str, Any] = {
@@ -69,7 +71,7 @@ ZOOM_REGION_TOOL: Dict[str, Any] = {
 
 VISION_TOOLS: List[Dict[str, Any]] = list(GROUNDED_TOOL_DECLARATIONS) + [ZOOM_REGION_TOOL, ASK_USER_TOOL]
 
-VISION_SYSTEM_PROMPT_TEMPLATE = FLUX_PERSONALITY + BROWSER_RULE + """
+VISION_SYSTEM_PROMPT_TEMPLATE = FLUX_PERSONALITY + BROWSER_RULE + SETTING_RULE + """
 You see live screenshots of the user's primary Windows desktop — annotated with numbered Set-of-Mark badges `[1]`, `[2]`, `[3]`... AND a `100..900` coordinate grid — and control the PC via function calls.
 
 CORE RULES:
@@ -103,6 +105,7 @@ CORE RULES:
 
 _MUTATING_VERIFY_TOOLS = frozenset({
     "browser_control",
+    "setting_control",
     "click",
     "double_click",
     "right_click",
@@ -301,9 +304,11 @@ class VisionControlEngine:
         *,
         prior_context: str = "",
         max_steps: Optional[int] = None,
+        task_state: Optional[TaskState] = None,
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
-        action_history: List[str] = []
+        state = task_state or TaskState.start(user_goal, max_steps=limit)
+        action_history: List[str] = list(state.completed_steps[-6:])
         browser_info = None
         self.os_executor.reset_input_binding()
         attempts: List[Tuple[ActionOutcome, Dict[str, Any]]] = []
@@ -321,6 +326,15 @@ class VisionControlEngine:
 
         for step in range(1, limit + 1):
             self.safety.check()
+            if state.budget_exhausted():
+                state.transition("unknown")
+                return VisionOutcome(
+                    reply="Stopped after reaching the task budget limit. Check the current screen before continuing.",
+                    steps_taken=step - 1,
+                    history_summary="\n".join(action_history[-6:]),
+                    status="unknown",
+                )
+            state.transition("observe")
 
             # 1. Observe window context, build Set-of-Mark grounding map, and capture annotated frame
             active_info = self.os_executor.controller.get_active_window() or {}
@@ -333,9 +347,16 @@ class VisionControlEngine:
             ]
 
             try:
-                frame, snapshot = observe(self.os_executor, self.screen, self.grounder,
-                                          active=active_info, goal=user_goal, force_ocr=consecutive_noops == 1)
+                frame, snapshot = observe(
+                    self.os_executor,
+                    self.screen,
+                    self.grounder,
+                    active=active_info,
+                    goal=user_goal,
+                    force_ocr=(consecutive_noops == 1 or state.force_alternate_observation),
+                )
             except ObservationError as exc:
+                state.transition("blocked")
                 return VisionOutcome(reply=str(exc), steps_taken=step - 1, status="blocked")
             self.screen.publish_reference(frame)
             self.os_executor.set_grounding(snapshot)
@@ -405,6 +426,8 @@ class VisionControlEngine:
                 )
             if prior_context:
                 lines.append(f"Previous conversation context:\n{prior_context}")
+            if state.completed_steps or state.needs_reconciliation or state.last_recovery_cause or not state.replanning_enabled:
+                lines.append(state.recovery_prompt_hint())
             if action_history:
                 recent = "\n".join(f"- {item}" for item in action_history[-8:])
                 lines.append(f"Actions already taken in this run:\n{recent}")
@@ -428,6 +451,7 @@ class VisionControlEngine:
             prompt_text = "\n".join(lines)
 
             # 4. Think via Vision LLM
+            state.transition("plan")
             t0 = time.perf_counter()
             try:
                 response = self._call_model(frame.jpeg_bytes, prompt_text, extra_images)
@@ -478,8 +502,16 @@ class VisionControlEngine:
                 elif browser_info and browser_info[1]["state"] in {"needs_user", "existing_account", "sign_in"}:
                     status = "needs_user"
                     final_reply = "Please handle the account choice or verification in the browser."
+                elif attempts and attempts[-1][1].get("status") == "needs_user":
+                    status = "needs_user"
+                    final_reply = str(attempts[-1][1].get("error") or "User input or permission is required to proceed.")
                 elif verified:
-                    final_reply = "Window focus confirmed." if action.tool == "focus_window" else "Scroll movement confirmed."
+                    if action.tool == "focus_window":
+                        final_reply = "Window focus confirmed."
+                    elif action.tool == "setting_control":
+                        final_reply = str(result.get("detail") or "Setting updated and verified.")
+                    else:
+                        final_reply = "Scroll movement confirmed."
                     if self.memory is not None:
                         self.memory.record_success(user_goal, app_context=active_win,
                                                    steps=[action.reason])
@@ -505,13 +537,18 @@ class VisionControlEngine:
                         "tools": [], "goal_status": status,
                     },
                 )
+                state.transition(status)
                 return VisionOutcome(
                     reply=final_reply, status=status,
                     steps_taken=step - 1,
                     history_summary="\n".join(action_history[-6:]),
                 )
 
-            chosen_tools = [tool_name for tool_name, _ in calls[: self.MAX_CALLS_PER_STEP]]
+            max_calls = 1 if not state.replanning_enabled else self.MAX_CALLS_PER_STEP
+            chosen_tools = [tool_name for tool_name, _ in calls[:max_calls]]
+            obs_sig = (active_win, snapshot.hwnd, len(snapshot), snapshot.current_url, snapshot.dialog_visible)
+            state.consume_step()
+            state.transition("execute")
             trace(
                 "AI",
                 "vision_step",
@@ -523,16 +560,45 @@ class VisionControlEngine:
                     "step": step,
                     "latency_ms": latency_ms,
                     "tools": chosen_tools,
+                    "task_id": state.task_id,
                 },
             )
 
             # 6. Act via validated OSExecutor / built-in engine tools
-            for tool_name, args in calls[: self.MAX_CALLS_PER_STEP]:
+            for tool_name, args in calls[:max_calls]:
                 self.safety.check()
+
+                if not state.allows_call_during_reconciliation(tool_name, args):
+                    msg = (
+                        f"Blocked {tool_name} while pending submission awaits read-only reconciliation. "
+                        "Inspect status first (e.g. browser_control inspect or find_ui_elements)."
+                    )
+                    action_history.append(f"Step {step}: {tool_name} FAILED ({msg})")
+                    self._emit_step(msg)
+                    trace("OS", "reconciliation_guard", msg, level="warn",
+                          meta={"tool": tool_name, "task_id": state.task_id})
+                    break
+
+                target_sig = state.target_signature(tool_name, args)
+                if state.is_strategy_blocked(tool_name, target_sig, obs_sig):
+                    msg = (
+                        f"Blocked repeated failing strategy {tool_name}({target_sig}) on unchanged screen evidence. "
+                        "Choose a different method or stop."
+                    )
+                    action_history.append(f"Step {step}: {tool_name} FAILED ({msg})")
+                    self._emit_step(msg)
+                    state.transition("unknown")
+                    return VisionOutcome(
+                        reply="Task completion unconfirmed. Stopped after repeated identical failures on unchanged screen state.",
+                        steps_taken=step,
+                        history_summary="\n".join(action_history[-6:]),
+                        status="unknown",
+                    )
 
                 if tool_name == "ask_user":
                     question = str(args.get("question", "")).strip() or "Could you confirm how you want me to proceed?"
                     action_history.append(f"Step {step}: asked user -> {question}")
+                    state.transition("needs_user")
                     return VisionOutcome(
                         reply=question,
                         needs_followup=True, status="needs_user",
@@ -564,13 +630,20 @@ class VisionControlEngine:
                         attempts.append((outcome, result))
                 browser_info = None
                 if tool_name == "browser_control":
+                    op_name = str(args.get("operation") or "")
+                    if op_name == "activate" and result.get("ok") and result.get("pending"):
+                        state.record_outstanding("browser_control", "activate", needs_reconciliation=True)
+                    elif op_name == "inspect" and result.get("ok") and not result.get("pending"):
+                        state.resolve_outstanding("browser_control")
                     if result.get("controls") is not None:
                         browser_info = (snapshot.browser_stamp, {k: result[k] for k in
                                         ("controls", "gaps", "truncated", "state", "pending", "confirmed")})
                 if result.get("ok"):
+                    state.transition("verify")
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
                         summary = f"Listed {len(result.get('windows', []))} windows"
+                    state.record_completed_step(tool_name, summary)
                     history_entry = f"Step {step}: {summary}"
                     if tool_name == "find_ui_elements":
                         preview = format_elements_preview(result.get("elements"))
@@ -597,6 +670,13 @@ class VisionControlEngine:
                         }
                 else:
                     err = result.get("error", "action failed")
+                    state.record_failure(
+                        tool=tool_name,
+                        target=target_sig,
+                        error=str(err),
+                        obs_sig=obs_sig,
+                        dialog_visible=snapshot.dialog_visible,
+                    )
                     history_entry = f"Step {step}: {tool_name} FAILED ({err})"
                     avail = format_elements_preview(result.get("available_elements"), limit=6)
                     if avail:
@@ -613,8 +693,10 @@ class VisionControlEngine:
                 if delay > 0:
                     self.safety.sleep_interruptible(delay)
 
+        state.transition("unknown")
         return VisionOutcome(
             reply="Stopped after reaching the step limit so I don't loop forever. Tell me if you want me to continue.",
             steps_taken=limit,
             history_summary="\n".join(action_history[-6:]),
+            status="unknown",
         )

@@ -1,13 +1,15 @@
 """FLUX Triple-Hybrid Agent: Groq fast chat + Gemini & NVIDIA NIM Vision auto-failover PC control."""
 
+import inspect
 import re
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from backend import config
+from backend.control import TaskState, sanitize_task_text
 from backend.personality import CHAT_SYSTEM_PROMPT
 from backend.ai import GeminiVisionAgent, HybridRouter, NvidiaChatService, NvidiaVisionAgent, VisionOutcome
-from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, WindowsController
+from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, SafetyViolation, ScreenCapture, WindowsController
 from backend.services.groq_service import GroqService, is_ai_error
 from backend.telemetry import trace
 
@@ -126,6 +128,7 @@ class FluxAgent:
             fallback_classifier=self._classify_text_fallback,
         )
         self._pending: Dict[str, Dict[str, object]] = {}
+        self.last_task_state: Optional[TaskState] = None
 
     def _ask_gemini_text(self, prompt: str, system_prompt: Optional[str] = None) -> str:
         if not self.vision.api_key:
@@ -279,18 +282,34 @@ class FluxAgent:
             return None
         return entry
 
-    def _run_vision_with_failover(self, goal: str, prior_context: str) -> VisionOutcome:
+    @staticmethod
+    def _invoke_vision_agent(agent: object, goal: str, prior_context: str, task_state: TaskState) -> VisionOutcome:
+        run_fn = getattr(agent, "run")
+        try:
+            sig = inspect.signature(run_fn)
+            supports_state = "task_state" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_state = True
+        if supports_state:
+            return run_fn(goal, prior_context=prior_context, task_state=task_state)
+        return run_fn(goal, prior_context=prior_context)
+
+    def _run_vision_with_failover(self, goal: str, prior_context: str, task_state: TaskState) -> VisionOutcome:
         providers = self._ordered_vision_providers()
         if not providers:
             trace("AI", "vision_error", "No Vision API key configured.", level="error")
+            task_state.transition("blocked")
             return VisionOutcome(
-                reply="No Vision API key configured. Open API Keys and enter a NVIDIA NIM or Gemini key."
+                reply="No Vision API key configured. Open API Keys and enter a NVIDIA NIM or Gemini key.",
+                status="blocked",
             )
 
         last_outcome: Optional[VisionOutcome] = None
         for idx, (label, agent) in enumerate(providers):
             self.safety.check()
-            outcome: VisionOutcome = agent.run(goal, prior_context=prior_context)
+            outcome: VisionOutcome = self._invoke_vision_agent(agent, goal, prior_context, task_state)
             last_outcome = outcome
             if not outcome.rate_limited:
                 return outcome
@@ -301,20 +320,50 @@ class FluxAgent:
                     "failover",
                     f"{label} busy/unavailable — switching to {next_label} ({outcome.reply[:160]})",
                     level="warn",
-                    meta={"from": label, "to": next_label},
+                    meta={
+                        "from": label,
+                        "to": next_label,
+                        "task_id": task_state.task_id,
+                        "carried_steps": len(task_state.completed_steps),
+                        "needs_reconciliation": task_state.needs_reconciliation,
+                    },
                 )
                 self._emit_step(f"{label} busy — switching to {next_label}...")
-        return last_outcome or VisionOutcome(reply="Vision providers are temporarily unavailable.")
+        if not task_state.is_terminal:
+            task_state.transition("unknown")
+        return last_outcome or VisionOutcome(reply="Vision providers are temporarily unavailable.", status="unknown")
 
     def handle(self, text: str, context: str = "desktop") -> str:
         request = text.strip()
         if not request:
             return "Please type or say what you need."
 
-        self.safety.reset()
+        bound = self.safety.bound_task_info()
+        acquired_gen: Optional[int] = None
+        if bound is None:
+            try:
+                acquired_gen = self.safety.acquire_lease(context)
+            except SafetyViolation as exc:
+                return str(exc)
+
+        try:
+            if acquired_gen is not None:
+                with self.safety.bind_task(acquired_gen, owner=context):
+                    return self._handle_leased(request, context=context, generation=acquired_gen)
+            return self._handle_leased(request, context=context, generation=bound[0])
+        finally:
+            if acquired_gen is not None:
+                self.safety.release_lease(context, acquired_gen)
+
+    def _handle_leased(self, request: str, *, context: str, generation: int) -> str:
         pending = self._get_pending(context)
 
         if pending and CANCEL_RE.fullmatch(request):
+            old_state = pending.get("task_state")
+            if isinstance(old_state, TaskState):
+                old_state.resolve_outstanding()
+                old_state.transition("cancelled")
+                self.last_task_state = old_state
             self._pending.pop(context, None)
             return "Cancelled."
 
@@ -340,6 +389,7 @@ class FluxAgent:
         if not has_vision and not has_groq:
             return "No AI API key configured. Click 'API Keys' to enter NVIDIA NIM, Gemini, or Groq keys."
 
+        task_state: Optional[TaskState] = None
         try:
             self.safety.check()
             mode = self.router.classify(
@@ -365,24 +415,38 @@ class FluxAgent:
             if pending:
                 self._pending.pop(context, None)
                 effective_goal = str(pending["goal"])
+                prev_state = pending.get("task_state")
+                if isinstance(prev_state, TaskState):
+                    task_state = prev_state
+                    task_state.generation = generation
+                    task_state.owner = context
+                    task_state.transition("observe")
                 prior_context = (
                     f"Original goal: {pending['goal']}\n"
                     f"Prior actions:\n{pending['history']}\n"
                     f"Assistant asked: {pending['question']}\n"
-                    f"User replied: {request}"
+                    f"User replied: {sanitize_task_text(request, 200)}"
                 )
 
-            outcome = self._run_vision_with_failover(effective_goal, prior_context)
+            if task_state is None:
+                task_state = TaskState.start(effective_goal, owner=context, generation=generation)
+            self.last_task_state = task_state
+
+            outcome = self._run_vision_with_failover(effective_goal, prior_context, task_state)
             if outcome.needs_followup:
                 self._pending[context] = {
                     "goal": effective_goal,
                     "question": outcome.reply,
                     "history": outcome.history_summary,
+                    "task_state": task_state,
                     "expires": time.monotonic() + self.FOLLOWUP_TTL_SECONDS,
                 }
             return outcome.reply
 
         except AbortRequested as exc:
+            if task_state is not None:
+                task_state.transition("cancelled")
+                self.last_task_state = task_state
             self._pending.pop(context, None)
             trace("ERROR", "abort", f"Agent stopped: {exc}", level="error")
             return str(exc)

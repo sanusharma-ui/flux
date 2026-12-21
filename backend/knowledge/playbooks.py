@@ -149,11 +149,15 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
     AppPlaybook(
         id="windows_settings",
         title="Windows Settings",
-        triggers=("settings", "dark mode", "display settings", "bluetooth", "wi-fi", "wifi", "sound settings", "ms-settings"),
+        triggers=("settings", "dark mode", "light mode", "display settings", "bluetooth", "wi-fi", "wifi", "sound settings", "ms-settings"),
         launch="Call open_app('Settings') (or focus existing 'Settings' window).",
         landmarks=(
             "Left sidebar: 'Find a setting' search box + categories (System, Bluetooth & devices, Network & internet, Personalization, Apps, Accounts, Windows Update).",
-            "For Dark Mode: Personalization -> Colors -> Choose your mode -> Dark.",
+            "For Dark Mode: confirm scope (Windows vs current app) first, read current mode, leave untouched if already matching, or use Personalization -> Colors -> Choose your mode -> Dark and verify read-back.",
+            "If a menu moved across Windows builds, search by intent in 'Find a setting' and check UIA state ('on'/'off'/'selected') before clicking.",
+        ),
+        blockers=(
+            "If a setting is disabled, managed by organization policy, or requires missing privileges, stop and hand off clearly to the user.",
         ),
     ),
     AppPlaybook(

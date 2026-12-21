@@ -189,6 +189,12 @@ APP_ALIASES: Dict[str, Tuple[str, ...]] = {
     "paint": ("mspaint.exe",),
     "task manager": ("taskmgr.exe",),
     "settings": ("ms-settings:",),
+    "windows settings": ("ms-settings:",),
+    "personalization": ("ms-settings:personalization",),
+    "color settings": ("ms-settings:colors",),
+    "display settings": ("ms-settings:display",),
+    "bluetooth settings": ("ms-settings:bluetooth",),
+    "sound settings": ("ms-settings:sound",),
     "whatsapp": ("whatsapp:",),
     "spotify": ("spotify:",),
     "terminal": ("wt.exe", "powershell.exe"),
@@ -1054,7 +1060,7 @@ class WindowsController:
         if key in APP_ALIASES:
             for target in APP_ALIASES[key]:
                 try:
-                    if target.endswith(":"):
+                    if target.endswith(":") or target.startswith("ms-settings:"):
                         os.startfile(target)
                         self._wait_for_launched_window(before_hwnds, before_fg, app_name=clean)
                         return clean

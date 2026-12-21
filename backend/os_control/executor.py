@@ -3,6 +3,7 @@
 from copy import copy
 import os
 from backend.os_control.browser_actions import BrowserActions, BROWSER_TOOL
+from backend.os_control.settings import SettingsController, SETTING_TOOL
 import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -272,6 +273,8 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
 # Set-of-Mark element map every step. (Gemini Live keeps the base TOOL_DECLARATIONS.)
 if os.getenv("FLUX_CDP_SESSION") and os.getenv("FLUX_CDP_ORIGIN"):
     TOOL_DECLARATIONS.append(BROWSER_TOOL)
+if os.getenv("FLUX_SETTINGS_ADAPTER") == "1":
+    TOOL_DECLARATIONS.append(SETTING_TOOL)
 
 GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
     {
@@ -366,6 +369,7 @@ class OSExecutor:
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
         self.browser = BrowserActions()
+        self.settings = SettingsController(sleep_fn=self.safety.sleep_interruptible)
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point
         self.on_highlight = on_highlight
@@ -1001,6 +1005,13 @@ class OSExecutor:
 
         try:
             self.safety.check()
+            if name == "setting_control":
+                active_title = str((self.controller.get_active_window() or {}).get("title", "") or "")
+                req = {"active_window": active_title, **params}
+                response = self.settings.execute(req)
+                msg = str(response.get("detail") or response.get("error") or "setting_control")
+                self.safety.log_action(name, msg, ok=bool(response.get("ok")))
+                return response
             if name == "browser_control":
                 self._check_context()
                 snapshot = self.grounding

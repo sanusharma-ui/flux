@@ -57,6 +57,7 @@ class GroundedElement:
     automation_id: str = ""
     dialog: str = ""
     enabled: bool = True
+    state: str = ""
 
     @property
     def area(self) -> int:
@@ -65,6 +66,8 @@ class GroundedElement:
     def describe(self) -> str:
         label = json.dumps(self.name[:70], ensure_ascii=False)
         parts = [f"[{self.id}] {self.control_type} {label} @({self.x},{self.y}) {self.width}x{self.height}"]
+        if self.state:
+            parts.append(f"state={json.dumps(self.state[:24], ensure_ascii=False)}")
         if self.dialog:
             parts.append(f"dialog={json.dumps(self.dialog[:48], ensure_ascii=False)}")
         if self.help:
@@ -375,6 +378,7 @@ class ScreenGrounder:
                 automation_id=str(e.get("automation_id") or ""),
                 dialog=str(e.get("dialog") or ""),
                 enabled=bool(e.get("enabled", True)),
+                state=str(e.get("state") or ""),
             )
             for idx, e in enumerate(selected, start=1)
         )

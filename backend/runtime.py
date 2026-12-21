@@ -80,6 +80,7 @@ class Runtime(QObject):
         self.live_session = None
         self.live_active = False
         self.live_muted = False
+        self._live_generation = None
         self._live_lock = threading.Lock()
         self._ready_emitted = False
         self.reload()
@@ -273,10 +274,26 @@ class Runtime(QObject):
             remote.finish(error or result)
 
     def command(self, text, remote=None):
+        context = f"telegram:{remote.user_id}" if remote else "desktop"
+        if self.safety.has_conflicting_owner(context):
+            msg = "FLUX is currently controlled by another active session. Please try again later."
+            if remote:
+                remote.finish(msg)
+            else:
+                self.message(msg, "system")
+            return
         self.busy = True
         self.state("thinking")
-        context = f"telegram:{remote.user_id}" if remote else "desktop"
-        self.job(lambda: self.agent.handle(text, context=context), lambda result, error: self.reply(result, error, remote))
+        gen = self.safety.acquire_lease(context)
+
+        def run_bound():
+            try:
+                with self.safety.bind_task(gen, owner=context):
+                    return self.agent.handle(text, context=context)
+            finally:
+                self.safety.release_lease(context, gen)
+
+        self.job(run_bound, lambda result, error: self.reply(result, error, remote))
 
     def heard(self, text, error):
         self.busy = False
@@ -330,6 +347,9 @@ class Runtime(QObject):
             self.live_muted = bool(muted) if self.live_active else False
             if not self.live_active:
                 self.live_session = None
+                if self._live_generation is not None:
+                    self.safety.release_lease("live", self._live_generation)
+                    self._live_generation = None
             cur_active = self.live_active
             cur_muted = self.live_muted
 
@@ -357,7 +377,13 @@ class Runtime(QObject):
             return
 
         self.wake_listener.pause()
-        self.safety.reset()
+        try:
+            live_gen = self.safety.acquire_lease("live")
+        except Exception:
+            self._emit_live_state(False, False)
+            self.message("FLUX desktop input is currently owned by another active task.")
+            return
+        self._live_generation = live_gen
         session = self._create_live_session()
         with self._live_lock:
             self.live_session = session
@@ -374,6 +400,8 @@ class Runtime(QObject):
             self.state("listening")
             self.message("Live Mode active (screen + voice).", "system")
         else:
+            self.safety.release_lease("live", live_gen)
+            self._live_generation = None
             with self._live_lock:
                 self.live_session = None
                 self.live_active = False
@@ -389,6 +417,11 @@ class Runtime(QObject):
             self.live_session = None
             self.live_active = False
             self.live_muted = False
+            live_gen = self._live_generation
+            self._live_generation = None
+
+        if live_gen is not None:
+            self.safety.release_lease("live", live_gen)
 
         if session is not None:
             try:
@@ -435,7 +468,8 @@ class Runtime(QObject):
         kind = request.get("type")
         if kind == "shutdown":
             self.closing = True
-            self.safety.abort("Shutting down FLUX.")
+            if not self.jobs:
+                self.safety.abort("Shutting down FLUX.")
             self.stop_live(emit_message=False)
             self.shutdown()
             return
@@ -592,7 +626,22 @@ class Runtime(QObject):
             self.shutdown()
 
     def remote(self, task):
-        if self.closing or self.busy or self.paused or task.cancelled.is_set() or not self.telegram or self.telegram.stopped.is_set():
+        remote_owner = f"telegram:{getattr(task, 'user_id', '')}"
+        if (
+            self.live_active
+            or (self.live_session and self.live_session.is_active)
+            or self.safety.current_owner == "live"
+        ):
+            task.finish("FLUX Live Mode currently owns desktop input. Stop Live Mode before running remote commands.")
+        elif (
+            self.closing
+            or self.busy
+            or self.paused
+            or self.safety.has_conflicting_owner(remote_owner)
+            or task.cancelled.is_set()
+            or not self.telegram
+            or self.telegram.stopped.is_set()
+        ):
             task.finish("FLUX is paused, busy, or disconnected. Please try again later.")
         elif task.kind == "screenshot":
             try:
