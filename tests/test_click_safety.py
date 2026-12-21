@@ -71,6 +71,26 @@ class ClickSafetyTests(TestCase):
         self.assertFalse(self.executor.execute("click_element", {"query": "Save"})["ok"])
         self.ctrl.move.assert_not_called()
 
+    def test_partial_uia_match_allows_exact_ocr_probe_only_with_matching_button(self):
+        self.inspector._element_provider = lambda _: [
+            dict(name="Continue with Google", control_type="Button", x=500, y=300, width=120, height=40)
+        ]
+        self.executor._screen = Mock()
+        self.executor._ocr_grounder = Mock()
+        label = dict(name="Continue", x=500, y=500)
+        self.executor._ocr_grounder.scan_image.return_value = [label]
+        args = {"query": "Continue"}
+        self.assertFalse(self.executor.execute("click_element", args)["ok"])
+        self.ctrl.move.assert_not_called()
+        self.hit = [dict(label, control_type="Button")]
+        self.executor._ocr_grounder.scan_image.return_value = [label, dict(label, y=510)]
+        self.assertFalse(self.executor.execute("click_element", args)["ok"])
+        self.assertFalse(self.flags)
+        self.executor._ocr_grounder.scan_image.return_value = [label]
+        result = self.executor.execute("click_element", args)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
     def test_window_switch_during_glide(self):
         def switch(*_):
             self.ctrl.get_active_window.return_value = {"hwnd": 8}
@@ -144,6 +164,17 @@ class ClickSafetyTests(TestCase):
             dict(self.hit[0], name=title + " 1 minute, 15 seconds", y=200)]
         self.assertFalse(self.executor.execute("click_element", {"query": title})["ok"])
         self.assertFalse(self.flags)
+
+    def test_loading_button_must_match_frame_before_move_and_after_hover(self):
+        container = [{"control_type": "Group"}]
+        self.inspector.elements_at_point = Mock(side_effect=[container, self.hit, self.hit])
+        self.assertTrue(self.executor.execute("click", {"x": 500, "y": 500})["ok"])
+        self.bind("Save")
+        self.inspector.elements_at_point = Mock(side_effect=[
+            container, [{"control_type": "Button", "name": "Delete"}]
+        ])
+        self.assertFalse(self.executor.execute("click", {"x": 500, "y": 500})["ok"])
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
 
     def test_hover_repaint_must_restore_original_identity(self):
         identity = list(self.hit)

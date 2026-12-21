@@ -229,6 +229,23 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.ctrl.click.side_effect = None
         self.assertTrue((await self.call("click", x=700, y=300))["ok"])
 
+    async def test_delivered_click_surfaces_next_controls_and_blocks_blind_resubmit(self):
+        def transition(*args, **kwargs):
+            self.elements.append(dict(name="Verify email", control_type="Button",
+                                      x=500, y=879, width=120, height=30))
+            return (960, 948)
+
+        self.ctrl.click.side_effect = transition
+        result = await self.call("click", x=500, y=879)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("Verify email", result["visible_controls"].splitlines()[0])
+        self.assertEqual(len(result["new_control_ids"]), 1)
+        repeated = await self.call("click", x=501, y=879)
+        self.assertTrue(repeated["retry_blocked"])
+        self.assertEqual(self.ctrl.click.call_count, 1)
+        self.ctrl.click.side_effect = None
+        self.assertTrue((await self.call("click_id", id=result["new_control_ids"][0]))["ok"])
+
     async def test_failed_click_stops_dependent_input_in_batch(self):
         calls = [SimpleNamespace(name="click_id", args={"id": 999}, id="1"),
                  SimpleNamespace(name="type_text", args={"text": "test"}, id="2")]

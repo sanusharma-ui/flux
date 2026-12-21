@@ -54,6 +54,7 @@ CORE RULES:
 1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1-2 short natural sentences unless explaining something detailed) and ignore faint background noise or unclear murmurs.
 2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
+   - MULTI-STEP TASKS: Work toward the requested end state one transition at a time. After each click inspect the fresh frame and visible_controls, starting with new_control_ids. Check the active dialog, required fields and validation errors before choosing the next action. A delivered click or a changed screen does not prove success. If loading, wait and inspect again. Never resubmit blindly. For account creation distinguish registration from signing in with an existing account, use only user-authorized details, and report completion only with visible confirmation. Pause for missing details or user-only verification.
    - NUMBERED CONTROLS: If find_ui_elements returns a matching click_id, use click_id(id) directly. Use click_id(id) on the latest numbered badge matching the intended control. Never click the badge coordinates themselves. Use type_into_id only for a verified input. Old ids expire. After a rejection inspect the new frame, switch to a matching id or find_ui_elements, and never retry nearby guessed coordinates. Stop and ask if the target stays ambiguous.
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
@@ -146,6 +147,7 @@ class GeminiLiveSession:
         self._ids = count(1)
         self._last_gray = None
         self._rejected_points = []
+        self._last_left_click = None
         self._failed_targets = {}
         self.on_transcript = on_transcript
         self.on_state = on_state
@@ -306,6 +308,7 @@ class GeminiLiveSession:
                 self._pending_texts.clear()
                 self._last_gray = None
                 self._rejected_points.clear()
+                self._last_left_click = None
                 self._failed_targets.clear()
                 self.os_executor.set_grounding(None)
                 self._input_transcript_buf.clear()
@@ -681,6 +684,13 @@ class GeminiLiveSession:
             return (hwnd, name, count, str(args.get("query", "")).strip().casefold())
         return None
 
+    def _repeat_delivered(self, name, args, hwnd):
+        if not self._last_left_click or name != "click" or args.get("button", "left") != "left":
+            return False
+        stamp, window, x, y = self._last_left_click
+        return (window == hwnd and time.monotonic() - stamp < 6
+                and max(abs(x - float(args["x"])), abs(y - float(args["y"]))) <= 10)
+
     def _repeat_rejected(self, name, args):
         if name not in _COORDINATE_CLICKS:
             return False
@@ -1051,11 +1061,16 @@ class GeminiLiveSession:
                     meta=call_meta,
                 )
                 is_visual_mutation = name in _VISUAL_MUTATION_TOOLS
+                prior_map = self.os_executor.grounding
+                prior_hwnd = getattr(prior_map, "hwnd", None)
                 if is_visual_mutation:
                     self._visual_action_in_progress = True
                 try:
                     try:
-                        if self._repeat_rejected(name, args):
+                        if self._repeat_delivered(name, args, prior_hwnd):
+                            result = {"ok": False, "action": name, "retry_blocked": True,
+                                      "error": "Click already delivered here. Check the outcome and use a fresh id or label."}
+                        elif self._repeat_rejected(name, args):
                             result = {"ok": False, "action": name, "retry_blocked": True,
                                       "error": "Same rejected area. Use a numbered control or inspect by label."}
                         else:
@@ -1072,6 +1087,10 @@ class GeminiLiveSession:
                     call_meta["duration_ms"] = elapsed
                     if isinstance(result, dict):
                         result = dict(result)
+                        if is_visual_mutation and result.get("ok"):
+                            self._last_left_click = None
+                            if name == "click" and args.get("button", "left") == "left":
+                                self._last_left_click = (time.monotonic(), prior_hwnd, float(args["x"]), float(args["y"]))
                         if name == "find_ui_elements":
                             self._attach_badges(result.get("elements", []))
                         if result.get("retry_blocked"):
@@ -1145,7 +1164,13 @@ class GeminiLiveSession:
                             diff_score = round(float(frame.diff_score), 4)
                             if frame.jpeg_bytes and not self._is_stopped_or_aborted():
                                 await self._publish_frame(session, frame, snap)
-                                if not result.get("ok"):
+                                if name in _COORDINATE_CLICKS | {"click_id", "click_element"} and result.get("ok"):
+                                    old_ids = {el.id for el in prior_map.elements} if prior_map else set()
+                                    ordered = sorted(snap.elements, key=lambda el: el.id in old_ids)[:24]
+                                    result["new_control_ids"] = [el.id for el in ordered if el.id not in old_ids]
+                                    result["visible_controls"] = "\n".join(el.describe() for el in ordered)
+                                    result["next_step"] = "Check the expected outcome on the fresh screen before continuing."
+                                elif not result.get("ok"):
                                     result["visible_controls"] = snap.to_prompt_table(limit=48)
                                     self._attach_badges(result.get("available_elements", []))
                                 trace(

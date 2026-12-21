@@ -392,20 +392,10 @@ class OSExecutor:
         if not ocr_elements:
             return None
 
-        ranked = []
-        for el in ocr_elements:
-            sc = score_element_match(el, query, control_type="")
-            if sc >= 55.0:
-                ranked.append((sc, el))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        if not ranked:
+        exact = [el for el in ocr_elements if self._matches_query(query, el["name"])]
+        if len(exact) != 1:
             return None
-        best_score, best = ranked[0]
-        for sc, cand in ranked[1:]:
-            if best_score - sc >= 8.0:
-                break
-            if abs(int(cand["x"]) - int(best["x"])) > 15 or abs(int(cand["y"]) - int(best["y"])) > 15:
-                return None  # Ambiguous OCR matches
+        best = exact[0]
         return {
             "name": str(best["name"]),
             "control_type": "Text (OCR)",
@@ -478,9 +468,18 @@ class OSExecutor:
         # Bind raw clicks to a known control only when both the last sent
         # rectangle and a live hit agree. Never snap to a nearby guess.
         if target is None and self.grounding:
-            matches = [el for el in self.grounding.elements
-                       if abs(el.x - nx) < el.width / 2 and abs(el.y - ny) < el.height / 2
-                       and self._hit_matches(el, initial)]
+            under_point = [el for el in self.grounding.elements
+                           if abs(el.x - nx) < el.width / 2 and abs(el.y - ny) < el.height / 2]
+            if (self._control_identity(initial) is None and len(under_point) == 1
+                    and under_point[0].source == "uia" and self.grounding.hwnd == hwnd
+                    and self.grounding.age_s() <= _GROUNDING_MAX_AGE_S):
+                # A loading dialog can briefly expose only its container. Probe
+                # again before moving, so hover cannot supply the first identity.
+                self.safety.sleep_interruptible(0.09)
+                initial = self.ui_inspector.elements_at_point(nx, ny)
+                if not self._hit_matches(under_point[0], initial):
+                    raise SafetyViolation("Cannot confirm the displayed control. Inspect again.")
+            matches = [el for el in under_point if self._hit_matches(el, initial)]
             if len(matches) == 1:
                 target = matches[0]
 
@@ -1061,8 +1060,27 @@ class OSExecutor:
                         control_type = exact[0]["control_type"]
                         match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 matched_via_ocr = False
-                if match is None and not control_type and not self.ui_inspector.find_ui_elements(query=query, limit=1):
-                    ocr_match = self._resolve_via_ocr(query)
+                resolution = "uia"
+                if not control_type and (not match or not self._matches_query(query, match["name"])):
+                    # Partial matches like "Continue with ..." can hide an exact
+                    # button beyond the tree scan budget. Never break a tie via OCR.
+                    nearby = self.ui_inspector.find_ui_elements(query=query, limit=32)
+                    ambiguous = len(nearby) >= 32 or any(self._matches_query(query, e["name"]) for e in nearby)
+                    ocr_match = None if ambiguous else self._resolve_via_ocr(query)
+                    resolution = "ocr"
+                    if ocr_match and (nearby or match):
+                        # OCR supplies a probe point only. Require an actionable
+                        # exact hit there and verify that role again after hover.
+                        chain = self.ui_inspector.elements_at_point(ocr_match["x"], ocr_match["y"])
+                        identity = self._control_identity(chain)
+                        if (not identity or identity[0] not in {"Button", "Hyperlink", "MenuItem", "TabItem"}
+                                or not self._matches_query(query, identity[1])):
+                            ocr_match = None
+                        else:
+                            resolution = "ocr+uia"
+                            ocr_match["control_type"] = identity[0]
+                            ocr_match["name"] = next(node["name"] for node in chain
+                                                     if node.get("control_type") == identity[0])
                     if ocr_match is not None:
                         match = ocr_match
                         matched_via_ocr = True
@@ -1126,6 +1144,7 @@ class OSExecutor:
                     meta={
                         "tool": name,
                         "element_name": match["name"],
+                        "resolution": resolution,
                         "control_type": match["control_type"],
                         "x": nx,
                         "y": ny,
