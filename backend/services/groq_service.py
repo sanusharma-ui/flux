@@ -4,6 +4,7 @@ from typing import Optional
 import requests
 
 from backend import config
+from backend.personality import CHAT_SYSTEM_PROMPT
 
 
 ERROR_PREFIXES = (
@@ -28,11 +29,7 @@ def is_ai_error(text: object) -> bool:
 
 
 class GroqService:
-    DEFAULT_SYSTEM = (
-        "You are FLUX, a concise, helpful Windows PC assistant. "
-        "Reply naturally in the same language the user uses (English, Hindi, Hinglish, etc.). "
-        "Keep answers clear and brief."
-    )
+    DEFAULT_SYSTEM = CHAT_SYSTEM_PROMPT
 
     def __init__(self, api_key: Optional[str] = None, model: Optional[str] = None, endpoint: Optional[str] = None):
         self.api_key = api_key if api_key is not None else config.GROQ_API_KEY

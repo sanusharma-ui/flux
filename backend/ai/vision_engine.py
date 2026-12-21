@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from PIL import Image
 
 from backend.knowledge import EpisodicMemory, format_playbook_hints
+from backend.personality import FLUX_PERSONALITY
 from backend.os_control import (
     AbortRequested,
     BrowserCdpBridge,
@@ -65,7 +66,7 @@ ZOOM_REGION_TOOL: Dict[str, Any] = {
 
 VISION_TOOLS: List[Dict[str, Any]] = list(GROUNDED_TOOL_DECLARATIONS) + [ZOOM_REGION_TOOL, ASK_USER_TOOL]
 
-VISION_SYSTEM_PROMPT_TEMPLATE = """You are FLUX, a high-accuracy autonomous Windows PC-control AI assistant (Skydive-style).
+VISION_SYSTEM_PROMPT_TEMPLATE = FLUX_PERSONALITY + """
 You see live screenshots of the user's primary Windows desktop — annotated with numbered Set-of-Mark badges `[1]`, `[2]`, `[3]`... AND a `100..900` coordinate grid — and control the PC via function calls.
 
 CORE RULES:

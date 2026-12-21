@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import requests
 
 from backend import config
+from backend.personality import CHAT_SYSTEM_PROMPT
 from backend.ai.vision_engine import (
     ASK_USER_TOOL,
     VISION_SYSTEM_PROMPT_TEMPLATE,
@@ -84,11 +85,7 @@ def list_nvidia_models(api_key: str, endpoint: Optional[str] = None, vision_only
 class NvidiaChatService:
     """Lightweight text-only client for NVIDIA NIM (fallback when Groq is unset/unavailable)."""
 
-    DEFAULT_SYSTEM = (
-        "You are FLUX, a concise, helpful Windows PC assistant. "
-        "Reply naturally in the same language the user uses (English, Hindi, Hinglish, etc.). "
-        "Keep answers clear and brief."
-    )
+    DEFAULT_SYSTEM = CHAT_SYSTEM_PROMPT
 
     def __init__(
         self,

@@ -5,6 +5,7 @@ import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 from backend import config
+from backend.personality import CHAT_SYSTEM_PROMPT
 from backend.ai import GeminiVisionAgent, HybridRouter, NvidiaChatService, NvidiaVisionAgent, VisionOutcome
 from backend.os_control import AbortRequested, OSExecutor, SafetyGuard, ScreenCapture, WindowsController
 from backend.services.groq_service import GroqService, is_ai_error
@@ -132,10 +133,7 @@ class FluxAgent:
         try:
             from google.genai import types
             client = self.vision._get_client()
-            sys_text = system_prompt or (
-                "You are FLUX, a concise, helpful Windows PC assistant. "
-                "Reply naturally in the same language the user uses (English, Hindi, Hinglish, etc.)."
-            )
+            sys_text = system_prompt or CHAT_SYSTEM_PROMPT
             resp = client.models.generate_content(
                 model=self.vision.model,
                 contents=prompt,
