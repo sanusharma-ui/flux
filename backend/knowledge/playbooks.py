@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 from typing import Iterable, List, Sequence, Tuple
+from urllib.parse import urlparse
 
 
 @dataclass(frozen=True)
@@ -226,16 +227,53 @@ _MUSIC_INTENT_TRIGGERS = ("song", "music", "gaana", "gana", "track", "playlist",
 _MUSIC_PLAYBOOK_IDS = frozenset({"youtube", "youtube_music", "spotify"})
 
 
+_APP_SCOPE_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("app:windows_settings", ("windows settings", "settings", "ms-settings")),
+    ("app:chrome", ("google chrome", "chrome")),
+    ("app:edge", ("microsoft edge", "msedge", "edge")),
+    ("app:firefox", ("mozilla firefox", "firefox")),
+    ("app:notepad", ("notepad",)),
+    ("app:vscode", ("visual studio code", "vs code", "vscode")),
+    ("app:explorer", ("file explorer", "explorer")),
+    ("app:spotify", ("spotify",)),
+    ("app:whatsapp", ("whatsapp",)),
+    ("app:calculator", ("calculator",)),
+    ("app:terminal", ("windows terminal", "powershell", "command prompt")),
+)
+
+
+def canonical_app_scope(active_window: str = "", current_url: str = "") -> str:
+    """Return a privacy-safe canonical origin or app identifier (never private titles or query strings)."""
+    url_raw = str(current_url or "").strip()
+    if url_raw:
+        try:
+            parsed = urlparse(url_raw)
+            if parsed.scheme in {"http", "https"} and parsed.hostname:
+                port = f":{parsed.port}" if parsed.port else ""
+                return f"origin:{parsed.scheme.lower()}://{parsed.hostname.lower()}{port}"
+        except ValueError:
+            pass
+
+    win_l = str(active_window or "").strip().lower()
+    if not win_l or win_l == "(none)":
+        return "app:desktop"
+    for scope_id, cues in _APP_SCOPE_RULES:
+        if any(_trigger_matches(win_l, cue) for cue in cues):
+            return scope_id
+    return "app:desktop"
+
+
 def match_playbooks(
     goal: str,
     *,
     active_window: str = "",
+    current_url: str = "",
     open_windows: Sequence[str] = (),
     max_playbooks: int = 2,
 ) -> List[AppPlaybook]:
-    """Return up to `max_playbooks` guides relevant to the user goal and active window."""
+    """Return up to `max_playbooks` guides relevant to the user goal, active window, and origin."""
     goal_l = str(goal or "").lower()
-    active_l = str(active_window or "").lower()
+    active_l = f"{active_window or ''} {current_url or ''}".strip().lower()
     open_l = " ".join(str(w or "") for w in open_windows).lower()
 
     scored: List[Tuple[int, int, AppPlaybook]] = []
@@ -272,6 +310,7 @@ def format_playbook_hints(
     goal: str,
     *,
     active_window: str = "",
+    current_url: str = "",
     open_windows: Sequence[str] = (),
     max_playbooks: int = 2,
 ) -> str:
@@ -279,6 +318,7 @@ def format_playbook_hints(
     matched = match_playbooks(
         goal,
         active_window=active_window,
+        current_url=current_url,
         open_windows=open_windows,
         max_playbooks=max_playbooks,
     )
