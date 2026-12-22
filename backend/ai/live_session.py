@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+from copy import copy
 from itertools import count
 import threading
 import time
@@ -16,13 +17,17 @@ from backend.os_control.settings import SETTING_RULE
 from backend.personality import LIVE_STYLE
 from backend.os_control import (
     AbortRequested,
+    GROUNDED_TOOL_DECLARATIONS,
     OSExecutor,
     SafetyGuard,
     ScreenCapture,
     TOOL_DECLARATIONS,
 )
 from backend.os_control.grounding import ScreenGrounder
-from backend.os_control.observation import observe
+from backend.os_control.ocr_grounder import WindowsOcrGrounder
+from backend.os_control.intent import check_click, click_label
+from backend.os_control.observation import ObservationError, observe
+from backend.os_control.ui_automation import TARGET_SCAN_SECONDS
 from backend.os_control.screen import region_diff
 from backend.telemetry import trace, trace_attempt
 
@@ -56,7 +61,7 @@ Use list_windows to distinguish minimized, restored and maximized windows. Focus
 You continuously see live frames of the user's primary Windows desktop and hear the user in real time.
 
 CORE RULES:
-1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1-2 short natural sentences unless explaining something detailed) and ignore faint background noise or unclear murmurs.
+1. LANGUAGE & NOISE HANDLING: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language. Keep the established language through short unclear interjections. If the target is unclear ask before acting. For named clicks, inspect the label before choosing a badge. A sender or item name can be one field in a longer row. Never substitute a nearby action.
 2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
    - MULTI-STEP TASKS: Work toward the requested end state one transition at a time. After each click inspect the fresh frame and visible_controls, starting with new_control_ids. Check the active dialog, required fields and validation errors before choosing the next action. A delivered click or a changed screen does not prove success. If loading, wait and inspect again. Never resubmit blindly. For account creation distinguish registration from signing in with an existing account, use only user-authorized details, and report completion only with visible confirmation. Pause for missing details or user-only verification.
@@ -76,6 +81,18 @@ CORE RULES:
    - NEVER click empty corners like (0, 0) or type replies into the FLUX HUD itself — your spoken voice and transcript already reach the user automatically."""
 
 LIVE_SYSTEM_INSTRUCTION = LIVE_SYSTEM_PROMPT_TEMPLATE
+
+
+def _level_live_audio(chunk):
+    """Raise quiet voice after echo rejection, preserving silence and headroom."""
+    pcm = np.frombuffer(chunk, dtype="<i2").astype(np.float32)
+    if not pcm.size:
+        return chunk
+    rms = float(np.sqrt(np.mean(pcm * pcm)))
+    if not 40 <= rms < 900:
+        return chunk
+    gain = min(4.0, 900 / rms, 30000 / float(np.abs(pcm).max()))
+    return (pcm * gain).astype("<i2").tobytes() if gain > 1 else chunk
 
 
 def _resample_pcm16(samples: np.ndarray, src_rate: int, dst_rate: int = 16000) -> bytes:
@@ -152,6 +169,10 @@ class GeminiLiveSession:
         self._grounder = ScreenGrounder(self.os_executor.ui_inspector, max_elements=48, timeout_s=0.35,
                                          browser_bridge=self.os_executor.browser.bridge)
         self._ids = count(1)
+        self._target_query = ""
+        self._requested_label = ""
+        self._user_turn = 0
+        self._target_until = 0.0
         self._last_gray = None
         self._rejected_points = []
         self._last_left_click = None
@@ -271,7 +292,7 @@ class GeminiLiveSession:
                 parameters_json_schema=item["parameters"],
                 behavior=types.Behavior.NON_BLOCKING,
             )
-            for item in TOOL_DECLARATIONS
+            for item in GROUNDED_TOOL_DECLARATIONS
         ]
         return [types.Tool(function_declarations=declarations)]
 
@@ -317,6 +338,8 @@ class GeminiLiveSession:
                 self._rejected_points.clear()
                 self._last_left_click = None
                 self._failed_targets.clear()
+                self._requested_label = self._target_query = ""
+                self._user_turn = 0
                 if self.video_enabled:
                     self.os_executor.invalidate_observation()
                 else:
@@ -540,12 +563,19 @@ class GeminiLiveSession:
                     meta={"chunks_out": self._audio_chunks_out, "bytes": len(chunk)},
                 )
 
+    def _begin_request(self, text):
+        self._user_turn += 1
+        self._requested_label = click_label(text)
+        self._target_query = self._requested_label
+        self._target_until = time.monotonic() + 15
+
     def _flush_input_transcript(self) -> None:
         if not self._input_transcript_buf:
             return
         text = "".join(self._input_transcript_buf).strip()
         self._input_transcript_buf.clear()
         if text:
+            self._begin_request(text)
             trace(
                 "LIVE",
                 "transcript_user",
@@ -582,6 +612,7 @@ class GeminiLiveSession:
 
     async def _send_text_async(self, session: Any, text: str) -> None:
         try:
+            self._begin_request(text)
             await self._send_realtime(session, text=text)
         except Exception as exc:
             if not self._stop_event.is_set():
@@ -638,14 +669,32 @@ class GeminiLiveSession:
             else:
                 await asyncio.sleep(step)
 
-    def _observe(self):
-        return observe(self.os_executor, self.screen, self._grounder, live_ids=self._ids)
+    def _observe(self, recover_text=False):
+        grounder = self._grounder
+        query = self._target_query if time.monotonic() < self._target_until else ""
+        if (query or recover_text) and grounder is not None:
+            grounder = copy(grounder)
+            grounder.timeout_s = max(grounder.timeout_s, TARGET_SCAN_SECONDS)
+            if recover_text and getattr(grounder.inspector, "_element_provider", None) is None:
+                grounder.ocr_grounder = WindowsOcrGrounder(timeout_s=2.0)
+        return observe(self.os_executor, self.screen, grounder, goal=query,
+                       force_ocr=recover_text, live_ids=self._ids)
 
-    async def _capture_screen_frame(self):
+    async def _settled_frame(self, recover_text=False):
+        # Navigation can change the foreground mid-scan. Retry observation only,
+        # never replay an action that might already have reached the desktop.
+        for attempt in range(3):
+            try:
+                return await self._capture_screen_frame(recover_text)
+            except ObservationError:
+                if attempt == 2 or not await self._sleep_interruptible_async(0.15):
+                    raise
+
+    async def _capture_screen_frame(self, recover_text=False):
         if self._capture_lock is None:
-            return await asyncio.to_thread(self._observe)
+            return await asyncio.to_thread(self._observe, recover_text)
         async with self._capture_lock:
-            return await asyncio.to_thread(self._observe)
+            return await asyncio.to_thread(self._observe, recover_text)
 
     async def _publish_frame(self, session, frame, snap):
         from google.genai import types
@@ -663,8 +712,10 @@ class GeminiLiveSession:
         if not snap or self.os_executor._grounding_dirty:
             return
         for item in elements:
-            matches = [el.id for el in snap.elements if el.name == item.get("name")
+            matches = [el.id for el in snap.elements if el.enabled and el.name == item.get("name")
                        and el.control_type == item.get("control_type")
+                       and (not item.get("automation_id") or item["automation_id"] == el.automation_id)
+                       and (not item.get("dialog") or item["dialog"] == el.dialog)
                        and el.x == item.get("x") and el.y == item.get("y")]
             if len(matches) == 1:
                 item["click_id"] = matches[0]
@@ -677,9 +728,16 @@ class GeminiLiveSession:
         if name in _COORDINATE_CLICKS:
             return (hwnd, name, button, count, str(args.get("x")), str(args.get("y")))
         if name in {"click_id", "type_into_id"}:
+            snap = self.os_executor.grounding
+            el = snap.get(args.get("id")) if snap else None
+            if el:
+                return (hwnd, name, button, count, el.control_type, el.name, el.automation_id,
+                        el.dialog, el.x // 10, el.y // 10)
             return (hwnd, name, button, count, str(args.get("id")))
         if name == "click_element":
             return (hwnd, name, count, str(args.get("query", "")).strip().casefold())
+        if name == "type_text":
+            return (hwnd, name, self.os_executor._input_binding)
         return None
 
     def _repeat_delivered(self, name, args, hwnd):
@@ -874,7 +932,7 @@ class GeminiLiveSession:
 
                 await self._send_realtime(
                     session,
-                    audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"),
+                    audio=types.Blob(data=_level_live_audio(chunk), mime_type="audio/pcm;rate=16000"),
                 )
                 was_streaming = True
                 self._audio_chunks_in += 1
@@ -993,11 +1051,11 @@ class GeminiLiveSession:
                     pass
 
     def _spawn_tool_calls(self, session: Any, calls: List[Any]) -> None:
-        task = asyncio.create_task(self._execute_tool_calls(session, calls))
+        task = asyncio.create_task(self._execute_tool_calls(session, calls, self._user_turn))
         self._tool_tasks.add(task)
         task.add_done_callback(self._tool_tasks.discard)
 
-    async def _execute_tool_calls(self, session: Any, calls: List[Any]) -> None:
+    async def _execute_tool_calls(self, session: Any, calls: List[Any], turn=None) -> None:
         from google.genai import types
 
         lock = self._tool_lock
@@ -1006,13 +1064,13 @@ class GeminiLiveSession:
 
         async with lock:
             try:
-                await self._execute_tool_calls_locked(session, calls)
+                await self._execute_tool_calls_locked(session, calls, turn)
             finally:
                 # Clear recorded cursor once FLUX finishes a tool turn so normal user mouse movement
                 # while Live Mode is idle does not trigger a false mouse_takeover on the next command.
                 self.safety.clear_agent_cursor()
 
-    async def _execute_tool_calls_locked(self, session: Any, calls: List[Any]) -> None:
+    async def _execute_tool_calls_locked(self, session: Any, calls: List[Any], turn=None) -> None:
         from google.genai import types
 
         mutation_failed = False
@@ -1066,13 +1124,34 @@ class GeminiLiveSession:
                     self._visual_action_in_progress = True
                 try:
                     try:
-                        if self._repeat_delivered(name, args, prior_hwnd):
+                        mismatch = check_click(self._requested_label, name, args, prior_map)
+                        if turn is not None and turn != self._user_turn:
+                            result = {"ok": False, "action": name, "retry_blocked": True,
+                                      "error": "New user input arrived. Re-evaluate the latest request."}
+                        elif mismatch:
+                            result = mismatch
+                        elif (retry_of and previous[2] >= 2 and previous[3] == self._user_turn
+                              and name in {"click_id", "click_element", "type_into_id", "type_text"}):
+                            result = {"ok": False, "action": name, "retry_blocked": True,
+                                      "error": "Same control failed twice. Inspect window focus or an overlay before retrying."}
+                        elif self._repeat_delivered(name, args, prior_hwnd):
                             result = {"ok": False, "action": name, "retry_blocked": True,
                                       "error": "Click already delivered here. Check the outcome and use a fresh id or label."}
                         elif self._repeat_rejected(name, args):
                             result = {"ok": False, "action": name, "retry_blocked": True,
                                       "error": "Same rejected area. Use a numbered control or inspect by label."}
                         else:
+                            if name == "click_element" and getattr(self.os_executor, "_observation_invalid", False):
+                                fresh_frame, fresh_snap = await self._settled_frame()
+                                if self._is_stopped_or_aborted():
+                                    return
+                                if not fresh_frame.jpeg_bytes:
+                                    raise ObservationError("No fresh screen available for the requested control.")
+                                await self._publish_frame(session, fresh_frame, fresh_snap)
+                                if self._is_stopped_or_aborted() or str(call_id) in self._cancelled_tool_ids:
+                                    continue
+                            if turn is not None and turn != self._user_turn:
+                                raise ObservationError("Request changed during refresh. Inspect again.")
                             result = await asyncio.to_thread(self.os_executor.execute, name, args)
                     except AbortRequested as exc:
                         self._emit_error(str(exc))
@@ -1090,8 +1169,31 @@ class GeminiLiveSession:
                             self._last_left_click = None
                             if name == "click" and args.get("button", "left") == "left":
                                 self._last_left_click = (time.monotonic(), prior_hwnd, float(args["x"]), float(args["y"]))
-                        if name == "find_ui_elements":
-                            self._attach_badges(result.get("elements", []))
+                        if name in {"find_ui_elements", "click_element", "scroll_until_visible"}:
+                            self._target_query = self._requested_label or str(args.get("query") or "").strip()[:256]
+                            self._target_until = time.monotonic() + 12
+                        if is_visual_mutation and result.get("ok"):
+                            self._target_query = ""
+                        if name == "find_ui_elements" and result.get("ok"):
+                            items = result.get("elements", [])
+                            if self.video_enabled and self._target_query:
+                                try:
+                                    frame, snap = await self._settled_frame(recover_text=not items)
+                                    if frame.jpeg_bytes and not self._is_stopped_or_aborted():
+                                        await self._publish_frame(session, frame, snap)
+                                        if snap.window_title == result.get("active_window"):
+                                            self._attach_badges(items)
+                                        else:
+                                            result.update(ok=False, elements=[], count=0, exact_count=0,
+                                                          error="Window changed during search. Inspect the new screen.",
+                                                          active_window=snap.window_title)
+                                        result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                        result["scan_truncated"] = snap.truncated or result.get("scan_truncated", False)
+                                except Exception as exc:
+                                    result["recovery"] = "Refresh the screen before acting on search results."
+                                    trace("LIVE", "search_refresh_failed", str(exc), level="warn")
+                            else:
+                                self._attach_badges(items)
                         if result.get("retry_blocked"):
                             call_meta["retry_blocked"] = True
                         elif target:
@@ -1100,7 +1202,8 @@ class GeminiLiveSession:
                             else:
                                 self._failed_targets = {k: v for k, v in self._failed_targets.items()
                                                         if started - v[0] <= 30}
-                                self._failed_targets[target] = (started, attempt_id)
+                                failures = previous[2] if retry_of and previous[3] == self._user_turn else 0
+                                self._failed_targets[target] = (started, attempt_id, failures + 1, self._user_turn)
                         if result.get("ok"):
                             summary = str(result.get("detail") or f"{name} succeeded")
                             if name == "list_windows":
@@ -1143,14 +1246,14 @@ class GeminiLiveSession:
                     if is_visual_mutation and not result.get("ok"):
                         mutation_failed = True
                     if name in _CLICK_TOOLS and not result.get("ok"):
-                        result["recovery"] = "Inspect the new frame. Use the exact control id or label, not adjacent coordinates."
+                        result.setdefault("recovery", "Inspect the new frame. Use the exact control id or label, not adjacent coordinates.")
                         if name in _COORDINATE_CLICKS and not result.get("retry_blocked") and all(
                                 isinstance(args.get(k), (int, float)) for k in ("x", "y")):
                             hwnd = getattr(self.os_executor.grounding, "hwnd", None)
                             self._rejected_points.append(
                                 (time.monotonic(), hwnd, args["x"], args["y"], self._last_gray))
                             self._rejected_points = self._rejected_points[-8:]
-                    if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS or name == "scroll"):
+                    if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS or name in {"scroll", "type_text"}):
                         delay = self._post_action_settle_delay(name)
                         completed_wait = await self._sleep_interruptible_async(delay)
                         if not completed_wait:
@@ -1159,12 +1262,18 @@ class GeminiLiveSession:
                             self._cancelled_tool_ids.discard(str(call_id))
                             continue
                         try:
-                            frame, snap = await self._capture_screen_frame()
+                            frame, snap = await self._settled_frame(
+                                recover_text=result.get("target_status") in {"missing", "unstable"})
                             changed = bool(frame.changed)
                             diff_score = round(float(frame.diff_score), 4)
                             if frame.jpeg_bytes and not self._is_stopped_or_aborted():
                                 await self._publish_frame(session, frame, snap)
-                                result["scan_truncated"] = snap.truncated
+                                result["scan_truncated"] = snap.truncated or result.get("scan_truncated", False)
+                                result["active_window"] = snap.window_title
+                                if name in {"open_url", "open_app", "focus_window"}:
+                                    result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                    result["next_step"] = ("Verify active_window and the visible controls match the requested "
+                                                           "destination. If not, list_windows then focus_window before clicking.")
                                 if name in _COORDINATE_CLICKS | {"click_id", "click_element"} and result.get("ok"):
                                     old_ids = {el.id for el in prior_map.elements} if prior_map else set()
                                     ordered = sorted(snap.elements, key=lambda el: el.id in old_ids)[:24]
@@ -1174,6 +1283,10 @@ class GeminiLiveSession:
                                 elif not result.get("ok"):
                                     result["visible_controls"] = snap.to_prompt_table(limit=48)
                                     self._attach_badges(result.get("available_elements", []))
+                                    if name in {"type_text", "type_into_id"}:
+                                        result["recovery"] = ("Check for partial text before retrying. Select the intended "
+                                                              "input from this new frame. Use type_text after a verified "
+                                                              "field_focused click. Never reuse an expired badge.")
                                 trace(
                                     "LIVE",
                                     "post_action_frame",

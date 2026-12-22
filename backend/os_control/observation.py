@@ -13,6 +13,14 @@ class ObservationError(RuntimeError):
     """The desktop changed or cannot be mapped to the primary display."""
 
 
+def _badge_identity(el):
+    # A focused input can expand. Use its current rectangle for the click,
+    # but retain the badge only when Windows still identifies the same input.
+    if el.runtime_id and el.control_type in {"Edit", "ComboBox"}:
+        return replace(el, id=0, x=0, y=0, width=0, height=0, help="")
+    return replace(el, id=0)
+
+
 def context_key(active):
     return (active.get("hwnd"), active.get("title", ""), active.get("bounds"),
             active.get("display"), active.get("document_id"))
@@ -58,9 +66,9 @@ def observe(executor, screen, grounder, *, active=None, goal="", force_ocr=False
             prior = {}
             if (previous is not None and previous.context == key and previous.image_size == image.size
                     and previous.browser_stamp == snap.browser_stamp and previous.current_url == snap.current_url):
-                prior = {replace(el, id=0): el.id for el in previous.elements}
+                prior = {_badge_identity(el): el.id for el in previous.elements}
             snap = replace(snap, elements=tuple(
-                replace(el, id=prior.get(replace(el, id=0)) or next(live_ids)) for el in snap.elements))
+                replace(el, id=prior.pop(_badge_identity(el), None) or next(live_ids)) for el in snap.elements))
         frame = screen.capture(image=image, draw_grid=True, defer_reference=True,
                                annotate=lambda img: ScreenGrounder.annotate(img, snap))
         if snap.current_url and grounder.browser_bridge:

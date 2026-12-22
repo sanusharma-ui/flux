@@ -110,6 +110,14 @@ function syncAll(): void {
   tray?.refresh(paused);
 }
 
+function releaseHudFocus(): void {
+  const hud = windows?.hud;
+  if (hud && !hud.isDestroyed() && hud.isFocused()) {
+    hud.blur();
+    pushTrace({ category: "IPC", level: "info", stage: "hud_blur", detail: "Released HUD focus for desktop input" });
+  }
+}
+
 function pushMessage(role: MessageRole, text: string): void {
   const clean = text.trim();
   if (!clean) return;
@@ -476,9 +484,13 @@ app.whenReady().then(() => {
       backend?.send({ type: "get_config" });
     },
     onMessage: (role, text) => {
+      if (liveActive && role === "user") releaseHudFocus();
       pushMessage(role, text);
     },
     onState: (nextStatus) => {
+      if (nextStatus !== status && (nextStatus === "working" || nextStatus === "listening")) {
+        releaseHudFocus();
+      }
       status = nextStatus;
       if (nextStatus === "paused") paused = true;
       if (nextStatus === "idle") paused = false;

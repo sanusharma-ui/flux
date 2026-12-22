@@ -19,8 +19,15 @@ from PIL import Image
 
 from backend import config
 from backend.ai import GeminiLiveSession
-from backend.ai.live_session import _resample_pcm16
-from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, TOOL_DECLARATIONS, UIAutomationInspector
+from backend.ai.live_session import _resample_pcm16, _level_live_audio
+from backend.os_control import (
+    GROUNDED_TOOL_DECLARATIONS,
+    OSExecutor,
+    SafetyGuard,
+    ScreenCapture,
+    TOOL_DECLARATIONS,
+    UIAutomationInspector,
+)
 from backend.os_control.windows_input import WindowsController
 
 
@@ -344,12 +351,96 @@ class LiveClickTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("duration_ms", recovered["meta"])
         self.assertFalse(any(e["level"] == "warn" and e["stage"] == "post_action_frame" for e in events))
 
+    async def test_search_promotes_deep_control_to_stable_live_badge(self):
+        inspector = self.live.os_executor.ui_inspector
+        def scan(timeout):
+            inspector.scan_truncated = timeout < 0.7
+            return [] if timeout < 0.7 else self.elements
+        inspector._element_provider = scan
+        self.assertFalse((await self.publish()).elements)
+        found = await self.call("find_ui_elements", query="Open library")
+        badge = found["elements"][0]["click_id"]
+        self.assertEqual((await self.publish()).get(badge).name, "Open library")
+        self.assertTrue((await self.call("click_id", id=badge))["ok"])
+        self.ctrl.click.assert_called_once()
+
+    async def test_navigation_retries_capture_without_replaying_action(self):
+        from backend.os_control.observation import ObservationError
+        frame, snap = await self.live._capture_screen_frame()
+        self.ctrl.open_url.return_value = "https://example.org"
+        with patch.object(self.live, "_capture_screen_frame", side_effect=[
+                ObservationError("window changed"), (frame, snap)]):
+            result = await self.call("open_url", url="https://example.org")
+        self.ctrl.open_url.assert_called_once()
+        self.assertIn("Open library", result["visible_controls"])
+        self.assertEqual(result["active_window"], "Settings")
+        self.assertFalse(result["effect_verified"])
+
+    async def test_spoken_target_blocks_wrong_badge_then_accepts_matching_row(self):
+        self.elements[:] = [
+            dict(self.elements[0], name="Compose"),
+            dict(self.elements[0], name="unread, Superset , New update", control_type="DataItem", y=320),
+        ]
+        snap = await self.publish()
+        self.live._input_transcript_buf.extend(["Super Set वाले ", "पे क्लिक करो।"])
+        self.live._flush_input_transcript()
+        wrong = await self.call("click_id", id=snap.elements[0].id)
+        self.assertEqual(wrong["target_status"], "intent_mismatch")
+        self.assertIn("Super Set", wrong["recovery"])
+        self.assertFalse((await self.call("click", x=400, y=210))["ok"])
+        self.ctrl.click.assert_not_called()
+        found = await self.call("find_ui_elements", query="Super Set")
+        self.assertEqual(found["count"], 1)
+        correct = await self.call("click_id", id=found["elements"][0]["click_id"])
+        self.assertTrue(correct["ok"], correct)
+        self.assertEqual(correct["goal_status"], "unknown")
+        self.ctrl.click.assert_called_once()
+
+    async def test_repeated_blocked_control_requires_new_request(self):
+        self.ctrl.click.side_effect = RuntimeError("covered")
+        for _ in range(2):
+            self.assertFalse((await self.call("click_id", id=1))["ok"])
+        self.assertTrue((await self.call("click_id", id=1))["retry_blocked"])
+        self.assertEqual(self.ctrl.click.call_count, 2)
+        self.live._begin_request("Click Open library")
+        self.ctrl.click.side_effect = None
+        self.assertTrue((await self.call("click_id", id=1))["ok"])
+
+    async def test_superseded_batch_never_clicks(self):
+        old_turn = self.live._user_turn
+        self.live._begin_request("stop")
+        call = SimpleNamespace(name="click_id", args={"id": 1}, id="old")
+        await self.live._execute_tool_calls_locked(self.session, [call], old_turn)
+        self.ctrl.click.assert_not_called()
+
+    def test_live_audio_levels_preserve_silence_and_avoid_clipping(self):
+        quiet = np.tile([100, -100], 800).astype("<i2")
+        boosted = np.frombuffer(_level_live_audio(quiet.tobytes()), dtype="<i2")
+        self.assertGreater(boosted.max(), quiet.max())
+        for level in (0, 15, 31000):
+            raw = np.full(1600, level, dtype="<i2").tobytes()
+            self.assertEqual(_level_live_audio(raw), raw)
+
+    async def test_input_badge_survives_resize_but_not_replacement(self):
+        self.elements[0].update(control_type="Edit", name="Search", runtime_id=(2, 88))
+        badge = (await self.publish()).elements[0].id
+        self.elements[0].update(x=430, width=170)
+        self.assertEqual((await self.publish()).get(badge).x, 430)
+        self.elements[0]["runtime_id"] = (2, 89)
+        self.assertIsNone((await self.publish()).get(badge))
+
     async def test_numbered_action_sends_new_map(self):
         el = self.live.os_executor.grounding.elements[0]
         result = await self.call("click_id", id=el.id)
         self.assertTrue(result["ok"], result)
         self.assertEqual(len(self.session.realtime_inputs), 2)
         self.assertFalse(self.live.os_executor._grounding_dirty)
+
+    async def test_click_element_recovers_from_transient_invalid_observation(self):
+        self.live.os_executor.invalidate_observation()
+        result = await self.call("click_element", query="Open library")
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(self.live.os_executor._observation_invalid)
 
 
 class GeminiLiveSessionTests(unittest.TestCase):
@@ -384,12 +475,16 @@ class GeminiLiveSessionTests(unittest.TestCase):
         self.assertIsNotNone(cfg.context_window_compression.sliding_window)
 
         decls = cfg.tools[0].function_declarations
-        self.assertEqual(len(decls), len(TOOL_DECLARATIONS))
-        self.assertEqual(len(decls), 20)
+        self.assertEqual(len(decls), len(GROUNDED_TOOL_DECLARATIONS))
+        self.assertEqual(len(decls), 24)
         decl_names = {d.name for d in decls}
         self.assertIn("find_ui_elements", decl_names)
         self.assertIn("maximize_window", decl_names)
         self.assertIn("click_element", decl_names)
+        self.assertIn("click_id", decl_names)
+        self.assertIn("type_into_id", decl_names)
+        self.assertIn("scroll_until_visible", decl_names)
+        self.assertIn("setting_control", decl_names)
         self.assertIn("take_screenshot", decl_names)
         for decl in decls:
             self.assertEqual(decl.behavior, types.Behavior.NON_BLOCKING)

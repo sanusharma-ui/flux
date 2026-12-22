@@ -380,6 +380,10 @@ class NvidiaVisionAndFailoverTests(unittest.TestCase):
         )
         nv._settle_delay = lambda _tool: 0.0
 
+        # A named coordinate click needs a matching visible control at that point.
+        submit = dict(name="Submit", control_type="Button", x=320, y=480, width=80, height=30)
+        executor.ui_inspector._element_provider = lambda _: [submit]
+        executor.ui_inspector._point_provider = lambda x, y: [submit]
         outcome = nv.run("Click submit")
         self.assertFalse(outcome.rate_limited)
         self.assertEqual(outcome.status, "unknown")

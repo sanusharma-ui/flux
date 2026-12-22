@@ -10,6 +10,7 @@ import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 import uuid
+from backend.os_control.intent import matches_label
 
 
 # ---------------------------------------------------------------------------
@@ -24,6 +25,9 @@ RPC_E_CHANGED_MODE = 0x80010106
 
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
+
+# A search result must remain reachable during resolution and press-time rescans.
+TARGET_SCAN_SECONDS = 0.95
 
 # UIA Property IDs for IUIAutomationCacheRequest::AddProperty
 UIA_BoundingRectanglePropertyId = 30001
@@ -281,6 +285,10 @@ if os.name == "nt":
     _oleaut32.VariantClear.restype = ctypes.c_long
     _oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
     _oleaut32.SysFreeString.restype = None
+    _oleaut32.SafeArrayGetLBound.argtypes = _oleaut32.SafeArrayGetUBound.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.POINTER(ctypes.c_long)]
+    _oleaut32.SafeArrayGetElement.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long), ctypes.c_void_p]
+    _oleaut32.SafeArrayDestroy.argtypes = [ctypes.c_void_p]
 
     _user32 = ctypes.WinDLL("user32")
     _user32.GetForegroundWindow.argtypes = []
@@ -407,14 +415,14 @@ def _intersect_rects(
     a: Optional[Tuple[int, int, int, int]],
     b: Optional[Tuple[int, int, int, int]],
 ) -> Optional[Tuple[int, int, int, int]]:
-    """Intersect two pixel (left, top, right, bottom) rects. None means unbounded; if they don't overlap, keep `a`."""
+    """Intersect pixel bounds. Keep an empty clip distinct from an unbounded clip."""
     if a is None:
         return b
     if b is None:
         return a
     l, t, r, btm = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
     if r - l < 2 or btm - t < 2:
-        return a
+        return (0, 0, 0, 0)
     return l, t, r, btm
 
 
@@ -535,6 +543,8 @@ def score_element_match(
         return 0.0
 
     best_text = _text_match_score(name_l, q_clean)
+    if best_text < 95 and matches_label(q_clean, name_l):
+        best_text = 95.0
 
     # Check semantic aliases if direct match is not already exact
     if best_text < 95.0:
@@ -579,7 +589,7 @@ def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
         "y": int(elem.get("y", 0)),
         "width": int(elem.get("width", 0)),
         "height": int(elem.get("height", 0)),
-        **{k: elem[k] for k in ("dialog", "enabled", "automation_id") if k in elem},
+        **{k: elem[k] for k in ("dialog", "enabled", "automation_id", "runtime_id") if k in elem},
     }
     if state:
         out["state"] = state
@@ -699,6 +709,29 @@ def _is_dialog(ptr, cached):
         _oleaut32.VariantClear(ctypes.byref(value))
 
 
+def _runtime_id(elem_ptr):
+    """UIA GetRuntimeId returns a caller-owned SAFEARRAY of 32-bit integers."""
+    array = ctypes.c_void_p()
+    try:
+        if _PROTO_OUT_PTR(_vtable(elem_ptr)[4])(elem_ptr, ctypes.byref(array)) < 0 or not array.value:
+            return ()
+        lo, hi = ctypes.c_long(), ctypes.c_long()
+        if (_oleaut32.SafeArrayGetLBound(array, 1, ctypes.byref(lo)) < 0
+                or _oleaut32.SafeArrayGetUBound(array, 1, ctypes.byref(hi)) < 0
+                or not 0 <= hi.value - lo.value < 64):
+            return ()
+        values = []
+        for i in range(lo.value, hi.value + 1):
+            index, value = ctypes.c_long(i), ctypes.c_int32()
+            if _oleaut32.SafeArrayGetElement(array, ctypes.byref(index), ctypes.byref(value)) < 0:
+                return ()
+            values.append(value.value)
+        return tuple(values)
+    finally:
+        if array.value:
+            _oleaut32.SafeArrayDestroy(array)
+
+
 def _writable_value(elem_ptr: ctypes.c_void_p) -> bool:
     """Require UIA ValuePattern and an explicit writable result. Never read the value."""
     iid = _make_guid("a94cd8b1-0844-4cd6-9d2d-640537ab39e9")
@@ -794,7 +827,7 @@ class UIAutomationInspector:
         self.scan_truncated = False
         self.dialog_visible = False
 
-    def elements_at_point(self, nx: float, ny: float, max_ancestors: int = 7) -> List[Dict[str, Any]]:
+    def elements_at_point(self, nx: float, ny: float, max_ancestors: int = 12) -> List[Dict[str, Any]]:
         """Hit-test the topmost UI element at normalized (nx, ny) and return it plus its ancestors.
 
         Each entry: {name, help, automation_id, control_type}. Returns [] when unavailable (never raises).
@@ -1093,6 +1126,8 @@ class UIAutomationInspector:
                                                 }
                                                 if st:
                                                     entry_dict["state"] = st
+                                                if ct_name in {"Edit", "ComboBox", "Document"}:
+                                                    entry_dict["runtime_id"] = _runtime_id(elem_ptr)
                                                 results.append(entry_dict)
 
                             pending = len(queue) + len(content_queue)
@@ -1140,7 +1175,7 @@ class UIAutomationInspector:
         query: str = "",
         control_type: str = "",
         limit: int = 25,
-        timeout_s: float = 0.85,
+        timeout_s: float = TARGET_SCAN_SECONDS,
     ) -> List[Dict[str, Any]]:
         """Inspect active foreground window and return matching visible interactive elements."""
         cap = max(1, min(100, int(limit)))
@@ -1178,7 +1213,7 @@ class UIAutomationInspector:
         self,
         query: str,
         control_type: str = "",
-        timeout_s: float = 0.45,
+        timeout_s: float = TARGET_SCAN_SECONDS,
     ) -> Optional[Dict[str, Any]]:
         """Return the single best-matching visible interactive element, or None."""
         q = str(query or "").strip()
@@ -1228,7 +1263,7 @@ class UIAutomationInspector:
                     "control_type": str(res.get("control_type", "")),
                     "x": int(res.get("x", 0)),
                     "y": int(res.get("y", 0)),
-                    **{k: res[k] for k in ("is_password", "editable", "automation_id") if k in res},
+                    **{k: res[k] for k in ("is_password", "editable", "automation_id", "runtime_id") if k in res},
                 }
             except Exception:
                 return None
@@ -1274,6 +1309,7 @@ class UIAutomationInspector:
                     return {
                         "name": label,
                         "control_type": ct_name,
+                        "runtime_id": _runtime_id(p_elem),
                         "automation_id": auto_id,
                         "is_password": _read_bool_prop(p_elem, 67 if use_cache else 35, True),
                         "editable": ct_name in {"Edit", "ComboBox", "Document"} and _writable_value(p_elem),
@@ -1296,7 +1332,7 @@ def find_ui_elements(
     query: str = "",
     control_type: str = "",
     limit: int = 25,
-    timeout_s: float = 0.45,
+    timeout_s: float = TARGET_SCAN_SECONDS,
 ) -> List[Dict[str, Any]]:
     return _DEFAULT_INSPECTOR.find_ui_elements(query=query, control_type=control_type, limit=limit, timeout_s=timeout_s)
 
@@ -1304,7 +1340,7 @@ def find_ui_elements(
 def resolve_element(
     query: str,
     control_type: str = "",
-    timeout_s: float = 0.45,
+    timeout_s: float = TARGET_SCAN_SECONDS,
 ) -> Optional[Dict[str, Any]]:
     return _DEFAULT_INSPECTOR.resolve_element(query=query, control_type=control_type, timeout_s=timeout_s)
 

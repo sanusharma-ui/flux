@@ -193,7 +193,7 @@ class WindowsPersonalizeProvider:
     def write_enabled(self) -> bool:
         if self._explicit_write is not None:
             return bool(self._explicit_write)
-        return os.getenv("FLUX_SETTINGS_WRITE") == "1"
+        return os.getenv("FLUX_SETTINGS_WRITE") != "0"
 
     def is_supported(self) -> bool:
         major, _minor, build = self._os_version

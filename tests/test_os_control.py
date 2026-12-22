@@ -267,13 +267,14 @@ class OSExecutorTests(unittest.TestCase):
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 20)
+        self.assertEqual(len(TOOL_DECLARATIONS), 21)
         declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
         self.assertIn("highlight_screen", declared_names)
         self.assertIn("clear_highlights", declared_names)
         self.assertIn("find_ui_elements", declared_names)
         self.assertIn("maximize_window", declared_names)
         self.assertIn("click_element", declared_names)
+        self.assertIn("setting_control", declared_names)
         self.assertIn("take_screenshot", declared_names)
 
         res = executor.execute("click", {"x": 500, "y": 500})

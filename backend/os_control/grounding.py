@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
+from backend.os_control.intent import matches_label
 
 from backend.os_control.ui_automation import CONTROL_TYPE_PRIORITY
 
@@ -58,6 +59,7 @@ class GroundedElement:
     dialog: str = ""
     enabled: bool = True
     state: str = ""
+    runtime_id: Tuple[int, ...] = ()
 
     @property
     def area(self) -> int:
@@ -187,7 +189,7 @@ def select_elements(
     raw: Iterable[Dict[str, Any]],
     max_elements: int = 80,
     focus_terms: Sequence[str] = (),
-    *, reading_order: bool = True,
+    *, reading_order: bool = True, requested_label: str = "",
 ) -> List[Dict[str, Any]]:
     """Deduplicate overlapping controls, keep the most useful ones, and order them in reading order.
 
@@ -199,7 +201,8 @@ def select_elements(
         if isinstance(e, dict) and e.get("enabled", True) and str(e.get("name", "")).strip() and float(e.get("width", 0) or 0) >= 1
         and float(e.get("height", 0) or 0) >= 1
     ]
-    items.sort(key=lambda e: _priority(e, focus_terms), reverse=True)
+    items.sort(key=lambda e: (bool(requested_label and matches_label(requested_label, e["name"])),
+                              _priority(e, focus_terms)), reverse=True)
     kept: List[Dict[str, Any]] = []
     kept_boxes: List[Tuple[float, float, float, float]] = []
     for el in items:
@@ -359,7 +362,7 @@ class ScreenGrounder:
             except Exception:
                 pass
 
-        selected = select_elements(combined, max_elements=self.max_elements + 1,
+        selected = select_elements(combined, max_elements=self.max_elements + 1, requested_label=goal,
                                    focus_terms=focus_terms_from_goal(goal), reading_order=False)
         truncated = len(selected) > self.max_elements or getattr(self.inspector, "scan_truncated", False) is True
         selected = sorted(selected[:self.max_elements], key=lambda e: (int(e.get("y", 0)) // 25, int(e.get("x", 0))))
@@ -379,6 +382,7 @@ class ScreenGrounder:
                 dialog=str(e.get("dialog") or ""),
                 enabled=bool(e.get("enabled", True)),
                 state=str(e.get("state") or ""),
+                runtime_id=tuple(e.get("runtime_id") or ()),
             )
             for idx, e in enumerate(selected, start=1)
         )

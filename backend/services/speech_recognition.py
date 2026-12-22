@@ -30,11 +30,13 @@ WAKE_WORD = "hey flux"
 WAKE_CHECK_DURATION = 2
 
 VAD_CHUNK_SECONDS = 0.08
-VAD_SPEECH_RMS_THRESHOLD = 0.012
-VAD_SPEECH_PEAK_THRESHOLD = 0.035
-VAD_MIN_SPEECH_SECONDS = 0.35
-VAD_TRAILING_SILENCE_SECONDS = 0.65
+VAD_SPEECH_RMS_THRESHOLD = 0.004
+VAD_SPEECH_PEAK_THRESHOLD = 0.015
+VAD_QUIET_RMS = 0.0012
+VAD_MIN_SPEECH_SECONDS = 0.16
+VAD_TRAILING_SILENCE_SECONDS = 0.56
 VAD_NO_SPEECH_TIMEOUT_SECONDS = 3.2
+SILENCE_PEAK_THRESHOLD = 0.0015
 
 
 def wake_word_matches(text):
@@ -316,6 +318,8 @@ def _record_stream_vad(sd, *, device, native_rate: int, duration: float):
     total_frames = 0
     speech_started = False
     speech_seconds = 0.0
+    previous_rms = quiet_level = 0.0
+    noise_floor = float("inf")
     trailing_silence = 0.0
     stopped_reason = "max_duration"
 
@@ -341,6 +345,16 @@ def _record_stream_vad(sd, *, device, native_rate: int, duration: float):
             chunk_peak = float(np.max(np.abs(samples_f32)))
             chunk_rms = float(np.sqrt(np.mean(np.square(samples_f32, dtype=np.float64))))
             is_speech = (chunk_rms >= VAD_SPEECH_RMS_THRESHOLD) or (chunk_peak >= VAD_SPEECH_PEAK_THRESHOLD)
+            # A sustained quiet signal followed by a clear drop can end a turn
+            # even on a low-gain mic. A single spike cannot set this reference.
+            quiet_level = max(quiet_level, min(previous_rms, chunk_rms, VAD_SPEECH_RMS_THRESHOLD))
+            previous_rms = chunk_rms
+            noise_floor = min(noise_floor, chunk_rms)
+            if quiet_level >= VAD_QUIET_RMS and quiet_level > 2.5 * noise_floor:
+                # Both consecutive chunks that established quiet_level count.
+                speech_started = True
+                speech_seconds = max(speech_seconds, 2 * VAD_CHUNK_SECONDS)
+                is_speech = is_speech or chunk_rms >= quiet_level * 0.4
 
             if is_speech:
                 speech_started = True
@@ -447,7 +461,7 @@ def _record_audio(duration, use_vad: bool = True):
     mono /= 32768.0
     peak = float(np.max(np.abs(mono))) if mono.size else 0.0
     rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64)))) if mono.size else 0.0
-    is_silence = (not mono.size) or (peak < 0.003)
+    is_silence = stopped_reason == "no_speech_timeout" or not mono.size or peak < SILENCE_PEAK_THRESHOLD
     trace(
         "VOICE",
         "mic_recorded",
@@ -470,7 +484,7 @@ def _record_audio(duration, use_vad: bool = True):
             "is_silence": is_silence,
         },
     )
-    return mono
+    return np.zeros_like(mono) if is_silence else mono
 
 
 def listen_command(duration=6, use_vad: bool = True):
@@ -480,14 +494,17 @@ def listen_command(duration=6, use_vad: bool = True):
 
     audio = _record_audio(duration) if use_vad else _record_audio(duration, use_vad=False)
     peak = float(np.max(np.abs(audio))) if audio.size else 0.0
-    if not audio.size or peak < 0.003:
+    if not audio.size or peak < SILENCE_PEAK_THRESHOLD:
         trace(
             "VOICE",
             "silence",
-            f"Recording silent (peak={peak:.4f} < 0.003) — skipping transcription",
+            f"Recording silent (peak={peak:.4f} < {SILENCE_PEAK_THRESHOLD}) — skipping transcription",
             level="warn",
             meta={"peak": round(peak, 4), "peak_level": round(peak, 4), "is_silence": True},
         )
         return ""
 
+    # Give quiet microphones a useful level without clipping or amplifying silence indefinitely.
+    if peak < 0.08:
+        audio = audio * min(8.0, 0.3 / peak)
     return _transcribe_audio(audio)

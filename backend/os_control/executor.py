@@ -9,11 +9,12 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
+from backend.os_control.intent import matches_label
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.observation import context_key
 from backend.os_control.safety import AbortRequested, SafetyGuard, SafetyViolation
 from backend.os_control.screen import ScreenCapture, vertical_motion, _to_gray_small, region_diff
-from backend.os_control.ui_automation import UIAutomationInspector, score_element_match
+from backend.os_control.ui_automation import TARGET_SCAN_SECONDS, UIAutomationInspector, score_element_match
 from backend.os_control.windows_input import WindowsController
 from backend.telemetry import trace
 
@@ -269,11 +270,10 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
 ]
 
 
-# Extra tools available to the screenshot-based vision engine, which shows the model a numbered
-# Set-of-Mark element map every step. (Gemini Live keeps the base TOOL_DECLARATIONS.)
+# Extra tools available to grounded agents (Vision + Gemini Live).
 if os.getenv("FLUX_CDP_SESSION") and os.getenv("FLUX_CDP_ORIGIN"):
     TOOL_DECLARATIONS.append(BROWSER_TOOL)
-if os.getenv("FLUX_SETTINGS_ADAPTER") == "1":
+if os.getenv("FLUX_SETTINGS_ADAPTER") != "0":
     TOOL_DECLARATIONS.append(SETTING_TOOL)
 
 GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
@@ -453,13 +453,30 @@ class OSExecutor:
                 self.invalidate_observation()
                 raise SafetyViolation("Stale screen: window, document or display changed. Inspect again.")
 
+    _CONTAINER_CONTROL_TYPES = frozenset({"Document", "Pane", "Group", "Custom", "Window", ""})
+    _WRAPPER_CONTROL_TYPES = frozenset({"Text", "Image", "Group", "Pane", "Custom"})
+
     @staticmethod
     def _matches_query(query: str, label: str) -> bool:
         # Fuzzy ranking helps discovery, but "Save" and "Save As" are different actions.
         return bool(query.strip()) and " ".join(query.casefold().split()) == " ".join(label.casefold().split())
 
     @staticmethod
-    def _hit_matches(target: GroundedElement, chain: List[Dict[str, Any]]) -> bool:
+    def _matches_row_prefix(query: str, label: str) -> bool:
+        """True when a composite row label starts with the exact query followed by a metadata delimiter.
+
+        Matches WhatsApp/Mail/Settings rows like 'Yash, 8:01 PM, Hello' or 'Colors, Accent color...'
+        while strictly rejecting word-continuation phrases like 'Save As' or 'Continue with Google'.
+        """
+        q = " ".join(str(query or "").casefold().split())
+        lab = " ".join(str(label or "").casefold().split())
+        if len(q) < 2 or not lab.startswith(q) or len(lab) == len(q):
+            return False
+        rest = lab[len(q):]
+        return any(rest.startswith(sep) for sep in (", ", " · ", " | ", " - ", " — ", ": "))
+
+    @classmethod
+    def _hit_matches(cls, target: GroundedElement, chain: List[Dict[str, Any]]) -> bool:
         want = target.name.strip().casefold()
         if not want:
             return False
@@ -468,7 +485,7 @@ class OSExecutor:
         for node in chain:
             kind = node.get("control_type")
             label = str(node.get("name") or "").strip().casefold()
-            if kind in {"Window", "Document", "Pane", "Group", "Dialog"}:
+            if kind in {"Window", "Document", "Dialog"}:
                 break
             if node.get("enabled") is False:
                 return False
@@ -479,23 +496,37 @@ class OSExecutor:
             if kind == "Text" and target.control_type == "Hyperlink" and label and not target.automation_id:
                 if label == want or (len(label) >= 6 and want.startswith(label + " | ")):
                     return True
-            # A different actionable child wins over any matching ancestor.
-            if kind not in {"Text", "Image"}:
+            # A different actionable child wins over any matching ancestor;
+            # walk through non-actionable layout wrappers (WinUI 3 Group/Pane/Custom, Text, Image).
+            if kind not in cls._WRAPPER_CONTROL_TYPES:
                 return False
         return False
 
-    @staticmethod
-    def _control_identity(chain):
-        # Ignore help text, hover decoration and ancestors above the closest action.
+    @classmethod
+    def _control_identity(cls, chain):
+        # Ignore help text, hover decoration, and non-actionable layout wrappers
+        # (WinUI 3 / WebView2 / Electron Group, Pane, Custom) when locating the closest action.
         for node in chain:
             kind = node.get("control_type")
-            if kind in {"Document", "Pane", "Window", "Group", "Custom"}:
+            if kind in {"Document", "Window", "Dialog"}:
                 break
-            if kind not in {"Text", "Image"}:
+            if kind not in cls._WRAPPER_CONTROL_TYPES:
                 return (kind, str(node.get("name") or "").strip().casefold(), node.get("automation_id") or "")
         if chain and chain[0].get("control_type") in {"Text", "Image"}:
             return (chain[0]["control_type"], chain[0].get("name"), "")
         return None
+
+    @classmethod
+    def _is_container_hit(cls, chain: List[Dict[str, Any]], active_title: str) -> bool:
+        """True when ElementFromPoint resolved only a non-dialog layout container (e.g. WinUI 3 Group/Pane or browser Document)."""
+        if not chain:
+            return False
+        if chain[0].get("dialog"):
+            return False
+        if cls._is_foreground_doc_hit(chain, active_title):
+            return True
+        top_ct = str(chain[0].get("control_type", "") or "").strip()
+        return top_ct in cls._CONTAINER_CONTROL_TYPES and cls._control_identity(chain) is None
 
     @staticmethod
     def _same_location(first, second):
@@ -527,20 +558,31 @@ class OSExecutor:
                 raise SafetyViolation("A new dialog covers the displayed controls. Inspect again.")
             under_point = [el for el in self.grounding.elements
                            if abs(el.x - nx) < el.width / 2 and abs(el.y - ny) < el.height / 2]
+            container_confirmed = None
             if (self._control_identity(initial) is None and len(under_point) == 1
                     and under_point[0].source == "uia" and self.grounding.hwnd == hwnd
                     and self.grounding.age_s() <= _GROUNDING_MAX_AGE_S):
-                # A loading dialog can briefly expose only its container. Probe
-                # again before moving, so hover cannot supply the first identity.
+                # A loading dialog can briefly expose only its container, or a WinUI 3 / WebView2
+                # card can always report an inner Group/Pane wrapper to ElementFromPoint.
+                # Probe again before moving, so hover cannot supply the first identity.
                 self.safety.sleep_interruptible(0.09)
                 initial = self.ui_inspector.elements_at_point(nx, ny)
                 if not self._hit_matches(under_point[0], initial):
-                    raise SafetyViolation("Cannot confirm the displayed control. Inspect again.")
+                    active_title = str(self.controller.get_active_window().get("title", "") or "")
+                    if self._is_container_hit(initial, active_title):
+                        fresh = self.ui_inspector.scan_elements(timeout_s=TARGET_SCAN_SECONDS)
+                        if any(self._same_location(vars(under_point[0]), e) for e in fresh):
+                            container_confirmed = under_point[0]
+                    if container_confirmed is None:
+                        raise SafetyViolation("Cannot confirm the displayed control. Inspect again.")
             matches = [el for el in under_point if self._hit_matches(el, initial)]
             if len(matches) == 1:
                 target = matches[0]
+            elif container_confirmed is not None:
+                target = container_confirmed
             elif (self.grounding.dialog_visible or any(el.control_type in {
-                    "Button", "Hyperlink", "Edit", "MenuItem", "TabItem", "CheckBox"
+                    "Button", "Hyperlink", "Edit", "MenuItem", "TabItem", "CheckBox",
+                    "ListItem", "DataItem", "TreeItem", "RadioButton"
             } for el in under_point)):
                 trace("OS", "click_guard", "Displayed target is covered or changed", level="warn",
                       meta={"reason": "hit_conflict", "matches": len(matches)})
@@ -599,9 +641,9 @@ class OSExecutor:
                 ):
                     return
             else:
-                fresh = self.ui_inspector.scan_elements(timeout_s=0.6)
+                fresh = self.ui_inspector.scan_elements(timeout_s=TARGET_SCAN_SECONDS)
                 title = self.controller.get_active_window().get("title", "")
-                can_rescan = not chain or self._is_foreground_doc_hit(chain, title)
+                can_rescan = not chain or self._is_container_hit(chain, title)
                 if can_rescan and any(self._same_location(vars(target), e) for e in fresh):
                     return
             raise SafetyViolation("Could not confirm the target after hover. Inspect again.")
@@ -614,7 +656,7 @@ class OSExecutor:
         return re.sub(r"\s+(?:\d+ hours?,?\s+)?\d+ minutes?,?\s+\d+ seconds?$", "",
                       " ".join(label.casefold().split()))
 
-    def _named_guard(self, query, match, hwnd):
+    def _prepare_named_click(self, query, match, hwnd, tool):
         if not self._matches_query(query, match["name"]):
             raise SafetyViolation("Only a fuzzy label match was found. Inspect and use the exact label or id.")
         target = GroundedElement(
@@ -623,7 +665,22 @@ class OSExecutor:
             source="ocr" if match["control_type"] == "Text (OCR)" else "uia",
             automation_id=match.get("automation_id", ""), dialog=match.get("dialog", ""),
         )
-        return self._press_guard(target.x, target.y, target, hwnd)
+        nx, ny = target.x, target.y
+        probes = self._bbox_probe_points(target) if target.source == "uia" else []
+        if probes:
+            self.controller.clear_hud(nx, ny)
+            center = self.ui_inspector.elements_at_point(nx, ny)
+            if center and (center[0].get("dialog") or "") != target.dialog:
+                raise SafetyViolation("Active dialog changed or covers the intended target.")
+            if not self._hit_matches(target, center):
+                # A row can contain a separate action at its centre. Stay within
+                # the original bounds and require a live hit on the row itself.
+                for x, y in probes:
+                    if self._hit_matches(target, self.ui_inspector.elements_at_point(x, y)):
+                        nx, ny = x, y
+                        break
+        self._notify_point(nx, ny, tool)
+        return nx, ny, self._press_guard(nx, ny, target, hwnd)
 
     @staticmethod
     def _bbox_probe_points(el: GroundedElement) -> List[Tuple[float, float]]:
@@ -634,6 +691,13 @@ class OSExecutor:
             dx = max(20.0, min(el.width * 0.34, el.width / 2.0 - 8.0))
             pts.append((max(1.0, nx - dx), ny))
             pts.append((min(999.0, nx + dx), ny))
+            # Wide rows often have an independent preview, icon and trailing actions.
+            # Probe the remaining interior columns, still requiring the exact row hit.
+            if el.width >= 200 and el.control_type in {"ListItem", "DataItem", "TreeItem", "Hyperlink"}:
+                for fraction in (-0.20, 0.20, -0.42, 0.42):
+                    px = nx + el.width * fraction
+                    if 0 < px < 1000:
+                        pts.append((px, ny))
         if el.height >= 45:
             dy = max(14.0, min(el.height * 0.32, el.height / 2.0 - 6.0))
             pts.append((nx, max(1.0, ny - dy)))
@@ -698,15 +762,18 @@ class OSExecutor:
                     if alt_chain and self._hit_matches(el, alt_chain):
                         return el, px, py, "verified by hit-test (unobstructed offset)"
 
-            # 1c) Chromium/Edge ElementFromPoint sometimes returns the page's own Document wrapper instead of
-            #     the deep child hyperlink/input. Only in that case (or for non-UIA OCR/CDP elements on a clean
-            #     snapshot), fall through to Step 2 instead of falsely rejecting the click.
-            doc_hit = self._is_foreground_doc_hit(chain, active_title)
-            if not doc_hit:
+            # 1c) Chromium/Edge/WinUI 3/WebView2 ElementFromPoint sometimes returns the page's own Document
+            #     or an inner Group/Pane container instead of the child control. Only in that case (no dialog
+            #     and no different actionable control), fall through to Step 2 instead of falsely rejecting.
+            container_hit = self._is_container_hit(chain, active_title)
+            if not container_hit:
                 if el.source in {"ocr", "cdp"}:
                     top_ct = str(chain[0].get("control_type", "") or "").strip()
                     if top_ct in {"Document", "Pane", "Custom", "Group"}:
                         return el, nx, ny, f"grounded via {el.source}"
+                # Distinguish a different native window from a conflicting UIA
+                # child inside the intended window before planning recovery.
+                self.controller.validate_pointer_target(nx, ny)
                 found = next((str(n.get("name") or n.get("control_type") or "") for n in chain if n.get("name")), "")
                 raise SafetyViolation(
                     f"Element [{el.id}] {el.name!r} is no longer under its expected position"
@@ -719,7 +786,7 @@ class OSExecutor:
         scan = getattr(self.ui_inspector, "scan_elements", None)
         if callable(scan):
             try:
-                fresh = scan(timeout_s=0.6) or []
+                fresh = scan(timeout_s=TARGET_SCAN_SECONDS) or []
             except Exception:
                 fresh = []
         if fresh:
@@ -743,6 +810,27 @@ class OSExecutor:
             return el, nx, ny, f"grounded via {el.source}"
         raise SafetyViolation("Cannot verify this element. Re-observe the screen.")
 
+    def _read_control_change(self, target, hwnd):
+        """Confirm a toggle/selection only on the same control in the same window."""
+        old = target.get("state")
+        if old not in {"on", "off", "selected", "unselected"} or not hwnd:
+            return {}
+        try:
+            if self.controller.get_active_window().get("hwnd") != hwnd:
+                return {}
+            fresh = self.ui_inspector.resolve_element(query=target["name"], control_type=target["control_type"])
+            if not self._same_location(target, fresh) or self.controller.get_active_window().get("hwnd") != hwnd:
+                return {}
+            new = fresh.get("state")
+            if (old, new) in {("on", "off"), ("off", "on"), ("unselected", "selected")}:
+                return {"previous_state": old, "observed_state": new, "control_hwnd": hwnd}
+        except AbortRequested:
+            raise
+        except Exception:
+            # A failed readback must not trigger a second press.
+            pass
+        return {}
+
     def _safe_focused_element(self, timeout_s: float = 0.12) -> Optional[Dict[str, Any]]:
         try:
             fe = self.ui_inspector.get_focused_element(timeout_s=timeout_s)
@@ -763,8 +851,35 @@ class OSExecutor:
     def _field_identity(field):
         if not field:
             return None
+        runtime = tuple(field.get("runtime_id") or ())
         return (field.get("control_type"), str(field.get("name") or "").strip().casefold(),
-                field.get("x"), field.get("y"), field.get("automation_id", ""))
+                None if runtime else field.get("x"), None if runtime else field.get("y"),
+                field.get("automation_id", ""), runtime)
+
+    def _matches_field(self, target, field):
+        if (target.get("is_password") or target["control_type"] != field["control_type"]
+                or not self._matches_query(target["name"], field["name"])
+                or (target.get("automation_id") and target["automation_id"] != field.get("automation_id"))):
+            return False
+        if target.get("runtime_id"):
+            return tuple(target["runtime_id"]) == tuple(field.get("runtime_id") or ())
+        return abs(target["x"] - field["x"]) <= 3 and abs(target["y"] - field["y"]) <= 3
+
+    def _bind_shortcut_focus(self, hwnd):
+        """Wait for a keyboard focus transition, never switch bindings mid-write."""
+        self._input_binding = (hwnd, None)
+        previous = None
+        for delay in (0.08, 0.05, 0.07, 0.10, 0.15):
+            self.safety.sleep_interruptible(delay)
+            field = self._safe_focused_element()
+            if not hwnd or self.controller.get_active_window().get("hwnd") != hwnd:
+                return
+            identity = self._field_identity(field)
+            if (identity and previous == identity and field.get("editable") is True
+                    and field.get("is_password") is False):
+                self._input_binding = (hwnd, identity)
+                return
+            previous = identity
 
     def _bind_click(self, hwnd, field, *, target=None, point=None):
         # Never silently redirect a following type_text to an unrelated focused edit.
@@ -773,14 +888,12 @@ class OSExecutor:
                 and field.get("editable") is True and field.get("is_password") is False
                 and hwnd and hwnd == self.controller.get_active_window().get("hwnd")):
             if target:
-                matches = (not target.get("is_password") and target["control_type"] == field["control_type"]
-                           and self._matches_query(target["name"], field["name"])
-                           and abs(target["x"] - field["x"]) <= 3 and abs(target["y"] - field["y"]) <= 3)
+                matches = self._matches_field(target, field)
             elif point:
                 matches = all(abs(a - b) <= 3 for a, b in zip(point, (field["x"], field["y"])))
                 if self.grounding and self.grounding.hwnd == hwnd:
                     matches = any(
-                        not el.is_password and self._field_identity(field)[:4] == self._field_identity(vars(el))[:4]
+                        self._matches_field(vars(el), field)
                         and abs(point[0] - el.x) < el.width / 2 and abs(point[1] - el.y) < el.height / 2
                         for el in self.grounding.elements)
         self._input_binding = (hwnd, self._field_identity(field) if matches else None)
@@ -974,11 +1087,10 @@ class OSExecutor:
             }
 
         if want_click and match is not None:
-            mx, my = match["x"], match["y"]
-            self._notify_point(mx, my, "scroll_until_visible")
+            mx, my, guard = self._prepare_named_click(query, match, scroll_hwnd, "scroll_until_visible")
             self.controller.click(
                 mx, my, button="left", clicks=1,
-                before_press=self._named_guard(query, match, scroll_hwnd),
+                before_press=guard,
             )
             detail = (f"Scrolled {scrolls}x {direction}, found and clicked {match['name']!r} "
                       f"({match['control_type']}) at ({mx}, {my})")
@@ -1116,8 +1228,11 @@ class OSExecutor:
                 if not isinstance(keys, list):
                     raise SafetyViolation("hotkey 'keys' must be a list of strings.")
                 self._guard_keys(keys)
+                shortcut_hwnd = self.controller.get_active_window().get("hwnd")
                 combo = self.controller.hotkey([str(k) for k in keys])
-                if self._input_binding is None:
+                if frozenset(combo) in ({"ctrl", "l"}, {"ctrl", "f"}):
+                    self._bind_shortcut_focus(shortcut_hwnd)
+                elif self._input_binding is None:
                     self.observe_input_focus(self.controller.get_active_window().get("hwnd"))
                 detail = f"Pressed {'+'.join(combo)}"
                 # After close shortcuts (Alt+F4 / Ctrl+W), check if a Save / Don't save dialog popped up
@@ -1224,14 +1339,19 @@ class OSExecutor:
                     control_type=control_type,
                     limit=limit,
                 )
+                truncated = self.ui_inspector.scan_truncated is True or len(elements) >= limit
+                exact_count = sum(self._matches_query(query, e["name"]) for e in elements)
                 detail = f"Found {len(elements)} UI elements" + (f" matching {query!r}" if query else "")
                 self.safety.log_action(name, detail, ok=True)
-                trace("OS", name, detail, level="ok", meta={"tool": name, "count": len(elements), "query": query})
+                trace("OS", name, detail, level="ok", meta={"tool": name, "count": len(elements),
+                      "exact_count": exact_count, "truncated": truncated, "query": query})
                 return {
                     "ok": True,
                     "action": name,
                     "detail": detail,
                     "count": len(elements),
+                    "scan_truncated": truncated,
+                    "exact_count": exact_count,
                     "elements": elements,
                     "active_window": self.controller.get_active_window().get("title", ""),
                 }
@@ -1259,11 +1379,39 @@ class OSExecutor:
                                 query, control_type = candidate, "Hyperlink"
                                 match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 # Models may guess the wrong role. Only accept a unique exact label across roles.
-                if match is None and control_type.casefold() in {"button", "hyperlink", "link", "menuitem", "tabitem"}:
+                if (not match or not self._matches_query(query, match["name"])) and control_type.casefold() in {
+                    "button", "hyperlink", "link", "menuitem", "tabitem", "listitem", "treeitem"
+                }:
                     candidates = self.ui_inspector.find_ui_elements(query=query, limit=32)
                     exact = [e for e in candidates if self._matches_query(query, e["name"])]
-                    if len(exact) == 1 and exact[0]["control_type"] in {"Button", "Hyperlink", "MenuItem", "TabItem"}:
+                    if (len(exact) == 1 and len(candidates) < 32 and not self.ui_inspector.scan_truncated
+                            and exact[0]["control_type"] in {"Button", "Hyperlink", "MenuItem", "TabItem", "ListItem", "TreeItem"}):
                         control_type = exact[0]["control_type"]
+                        match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
+                # Composite rows (WhatsApp "Yash, 8:01 PM, ..." / Settings "Colors, Accent color...")
+                # append metadata after a structured delimiter. Accept only when strictly unique.
+                if (not match or not self._matches_query(query, match["name"])) and len(query) >= 2:
+                    row_candidates = self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=32)
+                    if not row_candidates and control_type:
+                        row_candidates = self.ui_inspector.find_ui_elements(query=query, limit=32)
+                    # A dynamic page may finish loading between resolution and
+                    # discovery. Use a newly visible exact label as a candidate,
+                    # still requiring the independent location check below.
+                    exact = [e for e in row_candidates if self._matches_query(query, e["name"])]
+                    if (len(exact) == 1 and len(row_candidates) < 32 and not self.ui_inspector.scan_truncated
+                            and (not control_type or control_type.casefold() == exact[0]["control_type"].casefold())):
+                        match = exact[0]
+                    row_matches = [
+                        e for e in row_candidates
+                        if (self._matches_row_prefix(query, e["name"])
+                            or (e.get("control_type") in {"ListItem", "DataItem", "TreeItem"}
+                                and matches_label(query, e["name"])))
+                        and e.get("control_type") in {"ListItem", "TreeItem", "Button", "Hyperlink", "MenuItem", "TabItem", "DataItem"}
+                    ]
+                    if (len(row_matches) == 1 and len(row_candidates) < 32 and not self.ui_inspector.scan_truncated
+                            and not exact):
+                        query = row_matches[0]["name"]
+                        control_type = row_matches[0]["control_type"]
                         match = self.ui_inspector.resolve_element(query=query, control_type=control_type)
                 matched_via_ocr = False
                 resolution = "uia"
@@ -1294,6 +1442,7 @@ class OSExecutor:
                     raw_avail = self.ui_inspector.find_ui_elements(query=query, control_type=control_type, limit=12)
                     if not raw_avail:
                         raw_avail = self.ui_inspector.find_ui_elements(query="", control_type="", limit=12)
+                    truncated = self.ui_inspector.scan_truncated is True or len(raw_avail) >= 12
                     available = [
                         {
                             "name": e["name"],
@@ -1313,7 +1462,7 @@ class OSExecutor:
                         detail,
                         level="warn",
                         meta={"tool": name, "reason": reason, "available_count": len(available),
-                              "exact_count": exact_count, "truncated": len(raw_avail) >= 12},
+                              "exact_count": exact_count, "truncated": truncated},
                     )
                     return {
                         "ok": False,
@@ -1322,6 +1471,10 @@ class OSExecutor:
                         "error": detail,
                         "available_elements": available,
                         "target_status": reason,
+                        "scan_truncated": truncated,
+                        "recovery": ("Check active_window against the intended app. If different, use list_windows "
+                                     "and focus_window first. Otherwise inspect the fresh numbered controls. "
+                                     "Do not guess coordinates for this label."),
                         "active_window": self.controller.get_active_window().get("title", ""),
                     }
 
@@ -1336,11 +1489,10 @@ class OSExecutor:
                     if final_window.get("hwnd") != before_window.get("hwnd") or not self._same_location(match, refreshed):
                         raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                     match = refreshed
-                nx, ny = match["x"], match["y"]
-                self._notify_point(nx, ny, "click_element")
+                nx, ny, guard = self._prepare_named_click(query, match, before_window.get("hwnd"), name)
                 px, py = self.controller.click(
                     nx, ny, button="left", clicks=clicks,
-                    before_press=self._named_guard(query, match, before_window.get("hwnd")),
+                    before_press=guard,
                 )
                 fe = self._safe_focused_element(timeout_s=0.12)
                 focus_match = self._bind_click(input_hwnd, fe, target=match)
@@ -1371,6 +1523,7 @@ class OSExecutor:
                     "y": ny,
                     "element_name": match["name"],
                     "control_type": match["control_type"],
+                    **self._read_control_change(match, input_hwnd),
                     "active_window": self.controller.get_active_window().get("title", ""),
                     "focused_element": fe,
                     "focus_matched": focus_match,
@@ -1425,6 +1578,7 @@ class OSExecutor:
                 }
                 if name == "click_id":
                     result_ok["focus_matched"] = focus_match
+                    result_ok.update(self._read_control_change(vars(el), input_hwnd))
                 if fe is not None:
                     result_ok["focused_element"] = fe
                 return result_ok

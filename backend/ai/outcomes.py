@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 
 from backend.telemetry import trace
+from backend.os_control.intent import click_label, matches_label
 
 
 _DARK_MODE_GOAL_RE = re.compile(
@@ -48,6 +49,8 @@ class ActionOutcome:
             effect, reason = "verified", result["state"]
         elif tool == "scroll" and result.get("effect_verified") is True:
             effect, reason = "verified", "pane_moved"
+        elif tool in {"click_id", "click_element"} and result.get("observed_state"):
+            effect, reason = "verified", "control_state_changed"
         elif tool in {"click_id", "click_element", "click"} and result.get("focus_matched"):
             effect, reason = "verified", "field_focused"
         elif tool == "focus_window" and result.get("effect_verified") is True:
@@ -64,6 +67,12 @@ class ActionOutcome:
         if self.effect != "verified":
             return False
         request = " ".join(goal.casefold().split())
+        if self.reason == "control_state_changed":
+            label = click_label(goal)
+            return bool(label and matches_label(label, result.get("element_name", ""))
+                        and active.get("hwnd") == result.get("control_hwnd")
+                        and active.get("title") == result.get("active_window")
+                        and not request.startswith(("select ", "right ", "double ")))
         if self.tool == "setting_control":
             if result.get("verified") is not True or result.get("setting") != "apps_theme":
                 return False

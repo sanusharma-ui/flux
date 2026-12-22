@@ -60,6 +60,45 @@ class SpeechRecognitionTests(unittest.TestCase):
                 self.assertEqual(speech.listen_command(), "")
                 transcribe.assert_not_called()
 
+    def test_quiet_recording_is_amplified_before_transcription(self):
+        audio = np.full(16000, 0.002, dtype=np.float32)
+        with patch.object(speech, "_record_audio", return_value=audio), \
+             patch.object(speech, "_transcribe_audio", return_value="open") as transcribe:
+            self.assertEqual(speech.listen_command(), "open")
+        self.assertAlmostEqual(float(transcribe.call_args.args[0][0]), 0.016, places=4)
+
+    def test_quiet_short_utterance_stops_without_waiting_for_timeout(self):
+        rate = 16000
+        class QuietStream:
+            def __enter__(self):
+                self.reads = 0
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, frames):
+                self.reads += 1
+                level = 90 if self.reads <= 3 else 12
+                return np.full((frames, 1), level, dtype=np.int16), False
+
+        with patch.object(sd, "InputStream", return_value=QuietStream()):
+            audio, reason = speech._record_stream_vad(sd, device=1, native_rate=rate, duration=6)
+        self.assertEqual(reason, "vad_silence")
+        self.assertAlmostEqual(len(audio) / rate, 0.8)
+
+    def test_steady_low_noise_and_one_spike_do_not_trigger_transcription(self):
+        stream = Mock()
+        def read(frames):
+            level = 900 if stream.read.call_count == 5 else 80
+            return np.full((frames, 1), level, dtype=np.int16), False
+        stream.read.side_effect = read
+        with patch.object(sd, "rec", lambda *args, **kwargs: self.fail("unexpected fallback")), \
+             patch.object(sd, "InputStream") as source, patch.object(speech, "_transcribe_audio") as transcribe:
+            source.return_value.__enter__.return_value = stream
+            self.assertEqual(speech.listen_command(), "")
+            transcribe.assert_not_called()
+
     def test_rejects_unbounded_recording_time(self):
         with self.assertRaisesRegex(ValueError, "between 0 and 15"):
             speech.listen_command(100)

@@ -10,6 +10,7 @@ import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backend.os_control.observation import observe, ObservationError
+from backend.os_control.intent import click_label, check_click
 from backend.control import TaskState
 
 from backend.knowledge import EpisodicMemory, format_playbook_hints
@@ -309,6 +310,7 @@ class VisionControlEngine:
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
         state = task_state or TaskState.start(user_goal, max_steps=limit)
+        requested = click_label(user_goal)
         action_history: List[str] = list(state.completed_steps[-6:])
         browser_info = None
         self.os_executor.reset_input_binding()
@@ -339,6 +341,14 @@ class VisionControlEngine:
 
             # 1. Observe window context, build Set-of-Mark grounding map, and capture annotated frame
             active_info = self.os_executor.controller.get_active_window() or {}
+            if active_info.get("title") == "FLUX HUD":
+                # The working event asks Electron to release the composer.
+                self._emit_step("Inspecting the active window…")
+                for _ in range(10):
+                    self.safety.sleep_interruptible(0.05)
+                    active_info = self.os_executor.controller.get_active_window() or {}
+                    if active_info.get("hwnd") and active_info.get("title") != "FLUX HUD":
+                        break
             active_win = str(active_info.get("title", "") or "") or "(none)"
             raw_wins = self.os_executor.controller.list_windows(limit=12)
             open_wins = [str(w["title"]) for w in raw_wins]
@@ -353,7 +363,7 @@ class VisionControlEngine:
                     self.screen,
                     self.grounder,
                     active=active_info,
-                    goal=user_goal,
+                    goal=requested or user_goal,
                     force_ocr=(consecutive_noops == 1 or state.force_alternate_observation),
                 )
             except ObservationError as exc:
@@ -531,6 +541,8 @@ class VisionControlEngine:
                 elif verified:
                     if action.tool == "focus_window":
                         final_reply = "Window focus confirmed."
+                    elif action.reason == "control_state_changed":
+                        final_reply = f"{result['element_name']} is now {result['observed_state']}."
                     elif action.tool == "setting_control":
                         final_reply = str(result.get("detail") or "Setting updated and verified.")
                     else:
@@ -621,7 +633,16 @@ class VisionControlEngine:
                     break
 
                 target_sig = state.target_signature(tool_name, args)
-                if state.is_strategy_blocked(tool_name, target_sig, obs_sig):
+                evidence = obs_sig
+                if tool_name in {"click_id", "type_into_id"}:
+                    element = snapshot.get(args.get("id"))
+                    if element:
+                        # Badge numbers and unrelated tag counts change every scan.
+                        identity = (element.control_type, element.name, element.automation_id, element.dialog)
+                        target_sig = f"control={hash(identity):x}"
+                        evidence = (snapshot.hwnd, snapshot.current_url, snapshot.dialog_visible,
+                                    element.x // 10, element.y // 10)
+                if state.is_strategy_blocked(tool_name, target_sig, evidence):
                     msg = (
                         f"Blocked repeated failing strategy {tool_name}({target_sig}) on unchanged screen evidence. "
                         "Choose a different method or stop."
@@ -665,7 +686,9 @@ class VisionControlEngine:
                         break
 
                 with trace_attempt() as attempt_id:
-                    result = self.os_executor.execute(tool_name, args)
+                    result = check_click(requested, tool_name, args, snapshot)
+                    if result is None:
+                        result = self.os_executor.execute(tool_name, args)
                     if tool_name in _MUTATING_VERIFY_TOOLS:
                         outcome = ActionOutcome.record(tool_name, result, mode="vision", attempt_id=attempt_id)
                         attempts.append((outcome, result))
@@ -687,6 +710,8 @@ class VisionControlEngine:
                     state.record_completed_step(tool_name, summary)
                     history_entry = f"Step {step}: {summary}"
                     if tool_name == "find_ui_elements":
+                        if result.get("scan_truncated"):
+                            history_entry += " (partial scan, inspect the current frame before choosing a target)"
                         preview = format_elements_preview(result.get("elements"))
                         if preview:
                             history_entry += f" -> {preview}"
@@ -715,10 +740,12 @@ class VisionControlEngine:
                         tool=tool_name,
                         target=target_sig,
                         error=str(err),
-                        obs_sig=obs_sig,
+                        obs_sig=evidence,
                         dialog_visible=snapshot.dialog_visible,
                     )
                     history_entry = f"Step {step}: {tool_name} FAILED ({err})"
+                    if result.get("recovery"):
+                        history_entry += f" | {result['recovery']}"
                     avail = format_elements_preview(result.get("available_elements"), limit=6)
                     if avail:
                         history_entry += f" | available: {avail}"

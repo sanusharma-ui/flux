@@ -207,6 +207,31 @@ class VisionControlEngineTests(unittest.TestCase):
         self.assertIn("WARNING — NO VISUAL CHANGE", prompts[1])
         self.assertIn("RECOVERY HINT", prompts[2])
 
+    def test_wrong_named_click_stops_following_input(self):
+        engine, ctrl, prompts, *_ = self._setup_engine([
+            ([("click_id", {"id": 1}), ("type_text", {"text": "hello"})], ""),
+            ([("click_id", {"id": 2})], ""), ([], "Done")])
+        result = engine.run("click on Profile")
+        self.assertIn("Requested label", prompts[1])
+        ctrl.click.assert_called_once()
+        self.assertEqual(ctrl.click.call_args.args[:2], (45, 615))
+        self.assertEqual(result.status, "unknown")
+
+    def test_same_occluded_row_cannot_loop_by_changing_badge(self):
+        row = dict(name="unread, Team Updates , Weekly news", control_type="DataItem",
+                   x=450, y=550, width=550, height=30)
+        engine, ctrl, *_ = self._setup_engine([
+            ([("click_id", {"id": i})], "") for i in (1, 2, 3)
+        ], elements=[row])
+        inspector = engine.os_executor.ui_inspector
+        scans = iter([[row] + [dict(row, name=f"Other {n}", y=50 + 80*n) for n in range(i)]
+                      for i in range(3)])
+        inspector._element_provider = lambda _: next(scans)
+        inspector._point_provider = lambda x, y: [dict(name="Editor preview", control_type="TabItem")]
+        result = engine.run("click Team Updates")
+        self.assertIn("Blocked repeated", result.history_summary)
+        ctrl.click.assert_not_called()
+
     def test_zoom_region_attaches_high_res_crop_to_next_step(self):
         responses = [
             ([("zoom_region", {"x": 45, "y": 615, "width": 200, "height": 200})], ""),

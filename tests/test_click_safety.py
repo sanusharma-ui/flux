@@ -179,6 +179,64 @@ class ClickSafetyTests(TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(self.flags)
 
+    def test_exact_link_beats_partial_button(self):
+        link = dict(name="Export", control_type="Hyperlink", x=500, y=500, width=50, height=25)
+        self.hit = [link]
+        self.inspector._element_provider = lambda _: [link, dict(link, name="Export all", control_type="Button", x=700)]
+        result = self.executor.execute("click_element", {"query": "Export", "control_type": "Button"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["control_type"], "Hyperlink")
+
+    def test_named_row_avoids_nested_button_and_checks_hover(self):
+        row = dict(name="Projects", control_type="ListItem", x=500, y=500, width=200, height=35)
+        self.inspector._element_provider = lambda _: [row]
+        self.inspector._point_provider = lambda x, y: [row] if x < 480 else self.hit
+        result = self.executor.execute("click_element", {"query": "Projects"})
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(400 < result["x"] < 480)
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+        self.flags.clear()
+        def cover(*args):
+            self.inspector._point_provider = lambda x, y: self.hit
+            return 500, 500
+        self.ctrl.move.side_effect = cover
+        self.assertFalse(self.executor.execute("click_element", {"query": "Projects"})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_deep_search_result_survives_named_and_container_checks(self):
+        row = dict(name="Reports", control_type="Hyperlink", x=500, y=500, width=80, height=30)
+        self.inspector._element_provider = lambda timeout: [row] if timeout >= 0.7 else []
+        self.hit = [dict(name="Demo", control_type="Document")]
+        found = self.executor.execute("find_ui_elements", {"query": "Reports"})
+        self.assertEqual(found["exact_count"], 1)
+        result = self.executor.execute("click_element", {"query": "Reports"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
+    def test_late_exact_label_requires_stable_second_read(self):
+        button = dict(self.hit[0], x=500, y=500, width=40, height=25)
+        for final, expected in [([button], True), ([dict(button, x=600)], False),
+                                ([button, dict(button, x=600)], False)]:
+            with self.subTest(final=final):
+                self.flags.clear()
+                scans = iter([[], [button], final])
+                self.inspector._element_provider = lambda _: next(scans)
+                result = self.executor.execute("click_element", {"query": "Save"})
+                self.assertEqual(result["ok"], expected, result)
+                self.assertEqual(bool(self.flags), expected)
+
+    def test_wide_row_uses_verified_interior_not_covering_preview(self):
+        row = GroundedElement(1, "unread, Workshop , Details", "DataItem", 500, 500, 500, 32)
+        self.executor.set_grounding(GroundingSnapshot((row,), hwnd=7))
+        self.inspector._point_provider = lambda x, y: (
+            [vars(row)] if 380 < x < 420 else [dict(name="Editor preview", control_type="TabItem")])
+        self.ctrl.move.return_value = (400, 500)
+        self.ctrl.get_cursor_pos.return_value = (400, 500)
+        result = self.executor.execute("click_id", {"id": 1})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["x"], 400)
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
     def test_small_layout_jitter_uses_fresh_center(self):
         original = dict(self.hit[0], x=498, y=500, width=40, height=25)
         self.inspector.resolve_element = Mock(side_effect=[original, dict(original, x=500)])
@@ -226,4 +284,44 @@ class ClickSafetyTests(TestCase):
         self.assertTrue(screen.unchanged_detail(500, 500))
         img.putpixel((50, 50), (0, 0, 0))
         self.assertFalse(self.executor.execute("click", {"x": 500, "y": 500})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_winui_group_wrapper_allows_verified_click_across_tools(self):
+        card = dict(name="Colors", control_type="Button", x=500, y=500, width=260, height=64)
+        self.inspector._element_provider = lambda _: [card]
+
+        # 1) Leaf Text inside Group wrapper inside Button ancestor (typical WinUI 3 Settings card)
+        self.hit = [
+            {"name": "Accent color, transparency", "control_type": "Text"},
+            {"name": "", "control_type": "Group"},
+            {"name": "Colors", "control_type": "Button"},
+        ]
+        self.executor.set_grounding(GroundingSnapshot((GroundedElement(1, "Colors", "Button", 500, 500, 260, 64),), hwnd=7))
+        self.assertTrue(self.executor.execute("click_id", {"id": 1})["ok"])
+        self.flags.clear()
+
+        # 2) Pure Group/Pane container hit from ElementFromPoint confirmed by fresh UIA scan
+        self.hit = [{"name": "", "control_type": "Group"}]
+        self.executor.set_grounding(GroundingSnapshot((GroundedElement(2, "Colors", "Button", 500, 500, 260, 64),), hwnd=7))
+        self.assertTrue(self.executor.execute("click_id", {"id": 2})["ok"])
+        self.flags.clear()
+        self.executor.set_grounding(GroundingSnapshot((GroundedElement(3, "Colors", "Button", 500, 500, 260, 64),), hwnd=7))
+        self.assertTrue(self.executor.execute("click", {"x": 500, "y": 500})["ok"])
+        self.flags.clear()
+        self.assertTrue(self.executor.execute("click_element", {"query": "Colors"})["ok"])
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
+    def test_composite_row_prefix_matches_unique_chat_row_only(self):
+        row = dict(name="Yash, 8:01 PM, Hello bhai", control_type="ListItem", x=500, y=500, width=240, height=56)
+        self.inspector._element_provider = lambda _: [row]
+        self.hit = [{"name": "", "control_type": "Group"}, {"name": row["name"], "control_type": "ListItem"}]
+        res = self.executor.execute("click_element", {"query": "Yash"})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
+        # Ambiguous duplicate rows with the same prefix must still be rejected
+        self.flags.clear()
+        row2 = dict(name="Yash, Yesterday, Ok", control_type="ListItem", x=500, y=600, width=240, height=56)
+        self.inspector._element_provider = lambda _: [row, row2]
+        self.assertFalse(self.executor.execute("click_element", {"query": "Yash"})["ok"])
         self.assertFalse(self.flags)

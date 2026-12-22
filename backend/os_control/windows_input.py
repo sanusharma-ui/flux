@@ -409,6 +409,9 @@ class WindowsController:
             )
         elif not hit["hwnd"] or (hit["hwnd"] != hit["foreground"] and not same_process):
             reason = "Target point is outside the foreground window or covered by another window. Focus the intended app and inspect again."
+            if hit.get("title"):
+                reason += (f" Window under pointer: {str(hit['title'])[:160]!r}. "
+                           "Use focus_window only if this is the intended app, then find_ui_elements again.")
         trace("OS", "pointer_target", reason or "Target belongs to foreground window", level="warn" if reason else "info",
               meta={"x": nx, "y": ny, **hit, "accepted": not bool(reason)})
         if reason:
@@ -762,7 +765,9 @@ class WindowsController:
         buf = ctypes.create_unicode_buffer(length + 1)
         self.user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if not title:
+        if hwnd == self._hud_handle():
+            title = "FLUX HUD"
+        elif not title:
             ui_pid = os.environ.get("FLUX_UI_PID", "")
             if ui_pid and str(self._window_pid(hwnd)) == ui_pid:
                 title = "FLUX HUD"
@@ -1095,7 +1100,8 @@ class WindowsController:
         parsed = urlparse(clean)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise SafetyViolation(f"Only valid http/https URLs are allowed (got {url!r}).")
-        webbrowser.open(clean, new=2)
+        if not webbrowser.open(clean, new=2):
+            raise RuntimeError("The default browser did not accept the URL.")
         return clean
 
     def wait(self, seconds: float) -> float:

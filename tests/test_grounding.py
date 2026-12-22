@@ -197,6 +197,31 @@ class GroundedExecutorTests(unittest.TestCase):
                 self.assertFalse(ctrl.type_text.call_args.kwargs.get("press_enter"))
             self.assertNotIn(("enter",), [c.args for c in ctrl.press_key.call_args_list])
 
+    def test_resized_search_field_must_retain_its_windows_identity(self):
+        field = dict(name="Search", control_type="ComboBox", x=453, y=427, width=300, height=30,
+                     runtime_id=(7, 91), is_password=False, editable=True)
+        for identity, expected in [((7, 91), True), ((7, 92), False), ((), False)]:
+            with self.subTest(identity=identity):
+                exe, ctrl, *_ = self._make_executor([field], {(453, 427): [field]})
+                exe.ui_inspector._focused_provider = lambda _: dict(field, x=466, runtime_id=identity)
+                res = exe.execute("type_into_id", {"id": 1, "text": "sample", "press_enter": True})
+                self.assertEqual(res["ok"], expected, res)
+                self.assertEqual(ctrl.type_text.called, expected)
+                self.assertEqual(ctrl.press_key.called, expected)
+
+    def test_shortcut_waits_for_new_field_before_typing(self):
+        old = dict(name="Search", control_type="Edit", x=300, y=400, editable=True, is_password=False)
+        bar = dict(old, name="Address", x=500, y=70, runtime_id=(1, 35))
+        exe, ctrl, *_ = self._make_executor([old])
+        ctrl.hotkey.return_value = ["ctrl", "l"]
+        reads = iter([old, bar, bar])
+        exe.ui_inspector._focused_provider = lambda _: next(reads, bar)
+        self.assertTrue(exe.execute("hotkey", {"keys": ["ctrl", "l"]})["ok"])
+        self.assertTrue(exe.execute("type_text", {"text": "sample"})["ok"])
+        exe.ui_inspector._focused_provider = lambda _: dict(bar, runtime_id=(1, 36))
+        self.assertFalse(exe.execute("type_text", {"text": "more"})["ok"])
+        ctrl.type_text.assert_called_once()
+
     def test_type_into_id_clears_and_blocks_password_fields(self):
         elements = [
             {"name": "Search", "control_type": "Edit", "x": 300, "y": 100, "width": 200, "height": 30},

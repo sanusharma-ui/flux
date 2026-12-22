@@ -215,6 +215,7 @@ class TaskState:
             self.replanning_enabled = False
         elif dialog_visible or any(tok in low for tok in ("dialog", "popup", "covered", "occluded")):
             cause = "overlay"
+            self.force_alternate_observation = True
         elif any(tok in low for tok in ("loading", "pending", "still loading")):
             cause = "transient_wait"
         elif any(tok in low for tok in ("not in the latest", "not found", "no unambiguous", "missing", "no longer visible")):
