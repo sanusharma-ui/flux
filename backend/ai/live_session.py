@@ -12,7 +12,7 @@ import numpy as np
 
 from backend import config
 from backend.ai.outcomes import ActionOutcome
-from backend.os_control.browser_actions import BROWSER_RULE
+from backend.browser_engine.browser_actions import BROWSER_RULE
 from backend.os_control.settings import SETTING_RULE
 from backend.personality import LIVE_STYLE
 from backend.os_control import (
@@ -65,6 +65,7 @@ CORE RULES:
 2. COORDINATE GRID & PRECISION: Every video frame has a normalized 0..1000 coordinate grid drawn along the edges (`100` to `900`), where (0, 0) is top-left and (1000, 1000) is bottom-right. Use the edge grid ticks and lines to pinpoint exact (x, y) centers whenever clicking by coordinates.
 3. DUAL MODE (ACTION vs. VISUAL GUIDANCE):
    - MULTI-STEP TASKS: Work toward the requested end state one transition at a time. After each click inspect the fresh frame and visible_controls, starting with new_control_ids. Check the active dialog, required fields and validation errors before choosing the next action. A delivered click or a changed screen does not prove success. If loading, wait and inspect again. Never resubmit blindly. For account creation distinguish registration from signing in with an existing account, use only user-authorized details, and report completion only with visible confirmation. Pause for missing details or user-only verification.
+   - PAGEMAP REGIONS & HIDDEN TARGETS: Inspect region headers (`[MODAL / DIALOG]`, `[BROWSER CHROME]`, `[NAVIGATION / SIDEBAR]`, `[HEADER]`, `[MAIN CONTENT]`) in `visible_controls` so you never confuse browser chrome with page navigation or static headings (`[STATIC TEXT / CONTEXT]`) with clickable links. If a requested item is not visible, check for a collapsed menu (`expanded=false`), scroll the right region, or use `Ctrl+F` instead of guessing blind clicks.
    - NUMBERED CONTROLS: If find_ui_elements returns a matching click_id, use click_id(id) directly. Use click_id(id) on the latest numbered badge matching the intended control. Never click the badge coordinates themselves. Use type_into_id only for a verified input. Old ids expire. After a rejection inspect the new frame, switch to a matching id or find_ui_elements, and never retry nearby guessed coordinates. Stop and ask if the target stays ambiguous.
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
@@ -166,7 +167,7 @@ class GeminiLiveSession:
             diff_threshold=2.2,
         )
         self.os_executor = os_executor.for_screen(self.screen)
-        self._grounder = ScreenGrounder(self.os_executor.ui_inspector, max_elements=48, timeout_s=0.35,
+        self._grounder = ScreenGrounder(self.os_executor.ui_inspector, max_elements=80, timeout_s=0.55,
                                          browser_bridge=self.os_executor.browser.bridge)
         self._ids = count(1)
         self._target_query = ""
@@ -1187,7 +1188,7 @@ class GeminiLiveSession:
                                             result.update(ok=False, elements=[], count=0, exact_count=0,
                                                           error="Window changed during search. Inspect the new screen.",
                                                           active_window=snap.window_title)
-                                        result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                        result["visible_controls"] = snap.to_prompt_table(limit=80)
                                         result["scan_truncated"] = snap.truncated or result.get("scan_truncated", False)
                                 except Exception as exc:
                                     result["recovery"] = "Refresh the screen before acting on search results."
@@ -1271,7 +1272,7 @@ class GeminiLiveSession:
                                 result["scan_truncated"] = snap.truncated or result.get("scan_truncated", False)
                                 result["active_window"] = snap.window_title
                                 if name in {"open_url", "open_app", "focus_window"}:
-                                    result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                    result["visible_controls"] = snap.to_prompt_table(limit=80)
                                     result["next_step"] = ("Verify active_window and the visible controls match the requested "
                                                            "destination. If not, list_windows then focus_window before clicking.")
                                 if name in _COORDINATE_CLICKS | {"click_id", "click_element"} and result.get("ok"):
@@ -1281,7 +1282,7 @@ class GeminiLiveSession:
                                     result["visible_controls"] = "\n".join(el.describe() for el in ordered)
                                     result["next_step"] = "Check the expected outcome on the fresh screen before continuing."
                                 elif not result.get("ok"):
-                                    result["visible_controls"] = snap.to_prompt_table(limit=48)
+                                    result["visible_controls"] = snap.to_prompt_table(limit=80)
                                     self._attach_badges(result.get("available_elements", []))
                                     if name in {"type_text", "type_into_id"}:
                                         result["recovery"] = ("Check for partial text before retrying. Select the intended "

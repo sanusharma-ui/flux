@@ -2,7 +2,7 @@
 
 from copy import copy
 import os
-from backend.os_control.browser_actions import BrowserActions, BROWSER_TOOL
+from backend.browser_engine.browser_actions import BrowserActions, BROWSER_TOOL
 from backend.os_control.settings import SettingsController, SETTING_TOOL
 import time
 import re
@@ -368,7 +368,7 @@ class OSExecutor:
         screen: Optional[ScreenCapture] = None,
     ):
         self.safety = safety or (controller.safety if controller else SafetyGuard())
-        self.browser = BrowserActions()
+        self.browser = BrowserActions(error_cls=SafetyViolation)
         self.settings = SettingsController(sleep_fn=self.safety.sleep_interruptible)
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point

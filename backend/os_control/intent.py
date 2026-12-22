@@ -42,6 +42,13 @@ def check_click(label, tool, args, snap):
         return None
     candidates = [el for el in snap.elements if el.enabled and matches_label(label, el.name)] if snap else []
     if len(candidates) > 1:
+        interactive_candidates = [
+            el for el in candidates
+            if getattr(el, "interactive", True) and el.control_type not in {"Text", "Image"}
+        ]
+        if interactive_candidates:
+            candidates = interactive_candidates
+    if len(candidates) > 1:
         return {"ok": False, "action": tool, "target_status": "ambiguous",
                 "error": "More than one visible control matches the requested name. No input sent.",
                 "recovery": "Ask which matching item the user means before clicking."}

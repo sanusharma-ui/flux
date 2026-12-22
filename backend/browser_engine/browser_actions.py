@@ -6,8 +6,8 @@ import secrets
 import threading
 import time
 
-from backend.os_control.browser_bridge import BrowserCdpBridge
-from backend.os_control.safety import SafetyViolation
+from backend.browser_engine.browser_bridge import BrowserCdpBridge
+from backend.browser_engine.models import BrowserSafetyError
 
 
 BROWSER_TOOL = {
@@ -38,8 +38,9 @@ if not (os.getenv("FLUX_CDP_SESSION") and os.getenv("FLUX_CDP_ORIGIN")):
 
 
 class BrowserActions:
-    def __init__(self, bridge=None):
+    def __init__(self, bridge=None, *, error_cls=BrowserSafetyError):
         self.bridge = bridge or BrowserCdpBridge()
+        self._error_cls = error_cls
         self.lock = threading.RLock()
         self.pending = None
         self.completed = False
@@ -63,6 +64,8 @@ class BrowserActions:
         return os.getenv("FLUX_CDP_ACTIONS") == "1"
 
     def run(self, params, snapshot, guard):
+        SafetyViolation = self._error_cls
+
         op = params.get("operation")
         if op not in ("inspect", "focus", "fill", "select", "activate") or set(params) - {"operation", "ref"}:
             raise SafetyViolation("Unsupported browser request.")

@@ -28,7 +28,7 @@ from backend.os_control import (
 )
 from backend.telemetry import trace, trace_attempt
 from backend.ai.outcomes import ActionOutcome
-from backend.os_control.browser_actions import BROWSER_RULE
+from backend.browser_engine.browser_actions import BROWSER_RULE
 from backend.os_control.settings import SETTING_RULE
 
 
@@ -79,7 +79,8 @@ CORE RULES:
 0. TARGET WINDOW: Use list_windows to distinguish minimized, restored and maximized windows. Focus minimized apps. If the visible target window is too small to expose controls, call maximize_window with its exact title and inspect the new layout before clicking. Resolve the user's intended application before acting. FLUX chat is not the task target. Use list_windows and focus_window when needed, then inspect a fresh screen. Scroll requires the exact target_window title and coordinates inside its intended content pane, not its toolbar or navigation sidebar. If pointer_target rejects an action, re-observe and choose the correct app/pane rather than repeating the same coordinates.
 1. LANGUAGE & BREVITY: The user speaks English, Hindi, or Hinglish. Reply concisely in the user's language (1 short sentence) for low latency and ignore faint background noise or unclear murmurs.
 2. TARGETING PRIORITY (HIGHEST ACCURACY FIRST):
-   - FIRST: Use `click_id(id)` or `type_into_id(id, text)` whenever the intended button, link, icon, tab, menu, or text field has a numbered `[id]` tag on the screenshot / Visible UI Elements table. Never guess pixel coordinates when a numbered `[id]` exists!
+   - FIRST: Use `click_id(id)` or `type_into_id(id, text)` whenever the intended button, link, icon, tab, menu, or text field has a numbered `[id]` tag on the screenshot / PageMap. Read region headers (`[MODAL / DIALOG]`, `[BROWSER CHROME]`, `[NAVIGATION / SIDEBAR]`, `[HEADER]`, `[MAIN CONTENT]`, `[FOOTER]`) to distinguish page navigation from browser tabs or static headings (`[STATIC TEXT / CONTEXT]`). Never guess pixel coordinates when a numbered `[id]` exists!
+   - HIDDEN / COLLAPSED TARGETS: If the requested destination or control is not visible in the PageMap, do NOT click random elements — first check for a collapsed menu/sidebar (`expanded=false`), scroll the intended region (`[NAVIGATION / SIDEBAR]` vs `[MAIN CONTENT]`), or use `Ctrl+F` / site search.
    - SECOND: Use `click_element(query)` or `find_ui_elements(query)` for named controls not in the top table.
    - THIRD: If a target is a tiny or unlabeled custom icon without a `[id]` tag, call `zoom_region(x, y)` to inspect it at 4x resolution before clicking.
    - LAST RESORT: Use grid-guided `click(x, y)` using the 0..1000 coordinate grid (`100` to `900`) on the frame edges.
@@ -452,9 +453,9 @@ class VisionControlEngine:
                     f"User correction for this decision only (ephemeral — do not treat as a permanent rule): {ephemeral_correction}"
                 )
 
-            if len(snapshot) > 0:
+            if len(snapshot) > 0 or snapshot.page_summary:
                 lines.append(
-                    f"Visible UI elements in active window ({len(snapshot)} tagged — prefer click_id / type_into_id):\n"
+                    f"PageMap — Visible UI elements in active window ({len(snapshot)} tagged — prefer click_id / type_into_id):\n"
                     + snapshot.to_prompt_table(limit=80)
                 )
             if prior_context:

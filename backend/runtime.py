@@ -102,6 +102,7 @@ class Runtime(QObject):
             self._raw_emit(event)
 
     def reload(self):
+        os.environ.setdefault("FLUX_CDP_READONLY", "1")
         if self.live_session is not None or self.live_active:
             self.stop_live(emit_message=False)
         self.safety = SafetyGuard(

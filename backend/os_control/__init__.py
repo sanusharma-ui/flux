@@ -1,6 +1,6 @@
 """Windows full PC-control engine: screen capture, native input, window control, UI Automation, and safety."""
 
-from backend.os_control.browser_bridge import BrowserCdpBridge
+from backend.browser_engine.browser_bridge import BrowserCdpBridge
 from backend.os_control.executor import GROUNDED_TOOL_DECLARATIONS, OSExecutor, TOOL_DECLARATIONS
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot, ScreenGrounder
 from backend.os_control.ocr_grounder import WindowsOcrGrounder

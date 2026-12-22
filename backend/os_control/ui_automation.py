@@ -1053,6 +1053,7 @@ class UIAutomationInspector:
                     p_root = ctypes.c_void_p()  # ownership transferred to queue
                     visited = 0
                     turn = 0
+                    has_document = False
 
                     while (queue or content_queue) and visited < self.max_nodes:
                         if time.monotonic() >= deadline:
@@ -1079,6 +1080,7 @@ class UIAutomationInspector:
                                     child_clip = _intersect_rects(clip, rect)
                                 if ct_name == "Document":
                                     child_in_doc = True
+                                    has_document = True
                                     # Page content is only visible inside the document viewport.
                                     child_clip = _intersect_rects(clip, rect)
                                 # Offscreen subtrees (scrolled-away lists, hidden panels) are skipped
@@ -1111,6 +1113,13 @@ class UIAutomationInspector:
                                             if not dup:
                                                 seen_keys.append((lbl_l, ct_name, nx, ny))
                                                 st = "" if is_password else _extract_setting_state(elem_ptr, ct_name, cached=use_cache)
+                                                region = ""
+                                                if dialog:
+                                                    region = "modal"
+                                                elif in_doc:
+                                                    region = "nav" if ct_name in {"MenuItem", "TreeItem", "TabItem"} else "page"
+                                                elif has_document or ct_name == "TabItem":
+                                                    region = "browser_chrome"
                                                 entry_dict: Dict[str, Any] = {
                                                     "name": label,
                                                     "control_type": ct_name,
@@ -1123,7 +1132,10 @@ class UIAutomationInspector:
                                                     "enabled": enabled,
                                                     "automation_id": auto_id,
                                                     "dialog": dialog,
+                                                    "interactive": ct_name not in {"Text", "Image", "StatusBar", "Separator", "ToolTip", "Header", "TitleBar", "ProgressBar", "ScrollBar"},
                                                 }
+                                                if region:
+                                                    entry_dict["region"] = region
                                                 if st:
                                                     entry_dict["state"] = st
                                                 if ct_name in {"Edit", "ComboBox", "Document"}:

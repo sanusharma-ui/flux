@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, ScreenGrounder, UIAutomationInspector
-from backend.os_control.browser_bridge import BrowserCdpBridge
+from backend.browser_engine.browser_bridge import BrowserCdpBridge
 from backend.os_control.observation import ObservationError, observe
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.windows_input import WindowsController

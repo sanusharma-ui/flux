@@ -15,12 +15,12 @@ import requests
 
 from unittest.mock import patch
 
-from backend.os_control.browser_bridge import BrowserCdpBridge
+from backend.browser_engine.browser_bridge import BrowserCdpBridge
 
 
 def test_unapproved_session_never_reads_tabs(monkeypatch):
     monkeypatch.delenv("FLUX_CDP_SESSION", raising=False)
-    with patch("backend.os_control.browser_bridge.requests.get") as get:
+    with patch("backend.browser_engine.browser_bridge.requests.get") as get:
         assert BrowserCdpBridge().inspect_active_tab("Test - Chrome") == ("", [])
         get.assert_not_called()
 
@@ -33,7 +33,7 @@ def test_ambiguous_foreground_rejected(monkeypatch):
     with patch.object(BrowserCdpBridge, "_get", side_effect=[
         {"webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/fixture"}, pages
     ]), patch(
-        "backend.os_control.browser_bridge._cdp_ws_eval",
+        "backend.browser_engine.browser_bridge._cdp_ws_eval",
         return_value=dict(focused=True, url="http://localhost/", origin="http://localhost",
                           frame=("id","loader","http://localhost/"), title="Test")
     ):
@@ -193,8 +193,9 @@ def test_real_form(browser, monkeypatch):
 
 
 def test_real_challenge(browser, monkeypatch):
-    from backend.os_control.browser_actions import BrowserActions
-    from backend.os_control import GroundingSnapshot, SafetyViolation
+    from backend.browser_engine.browser_actions import BrowserActions
+    from backend.browser_engine.models import BrowserSafetyError
+    from backend.os_control import GroundingSnapshot
     bridge, writes, *_ = browser
     monkeypatch.setenv("FLUX_CDP_ACTIONS", "1")
     monkeypatch.setenv("FLUX_CDP_ACTIVATE", "Create account")
@@ -215,14 +216,15 @@ def test_real_challenge(browser, monkeypatch):
     result = adapter.run({"operation":"activate", "ref":button}, snap, lambda: None)
     assert result["state"] == "needs_user"
     assert adapter.handoff
-    with pytest.raises(SafetyViolation):
+    with pytest.raises(BrowserSafetyError):
         adapter.run({"operation":"activate", "ref":button}, snap, lambda: None)
     assert not writes
 
 def test_lost_activation_response_keeps_lock(monkeypatch):
     from unittest.mock import Mock
-    from backend.os_control import GroundingSnapshot, SafetyViolation
-    from backend.os_control.browser_actions import BrowserActions
+    from backend.os_control import GroundingSnapshot
+    from backend.browser_engine.browser_actions import BrowserActions
+    from backend.browser_engine.models import BrowserSafetyError
 
     monkeypatch.setenv("FLUX_CDP_ACTIONS", "1")
     monkeypatch.setenv("FLUX_CDP_ACTIVATE", "Submit")
@@ -241,6 +243,6 @@ def test_lost_activation_response_keeps_lock(monkeypatch):
     bridge.evaluate.side_effect = lose_reply
     params = {"operation": "activate", "ref": "once"}
     assert adapter.run(params, snap, lambda: None)["pending"]
-    with pytest.raises(SafetyViolation):
+    with pytest.raises(BrowserSafetyError):
         adapter.run(params, snap, lambda: None)
     bridge.evaluate.assert_called_once()

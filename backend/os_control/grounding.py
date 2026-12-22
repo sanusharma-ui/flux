@@ -42,6 +42,40 @@ _DEFAULT_COLOUR = (255, 90, 90)
 # Large containers (whole web page / editor) are kept but ranked low and never drawn with a full outline.
 _LARGE_AREA = 250_000  # in 0..1000 x 0..1000 units (25% of the screen)
 
+NON_INTERACTIVE_CONTROL_TYPES = frozenset({
+    "Text", "Image", "StatusBar", "Separator", "ToolTip", "Header", "TitleBar", "ProgressBar", "ScrollBar",
+})
+
+_REGION_ORDER = (
+    "modal",
+    "browser_chrome",
+    "nav",
+    "header",
+    "aside",
+    "form",
+    "main",
+    "page",
+    "footer",
+)
+_REGION_LABELS: Dict[str, str] = {
+    "modal": "MODAL / DIALOG",
+    "browser_chrome": "BROWSER CHROME (Tabs / Address Bar)",
+    "nav": "NAVIGATION / SIDEBAR",
+    "header": "PAGE HEADER",
+    "aside": "SIDEBAR / COMPLEMENTARY",
+    "form": "FORM",
+    "main": "MAIN CONTENT",
+    "page": "PAGE CONTENT",
+    "footer": "FOOTER",
+}
+
+
+def is_interactive_control(control_type: str, source: str = "uia") -> bool:
+    """Return True if a control is actionable rather than static text/decoration."""
+    if source == "ocr":
+        return True
+    return str(control_type or "") not in NON_INTERACTIVE_CONTROL_TYPES
+
 
 @dataclass(frozen=True)
 class GroundedElement:
@@ -60,6 +94,9 @@ class GroundedElement:
     enabled: bool = True
     state: str = ""
     runtime_id: Tuple[int, ...] = ()
+    region: str = ""
+    expanded: Optional[bool] = None
+    interactive: bool = True
 
     @property
     def area(self) -> int:
@@ -70,12 +107,16 @@ class GroundedElement:
         parts = [f"[{self.id}] {self.control_type} {label} @({self.x},{self.y}) {self.width}x{self.height}"]
         if self.state:
             parts.append(f"state={json.dumps(self.state[:24], ensure_ascii=False)}")
+        if self.expanded is not None:
+            parts.append(f"expanded={'true' if self.expanded else 'false'}")
         if self.dialog:
             parts.append(f"dialog={json.dumps(self.dialog[:48], ensure_ascii=False)}")
         if self.help:
             parts.append(f"hint={json.dumps(self.help[:60], ensure_ascii=False)}")
         if self.is_password:
             parts.append("(PASSWORD FIELD - never type)")
+        if not self.interactive:
+            parts.append("(static - not clickable)")
         return " ".join(parts)
 
 
@@ -92,6 +133,7 @@ class GroundingSnapshot:
     candidates: int = 0
     dialog_visible: bool = False
     scan_ms: int = 0
+    page_summary: str = ""
     browser_stamp: Optional[tuple] = field(default=None, repr=False, compare=False)
     document_valid: Optional[Callable[[], bool]] = field(default=None, repr=False, compare=False)
 
@@ -112,9 +154,41 @@ class GroundingSnapshot:
         return max(0.0, time.monotonic() - self.created_at)
 
     def to_prompt_table(self, limit: int = 90) -> str:
-        if not self.elements:
+        if not self.elements and not self.page_summary:
             return ""
-        return "\n".join(el.describe() for el in self.elements[:limit])
+        lines: List[str] = []
+        if self.page_summary:
+            lines.append(f"Page structure: {self.page_summary}")
+
+        subset = list(self.elements[:limit])
+        has_regions = any(el.region for el in subset)
+        if not has_regions:
+            lines.extend(el.describe() for el in subset)
+            return "\n".join(lines)
+
+        actionable = [el for el in subset if el.interactive]
+        static_only = [el for el in subset if not el.interactive]
+
+        buckets: Dict[str, List[GroundedElement]] = {}
+        for el in actionable:
+            reg = el.region or "page"
+            buckets.setdefault(reg, []).append(el)
+
+        ordered_regions = [r for r in _REGION_ORDER if r in buckets] + [
+            r for r in buckets if r not in _REGION_ORDER
+        ]
+        for reg in ordered_regions:
+            header = _REGION_LABELS.get(reg, reg.upper())
+            lines.append(f"## [{header}]")
+            for el in buckets[reg]:
+                lines.append(el.describe())
+
+        if static_only:
+            lines.append("## [STATIC TEXT / CONTEXT]")
+            for el in static_only[:10]:
+                lines.append(el.describe())
+
+        return "\n".join(lines)
 
 
 EMPTY_SNAPSHOT = GroundingSnapshot()
@@ -142,7 +216,12 @@ def _contains(outer: Tuple[float, float, float, float], inner: Tuple[float, floa
 
 def _priority(el: Dict[str, Any], focus_terms: Sequence[str] = ()) -> float:
     ct = str(el.get("control_type", ""))
+    src = str(el.get("source", "uia") or "uia")
     pr = CONTROL_TYPE_PRIORITY.get(ct, 0.5)
+    if is_interactive_control(ct, src):
+        pr += 4.0
+    if el.get("region") in {"nav", "modal", "header"}:
+        pr += 0.75
     w, h = float(el.get("width", 0) or 0), float(el.get("height", 0) or 0)
     if w * h >= _LARGE_AREA:
         pr -= 8.0  # page/editor containers: rarely the intended click target
@@ -205,9 +284,14 @@ def select_elements(
                               _priority(e, focus_terms)), reverse=True)
     kept: List[Dict[str, Any]] = []
     kept_boxes: List[Tuple[float, float, float, float]] = []
+    kept_interactive_names: set[Tuple[str, str]] = set()
     for el in items:
         box = _box(el)
         name_l = str(el.get("name", "")).strip().casefold()
+        dlg = str(el.get("dialog") or "")
+        el_interactive = is_interactive_control(str(el.get("control_type", "")), str(el.get("source", "uia")))
+        if not el_interactive and (name_l, dlg) in kept_interactive_names:
+            continue
         duplicate = False
         for other, obox in zip(kept, kept_boxes):
             # Distinct actions may share a rectangle. Collapse only equivalent
@@ -231,6 +315,8 @@ def select_elements(
             continue
         kept.append(el)
         kept_boxes.append(box)
+        if el_interactive:
+            kept_interactive_names.add((name_l, dlg))
         if len(kept) >= max(1, int(max_elements)):
             break
     if reading_order:
@@ -383,6 +469,13 @@ class ScreenGrounder:
                 enabled=bool(e.get("enabled", True)),
                 state=str(e.get("state") or ""),
                 runtime_id=tuple(e.get("runtime_id") or ()),
+                region=str(e.get("region") or ""),
+                expanded=e.get("expanded") if isinstance(e.get("expanded"), bool) else None,
+                interactive=(
+                    bool(e["interactive"])
+                    if "interactive" in e
+                    else is_interactive_control(str(e.get("control_type", "")), str(e.get("source", "uia")))
+                ),
             )
             for idx, e in enumerate(selected, start=1)
         )
@@ -390,6 +483,7 @@ class ScreenGrounder:
             hwnd_i = int(hwnd or 0)
         except (TypeError, ValueError):
             hwnd_i = 0
+        page_summary = str(getattr(self.browser_bridge, "last_page_summary", "") or "") if current_url else ""
         return GroundingSnapshot(
             elements=elements,
             hwnd=hwnd_i,
@@ -399,6 +493,7 @@ class ScreenGrounder:
             truncated=truncated,
             candidates=len(combined),
             dialog_visible=dialog,
+            page_summary=page_summary,
         )
 
     @staticmethod

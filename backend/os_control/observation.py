@@ -4,7 +4,7 @@ from dataclasses import replace
 import time
 from functools import lru_cache
 
-from backend.os_control.browser_bridge import BrowserCdpBridge
+from backend.browser_engine.browser_bridge import BrowserCdpBridge
 from backend.os_control.grounding import GroundingSnapshot, ScreenGrounder
 from backend.telemetry import trace
 
