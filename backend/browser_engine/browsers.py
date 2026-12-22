@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from backend.browser_engine.models import BrowserDescriptor
+from .models import BrowserDescriptor
 
 
 SUPPORTED_BROWSERS: Tuple[BrowserDescriptor, ...] = (

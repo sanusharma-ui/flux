@@ -9,8 +9,8 @@ import numpy as np
 import sounddevice as sd
 
 from backend import config
-from backend.services import speech_recognition as speech
-from backend.services import whisper_worker
+from backend.voiceEngine import stt as speech
+from backend.voiceEngine import whisper_worker
 
 
 class SpeechRecognitionTests(unittest.TestCase):

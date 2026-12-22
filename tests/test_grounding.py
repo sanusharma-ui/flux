@@ -76,6 +76,8 @@ class GroundingAndZoomTests(unittest.TestCase):
         cdp = BrowserCdpBridge(
             page_provider=lambda title: {
                 "url": "https://www.instagram.com/",
+                "document_id": 1,
+                "focused": True,
                 "elements": [
                     {"name": "Profile", "control_type": "Hyperlink", "x": 45, "y": 615, "width": 120, "height": 40, "source": "cdp"}
                 ],

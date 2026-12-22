@@ -167,7 +167,7 @@ def _transcribe_audio(audio):
             trace(
                 "VOICE",
                 "transcribe_fallback",
-                f"Groq {groq_model} failed ({latency_ms}ms): {exc} — falling back to local faster-whisper",
+                f"Groq {groq_model} failed ({latency_ms}ms): {exc} — trying next fallback",
                 level="warn",
                 meta={
                     "engine": "groq",
@@ -176,7 +176,7 @@ def _transcribe_audio(audio):
                     "error": str(exc),
                 },
             )
-    elif config.GEMINI_API_KEY:
+    if config.GEMINI_API_KEY:
         gemini_model = config.GEMINI_MODEL or "gemini-2.5-flash"
         trace(
             "VOICE",

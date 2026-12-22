@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import requests
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from backend.services.telegram_voice import VoiceTranscriber
+from backend.voiceEngine.telegram_voice import VoiceTranscriber
 from backend.services.screenshot import Screenshot, is_screenshot_request
 
 

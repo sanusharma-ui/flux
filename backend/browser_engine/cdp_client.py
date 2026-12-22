@@ -12,18 +12,12 @@ import time
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlparse
 
-import requests
+from .guardrails import metadata, frame_identity
 
 
 def cdp_http_get(port: int, path: str, *, timeout_s: float = 0.25) -> Any:
     """Query a localhost CDP /json/<path> endpoint without following redirects."""
-    response = requests.get(
-        f"http://127.0.0.1:{int(port)}/json/{path}",
-        timeout=timeout_s,
-        allow_redirects=False,
-    )
-    response.raise_for_status()
-    return response.json()
+    return metadata(port, path, time.monotonic() + timeout_s)
 
 
 def cdp_ws_eval(
@@ -132,7 +126,7 @@ def cdp_ws_eval(
 
         def identity():
             frame = call(1, "Page.getFrameTree")["frameTree"]["frame"]
-            return frame["id"], frame["loaderId"], frame["url"]
+            return frame_identity(frame)
 
         stamp = identity()
         if expected and stamp != expected:

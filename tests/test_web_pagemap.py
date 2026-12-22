@@ -70,6 +70,7 @@ def test_screen_grounder_forwards_cdp_pagemap_metadata():
         page_provider=lambda _title: {
             "url": "https://example.org/workspace",
             "document_id": 12345,
+            "focused": True,
             "headings": ["Workspace"],
             "scrollable": True,
             "scroll_pct": 0,
@@ -186,6 +187,7 @@ def test_inspect_pagemap_and_standalone_package_isolation():
             "url": "https://example.org/app",
             "title": "App",
             "document_id": 42,
+            "focused": True,
             "headings": ["Overview"],
             "scrollable": True,
             "scroll_pct": 10,

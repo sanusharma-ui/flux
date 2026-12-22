@@ -1133,6 +1133,7 @@ class OSExecutor:
                     if (snapshot is None or not snapshot.hwnd or not snapshot.context
                             or context_key(self.controller.get_active_window()) != snapshot.context):
                         raise SafetyViolation("Browser window changed.")
+                    return True
 
                 guard()
                 response = self.browser.run(params, snapshot, guard)

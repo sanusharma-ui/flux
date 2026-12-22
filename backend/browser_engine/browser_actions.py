@@ -6,8 +6,9 @@ import secrets
 import threading
 import time
 
-from backend.browser_engine.browser_bridge import BrowserCdpBridge
-from backend.browser_engine.models import BrowserSafetyError
+from .browser_bridge import BrowserCdpBridge
+from .models import BrowserSafetyError
+from .guardrails import verify_policy
 
 
 BROWSER_TOOL = {
@@ -64,15 +65,45 @@ class BrowserActions:
         return os.getenv("FLUX_CDP_ACTIONS") == "1"
 
     def run(self, params, snapshot, guard):
+        # Use one shared instance per authorized session. Reject concurrent/reentrant runs.
+        with self.lock:
+            if getattr(self, "_running", False):
+                raise self._error_cls("Reentrant browser request.")
+            self._running = True
+            try:
+                return self._run_locked(params, snapshot, guard)
+            finally:
+                self._running = False
+
+    def _policy(self, op):
+        try:
+            verify_policy(os.environ, session=self.bridge.session, origin=self.bridge.origin,
+                          port=self.bridge.port, mutation=op != "inspect")
+        except BrowserSafetyError as exc:
+            self.refs.clear()
+            raise self._error_cls("Authorized browser form mode required.") from exc
+        if op != "inspect" and self.bridge.readonly_enabled:
+            self.refs.clear()
+            raise self._error_cls("Read-only bridge.")
+
+    def _run_locked(self, params, snapshot, guard):
         SafetyViolation = self._error_cls
 
+        if not isinstance(params, dict) or not callable(guard):
+            raise SafetyViolation("Invalid action input.")
         op = params.get("operation")
         if op not in ("inspect", "focus", "fill", "select", "activate") or set(params) - {"operation", "ref"}:
             raise SafetyViolation("Unsupported browser request.")
+        self._policy(op)
+        if op != "inspect" and not isinstance(params.get("ref"), str):
+            raise SafetyViolation("Invalid reference.")
         if op != "inspect" and (not self.enabled or self.pending or self.handoff or self.completed):
             raise SafetyViolation("Browser actions disabled or locked. Inspect status only.")
         if snapshot is None or not snapshot.browser_stamp or snapshot.dialog_visible:
             raise SafetyViolation("No bound browser document. Refresh the desktop observation.")
+        if not snapshot.hwnd or (self.locked_hwnd is not None and self.locked_hwnd != snapshot.hwnd):
+            self.refs.clear()
+            raise SafetyViolation("Window changed.")
         stamp = snapshot.browser_stamp
         if self.bridge.foreground(snapshot.window_title) != stamp:
             self.refs.clear()
@@ -88,7 +119,7 @@ class BrowserActions:
         else:
             entry = self.refs.get(params.get("ref"))
             self.refs.clear()
-            if not entry or entry[0] != stamp or time.monotonic() > entry[1]:
+            if not entry or entry[0] != stamp or entry[3] != snapshot.hwnd or time.monotonic() > entry[1]:
                 raise SafetyViolation("Expired browser reference. Inspect again.")
             control = entry[2]
             request.update(control)
@@ -109,7 +140,11 @@ class BrowserActions:
         expression = script + "(" + json.dumps(request) + ")"
 
         def before_send():
-            guard()
+            if guard() is not True:
+                raise SafetyViolation("Explicit foreground guard required.")
+            self._policy(op)
+            if op != "inspect" and time.monotonic() >= entry[1]:
+                raise SafetyViolation("Expired browser reference.")
             if op == "activate":
                 self.pending = stamp
                 self.locked_hwnd = snapshot.hwnd
@@ -123,15 +158,14 @@ class BrowserActions:
             self.locked_hwnd = snapshot.hwnd
         ok = result.get("ok") is True
         info = {"state": state, "pending": bool(self.pending)}
+        # A page-authored message is evidence only. Keep the session locked.
         if ok and op == "inspect" and self.pending == stamp and result.get("confirmed"):
-            self.completed = True
-            self.pending = None
-            info.update(pending=False, confirmed=True)
+            info["unverified_page_claim"] = True
         if op == "inspect" and ok:
             controls = result["controls"]
             for control in controls:
                 ref = secrets.token_hex(6)
-                self.refs[ref] = (stamp, time.monotonic() + 30, control.copy())
+                self.refs[ref] = (stamp, time.monotonic() + 5, control.copy(), snapshot.hwnd)
                 control["ref"] = ref
             info.update(controls=controls, gaps=result["gaps"], truncated=result["truncated"],
                         confirmed=info.get("confirmed", False))

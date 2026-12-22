@@ -8,16 +8,16 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-import requests
+from .guardrails import metadata
 
-from backend.browser_engine.browsers import (
+from .browsers import (
     discover_active_cdp_ports,
     identify_browser,
     is_browser_window as _is_browser_window,
     is_cdp_capable_window,
 )
-from backend.browser_engine.cdp_client import cdp_http_get, cdp_ws_eval
-from backend.browser_engine.models import PageControl, PageMap
+from .cdp_client import cdp_http_get, cdp_ws_eval
+from .models import PageControl, PageMap
 
 _DOM_INSPECT_JS = Path(__file__).with_name("dom_pagemap.js").read_text(encoding="utf-8")
 
@@ -145,7 +145,7 @@ class BrowserCdpBridge:
         if self._page_provider is not None:
             try:
                 res = self._page_provider(window_title)
-                if isinstance(res, dict):
+                if isinstance(res, dict) and res.get("focused") is True and res.get("document_id") is not None and res.get("url"):
                     url = str(res.get("url", "") or "")
                     els = [e for e in (res.get("elements") or []) if isinstance(e, dict)]
                     self.document_stamp = ("", url, res.get("document_id"))
@@ -174,13 +174,7 @@ class BrowserCdpBridge:
 
     def _get(self, path: str, *, port: Optional[int] = None) -> Any:
         target_port = self.port if port is None else int(port)
-        response = requests.get(
-            f"http://127.0.0.1:{target_port}/json/{path}",
-            timeout=self.timeout_s,
-            allow_redirects=False,
-        )
-        response.raise_for_status()
-        return response.json()
+        return metadata(target_port, path, time.monotonic() + self.timeout_s)
 
     def _candidate_ports(self, browser_id: Optional[str]) -> List[int]:
         if self._explicit_port or self.session:
@@ -256,12 +250,14 @@ class BrowserCdpBridge:
             return None
 
     def document_matches(self, window_title, stamp):
+        if not stamp:
+            return False
         if self._page_provider is None:
             return self.foreground(window_title) == stamp
         try:
             page = self._page_provider(window_title)
             return bool(
-                page and page.get("focused", True) and (page.get("url"), page.get("document_id")) == stamp[1:]
+                page and page.get("focused") is True and (page.get("url"), page.get("document_id")) == stamp[1:]
             )
         except Exception:
             return False

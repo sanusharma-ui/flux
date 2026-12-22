@@ -5,6 +5,8 @@ import re
 from typing import Callable, Literal, Optional
 
 from backend.services.groq_service import GroqService, is_ai_error
+from backend.voiceEngine.models import InputSource, UserIntent
+from backend.voiceEngine.semantic_intent import SemanticIntentParser
 
 RouteMode = Literal["chat", "pc_control"]
 
@@ -93,6 +95,61 @@ class HybridRouter:
     ):
         self.groq = groq or GroqService()
         self.fallback_classifier = fallback_classifier
+        self._semantic_parser = SemanticIntentParser()
+
+    def classify_intent(
+        self,
+        text: str,
+        *,
+        source: InputSource = "chat",
+        has_gemini: bool = False,
+        has_vision: Optional[bool] = None,
+        has_groq: bool = False,
+        has_pending_task: bool = False,
+    ) -> UserIntent:
+        """Unified Voice + Chat semantic intent parsing (zero phrase hardcoding)."""
+        vision_available = has_gemini if has_vision is None else has_vision
+
+        def _llm_ask(prompt: str, sys_prompt: str) -> str:
+            if has_groq:
+                raw = self.groq.ask(prompt, system_prompt=sys_prompt)
+                if not is_ai_error(raw):
+                    return raw
+            if self.fallback_classifier is not None:
+                raw = self.fallback_classifier(prompt, sys_prompt)
+                if not is_ai_error(raw):
+                    return raw
+            return ""
+
+        intent = self._semantic_parser.parse(
+            text,
+            source=source,
+            has_pc_control=bool(vision_available),
+            has_pending_task=has_pending_task,
+            llm_ask=_llm_ask,
+        )
+        if not intent.used_llm and vision_available and not PURE_CHAT_RE.fullmatch(text.strip()):
+            fallback_mode = self.classify(
+                text,
+                has_vision=vision_available,
+                has_groq=has_groq,
+                has_pending_task=has_pending_task,
+            )
+            if fallback_mode != intent.mode:
+                return UserIntent(
+                    raw_text=intent.raw_text,
+                    normalized_text=intent.normalized_text,
+                    source=intent.source,
+                    mode=fallback_mode,
+                    domain="general" if fallback_mode == "pc_control" else "chat",
+                    action_kind="activate" if fallback_mode == "pc_control" else "chat",
+                    target_concept=intent.target_concept,
+                    value=intent.value,
+                    language=intent.language,
+                    confidence=intent.confidence,
+                    used_llm=False,
+                )
+        return intent
 
     def classify(
         self,

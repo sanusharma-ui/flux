@@ -61,7 +61,7 @@ class ObservationTests(TestCase):
             self.capture()
 
     def test_reload_at_same_url_after_capture_blocks_click(self):
-        page = dict(url="https://example.test/", elements=[], document_id=1)
+        page = dict(url="https://example.test/", elements=[], document_id=1, focused=True)
         self.active["title"] = "Form - Chrome"
         self.grounder.browser_bridge = BrowserCdpBridge(page_provider=lambda _: page)
         self.executor.set_grounding(self.capture()[1])

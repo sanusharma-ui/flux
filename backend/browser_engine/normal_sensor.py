@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from backend.browser_engine.browsers import identify_browser
+from .browsers import identify_browser
 
 _TEXT_LIKE = frozenset({"Text", "Image", "StatusBar", "Separator", "ToolTip", "Header", "TitleBar"})
 

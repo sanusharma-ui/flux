@@ -353,7 +353,7 @@ class FluxAgent:
             task_state.transition("unknown")
         return last_outcome or VisionOutcome(reply="Vision providers are temporarily unavailable.", status="unknown")
 
-    def handle(self, text: str, context: str = "desktop") -> str:
+    def handle(self, text: str, context: str = "desktop", source: str = "chat") -> str:
         request = text.strip()
         if not request:
             return "Please type or say what you need."
@@ -369,13 +369,13 @@ class FluxAgent:
         try:
             if acquired_gen is not None:
                 with self.safety.bind_task(acquired_gen, owner=context):
-                    return self._handle_leased(request, context=context, generation=acquired_gen)
-            return self._handle_leased(request, context=context, generation=bound[0])
+                    return self._handle_leased(request, context=context, generation=acquired_gen, source=source)
+            return self._handle_leased(request, context=context, generation=bound[0], source=source)
         finally:
             if acquired_gen is not None:
                 self.safety.release_lease(context, acquired_gen)
 
-    def _handle_leased(self, request: str, *, context: str, generation: int) -> str:
+    def _handle_leased(self, request: str, *, context: str, generation: int, source: str = "chat") -> str:
         pending = self._get_pending(context)
 
         if pending and CANCEL_RE.fullmatch(request):
@@ -412,18 +412,37 @@ class FluxAgent:
         task_state: Optional[TaskState] = None
         try:
             self.safety.check()
-            mode = self.router.classify(
-                request,
-                has_vision=has_vision,
-                has_groq=has_groq,
-                has_pending_task=bool(pending),
-            )
+            intent = None
+            classify_intent_fn = getattr(self.router, "classify_intent", None)
+            if callable(classify_intent_fn):
+                intent = classify_intent_fn(
+                    request,
+                    source=source,
+                    has_vision=has_vision,
+                    has_groq=has_groq,
+                    has_pending_task=bool(pending),
+                )
+                mode = intent.mode
+            else:
+                mode = self.router.classify(
+                    request,
+                    has_vision=has_vision,
+                    has_groq=has_groq,
+                    has_pending_task=bool(pending),
+                )
             trace(
                 "AI",
                 "router",
-                f"mode={mode} | context={context}",
+                f"mode={mode} | source={source} | context={context}",
                 level="info",
-                meta={"mode": mode, "context": context, "has_pending": bool(pending)},
+                meta={
+                    "mode": mode,
+                    "source": source,
+                    "context": context,
+                    "has_pending": bool(pending),
+                    "domain": getattr(intent, "domain", ""),
+                    "action_kind": getattr(intent, "action_kind", ""),
+                },
             )
 
             if mode == "chat":
@@ -453,6 +472,10 @@ class FluxAgent:
             if task_state is None:
                 task_state = TaskState.start(effective_goal, owner=context, generation=generation)
             self.last_task_state = task_state
+
+            intent_hint = intent.to_prompt_hint() if intent is not None else ""
+            if intent_hint:
+                prior_context = f"{intent_hint}\n{prior_context}".strip() if prior_context else intent_hint
 
             outcome = self._run_vision_with_failover(
                 effective_goal,

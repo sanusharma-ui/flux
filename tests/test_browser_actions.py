@@ -20,7 +20,7 @@ from backend.browser_engine.browser_bridge import BrowserCdpBridge
 
 def test_unapproved_session_never_reads_tabs(monkeypatch):
     monkeypatch.delenv("FLUX_CDP_SESSION", raising=False)
-    with patch("backend.browser_engine.browser_bridge.requests.get") as get:
+    with patch("backend.browser_engine.browser_bridge.metadata") as get:
         assert BrowserCdpBridge().inspect_active_tab("Test - Chrome") == ("", [])
         get.assert_not_called()
 
@@ -226,14 +226,19 @@ def test_lost_activation_response_keeps_lock(monkeypatch):
     from backend.browser_engine.browser_actions import BrowserActions
     from backend.browser_engine.models import BrowserSafetyError
 
+    origin = "https://example.invalid"
     monkeypatch.setenv("FLUX_CDP_ACTIONS", "1")
+    monkeypatch.setenv("FLUX_CDP_READONLY", "0")
+    monkeypatch.setenv("FLUX_CDP_SESSION", "sess")
+    monkeypatch.setenv("FLUX_CDP_ORIGIN", origin)
+    monkeypatch.setenv("FLUX_CDP_PORT", "9222")
     monkeypatch.setenv("FLUX_CDP_ACTIVATE", "Submit")
-    bridge = Mock(origin="http://localhost")
-    stamp = ("ws", ("frame", "loader", "http://localhost/"))
+    bridge = Mock(origin=origin, session="sess", port=9222, readonly_enabled=False)
+    stamp = ("ws://127.0.0.1:9222/devtools/page/t", ("frame", "loader", origin + "/"))
     bridge.foreground.return_value = stamp
     adapter = BrowserActions(bridge)
     snap = GroundingSnapshot(hwnd=1, window_title=TITLE, browser_stamp=stamp)
-    adapter.refs["once"] = (stamp, time.monotonic()+5, {"name": "Submit"})
+    adapter.refs["once"] = (stamp, time.monotonic()+5, {"name": "Submit"}, 1)
 
     def lose_reply(document, expression, guard):
         guard()
@@ -242,7 +247,7 @@ def test_lost_activation_response_keeps_lock(monkeypatch):
 
     bridge.evaluate.side_effect = lose_reply
     params = {"operation": "activate", "ref": "once"}
-    assert adapter.run(params, snap, lambda: None)["pending"]
+    assert adapter.run(params, snap, lambda: True)["pending"]
     with pytest.raises(BrowserSafetyError):
-        adapter.run(params, snap, lambda: None)
+        adapter.run(params, snap, lambda: True)
     bridge.evaluate.assert_called_once()

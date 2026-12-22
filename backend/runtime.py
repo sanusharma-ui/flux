@@ -16,7 +16,7 @@ from backend.os_control import OSExecutor, SafetyGuard, ScreenCapture, WindowsCo
 from backend.services.agent import FluxAgent
 from backend.services.groq_service import GroqService, is_ai_error
 from backend.services.screenshot import capture_primary_screen
-from backend.services.speech_recognition import listen_command, wake_word_loop
+from backend.voiceEngine.stt import listen_command, wake_word_loop
 from backend.services.telegram_access import TelegramWorker
 from backend.services.weather import WeatherService
 from backend.settings_dialog import SettingsDialog
@@ -274,7 +274,7 @@ class Runtime(QObject):
         if remote:
             remote.finish(error or result)
 
-    def command(self, text, remote=None):
+    def command(self, text, remote=None, source="chat"):
         context = f"telegram:{remote.user_id}" if remote else "desktop"
         if self.safety.has_conflicting_owner(context):
             msg = "FLUX is currently controlled by another active session. Please try again later."
@@ -290,7 +290,10 @@ class Runtime(QObject):
         def run_bound():
             try:
                 with self.safety.bind_task(gen, owner=context):
-                    return self.agent.handle(text, context=context)
+                    try:
+                        return self.agent.handle(text, context=context, source=source)
+                    except TypeError:
+                        return self.agent.handle(text, context=context)
             finally:
                 self.safety.release_lease(context, gen)
 
@@ -302,7 +305,7 @@ class Runtime(QObject):
             self.reply("No speech recognized. Please try again.", error)
             return
         self.message(text, "user")
-        self.command(text)
+        self.command(text, source="voice")
 
     def wake_detected(self, transcript):
         if self.closing or self.busy or self.paused or self.live_active:
@@ -651,7 +654,8 @@ class Runtime(QObject):
                 task.finish(str(exc))
         else:
             self.message(f"Telegram: {task.text}", "user")
-            self.command(task.text, task)
+            tg_src = "telegram_voice" if getattr(task, "kind", "") == "voice" else "telegram_text"
+            self.command(task.text, task, source=tg_src)
 
     def _current_config_payload(self):
         return {

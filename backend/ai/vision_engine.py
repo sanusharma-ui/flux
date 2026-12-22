@@ -89,7 +89,9 @@ CORE RULES:
 3. MULTI-STEP COMPLETION & VERIFICATION:
    - Break compound goals (e.g. "Instagram kholo aur meri profile me jaao") into clear steps and finish EVERY part — do NOT stop halfway after only opening the app or website.
    - Prefer fast, reliable tools and shortcuts: `open_app` for desktop apps, `open_url` for websites, `focus_window` for already-open apps, `/` on YouTube, `Ctrl+L` in browsers, `Ctrl+F` to find text. Never call `open_app` twice for the same app.
-   - DIRECT DEEP LINKS: When an app guide lists a search URL/URI (e.g. YouTube `results?search_query=`), use it instead of clicking through search boxes — fewer clicks means fewer mistakes.
+   - DIRECT DEEP LINKS: When an app guide lists a search URL/URI (e.g. YouTube `results?search_query=`), use it instead of clicking through search boxes — fewer clicks means fewer mistakes. Never invent or guess unvisited sub-URLs (like `/signup` or `/login`) with `open_url` when you are already on a website; use visible PageMap links instead.
+   - ALREADY LOGGED IN / EXISTING ACCOUNT: Before trying to sign up or create an account on any site, check `Active window` and visible controls. If the page already shows a workspace, dashboard, profile, or creation buttons (e.g. `Create ...`, `New ...`, `Workspace`, `Dashboard`, `Log out`), the user ALREADY has an account / is logged in — stop and tell the user clearly instead of looking for Sign Up.
+   - NO DUPLICATE MESSAGE / PROMPT SENDING: After `type_into_id(..., press_enter=True)` or `type_text(..., press_enter=True)` is delivered to a chat/search box, the box often clears while the app/AI responds. Do NOT re-type or re-send the message on the next step — `wait(2)` or read the response on screen.
    - PLAYING MEDIA: "Play X" is only complete when X is actually playing: open the matching result, then verify on the latest screenshot (player visible with a Pause control / progressing time, correct title). Skip or wait out ads.
    - CLOSING APPS & SAVE DIALOGS: After `Alt+F4`, if a `Save` / `Don't save` / `Cancel` dialog appears (see `visible_buttons` or screenshot), do NOT keep pressing `Alt+F4` — either click the exact button if the user specified, or call `ask_user` to ask whether to Save or Don't save.
    - After a click, app launch, or window change, observe the fresh screenshot before dependent actions. Do not batch typing after an unverified click or app launch.
@@ -261,6 +263,12 @@ class VisionControlEngine:
         if not prev_action:
             return "", 0
         tool = str(prev_action.get("tool", ""))
+        if tool == "type_into_id" or tool == "type_text":
+            if prev_action.get("press_enter"):
+                return (
+                    f"Last action ({tool}): DELIVERED text + Enter to {prev_action.get('target_name') or 'input field'}. "
+                    "Do NOT type or send the same message again; wait/inspect the screen for the response."
+                ), 0
         if tool not in _MUTATING_VERIFY_TOOLS:
             return "", consecutive_noops
 
@@ -318,6 +326,7 @@ class VisionControlEngine:
         attempts: List[Tuple[ActionOutcome, Dict[str, Any]]] = []
         prev_gray: Any = None
         prev_action: Optional[Dict[str, Any]] = None
+        last_delivered_submit: Optional[Tuple[int, str, str]] = None
         consecutive_noops = 0
         pending_zoom: Optional[Tuple[bytes, Tuple[float, float, float, float]]] = None
 
@@ -686,6 +695,23 @@ class VisionControlEngine:
                         self._emit_step(f"zoom_region failed: {exc}")
                         break
 
+                if tool_name in {"type_into_id", "type_text"} and bool(args.get("press_enter")) and last_delivered_submit is not None:
+                    cur_el = snapshot.get(args.get("id")) if tool_name == "type_into_id" else None
+                    cur_target = cur_el.name if cur_el else ""
+                    prev_hwnd, prev_tool, prev_target = last_delivered_submit
+                    if prev_hwnd == snapshot.hwnd and (
+                        tool_name == "type_text" or (cur_target and cur_target == prev_target)
+                    ):
+                        msg = (
+                            f"Duplicate send blocked: text + Enter was already delivered to "
+                            f"{cur_target or 'this field'}. Wait or read the screen response instead of re-sending."
+                        )
+                        action_history.append(f"Step {step}: {tool_name} SKIPPED ({msg})")
+                        self._emit_step(msg)
+                        trace("OS", "duplicate_input_blocked", msg, level="warn",
+                              meta={"tool": tool_name, "target": cur_target, "task_id": state.task_id})
+                        break
+
                 with trace_attempt() as attempt_id:
                     result = check_click(requested, tool_name, args, snapshot)
                     if result is None:
@@ -729,12 +755,19 @@ class VisionControlEngine:
                     if tool_name in _MUTATING_VERIFY_TOOLS:
                         px_norm = result.get("x", args.get("x"))
                         py_norm = result.get("y", args.get("y"))
+                        t_name = str(result.get("element_name") or "")
                         prev_action = {
                             "tool": tool_name,
                             "window": active_win,
                             "x": px_norm,
                             "y": py_norm,
+                            "press_enter": bool(args.get("press_enter")),
+                            "target_name": t_name,
                         }
+                        if tool_name in {"type_into_id", "type_text"} and bool(args.get("press_enter")):
+                            last_delivered_submit = (snapshot.hwnd, tool_name, t_name)
+                        else:
+                            last_delivered_submit = None
                 else:
                     err = result.get("error", "action failed")
                     state.record_failure(
