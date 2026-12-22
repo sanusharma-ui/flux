@@ -16,6 +16,7 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
+from backend.browser_engine.normal_sensor import enrich_browser_elements, summarize_browser_ui
 from backend.os_control.intent import matches_label
 
 from backend.os_control.ui_automation import CONTROL_TYPE_PRIORITY
@@ -448,6 +449,10 @@ class ScreenGrounder:
             except Exception:
                 pass
 
+        # 4. Normal-Mode Browser PageMap enrichment (main engine when CDP debug port is absent)
+        if not current_url and window_title:
+            combined = enrich_browser_elements(window_title, combined)
+
         selected = select_elements(combined, max_elements=self.max_elements + 1, requested_label=goal,
                                    focus_terms=focus_terms_from_goal(goal), reading_order=False)
         truncated = len(selected) > self.max_elements or getattr(self.inspector, "scan_truncated", False) is True
@@ -483,7 +488,11 @@ class ScreenGrounder:
             hwnd_i = int(hwnd or 0)
         except (TypeError, ValueError):
             hwnd_i = 0
-        page_summary = str(getattr(self.browser_bridge, "last_page_summary", "") or "") if current_url else ""
+        page_summary = (
+            str(getattr(self.browser_bridge, "last_page_summary", "") or "")
+            if current_url
+            else summarize_browser_ui(window_title, combined)
+        )
         return GroundingSnapshot(
             elements=elements,
             hwnd=hwnd_i,

@@ -657,6 +657,7 @@ def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.
                 UIA_AutomationIdPropertyId,
                 UIA_HelpTextPropertyId,
                 UIA_IsPasswordPropertyId,
+                30070,  # UIA_ExpandCollapseExpandCollapseStatePropertyId
                 30079,  # UIA_SelectionItemIsSelectedPropertyId
                 30086,  # UIA_ToggleToggleStatePropertyId
                 30174,  # UIA_IsDialogPropertyId
@@ -777,6 +778,28 @@ def _extract_setting_state(elem_ptr: ctypes.c_void_p, ct_name: str, cached: bool
     finally:
         _oleaut32.VariantClear(ctypes.byref(value2))
     return ""
+
+
+def _extract_expanded_state(elem_ptr: ctypes.c_void_p, ct_name: str, cached: bool) -> Optional[bool]:
+    """Read UIA ExpandCollapseState (30070): 0=Collapsed -> False, 1/2=Expanded -> True."""
+    if ct_name not in {"Button", "SplitButton", "ComboBox", "MenuItem", "TreeItem"}:
+        return None
+    slot = 12 if cached else 10
+    value = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(elem_ptr)[slot])(elem_ptr, 30070, ctypes.byref(value))
+        vt = value[0] & 0xFFFF
+        if hr >= 0 and vt == 3:
+            e_val = ctypes.c_int32(value[1] & 0xFFFFFFFF).value
+            if e_val == 0:
+                return False
+            if e_val in (1, 2):
+                return True
+    except Exception:
+        pass
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value))
+    return None
 
 
 def _extract_extra_fields(elem_ptr: ctypes.c_void_p, cached: bool) -> Tuple[str, bool]:
@@ -1113,6 +1136,7 @@ class UIAutomationInspector:
                                             if not dup:
                                                 seen_keys.append((lbl_l, ct_name, nx, ny))
                                                 st = "" if is_password else _extract_setting_state(elem_ptr, ct_name, cached=use_cache)
+                                                exp = None if is_password else _extract_expanded_state(elem_ptr, ct_name, cached=use_cache)
                                                 region = ""
                                                 if dialog:
                                                     region = "modal"
@@ -1136,6 +1160,8 @@ class UIAutomationInspector:
                                                 }
                                                 if region:
                                                     entry_dict["region"] = region
+                                                if exp is not None:
+                                                    entry_dict["expanded"] = exp
                                                 if st:
                                                     entry_dict["state"] = st
                                                 if ct_name in {"Edit", "ComboBox", "Document"}:

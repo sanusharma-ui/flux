@@ -136,8 +136,8 @@ class HybridRouter:
             except Exception:
                 pass
 
-        # Default safely to chat if classification couldn't run, unless it's clearly a screen/action request.
-        return "pc_control"
+        # Default safely to chat if classification couldn't run.
+        return "chat"
 
     @staticmethod
     def _parse_mode(raw: str) -> Optional[RouteMode]:

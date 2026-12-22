@@ -17,6 +17,7 @@ from backend.browser_engine.models import (
     PageControl,
     PageMap,
 )
+from backend.browser_engine.normal_sensor import enrich_browser_elements, summarize_browser_ui
 
 __all__ = [
     "BROWSER_RULE",
@@ -33,7 +34,9 @@ __all__ = [
     "cdp_http_get",
     "cdp_ws_eval",
     "discover_active_cdp_ports",
+    "enrich_browser_elements",
     "identify_browser",
     "is_browser_window",
     "is_cdp_capable_window",
+    "summarize_browser_ui",
 ]

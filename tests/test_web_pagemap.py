@@ -217,3 +217,43 @@ def test_inspect_pagemap_and_standalone_package_isolation():
         assert "backend.ai" not in src
         assert "backend.services" not in src
 
+
+def test_normal_mode_browser_pagemap_without_cdp():
+    """Main Normal Mode (no debug port) builds full PageMap regions and summary from UIA + OCR."""
+    class _NormalInspector:
+        dialog_visible = False
+        scan_truncated = False
+
+        def scan_elements(self, timeout_s=0.9):
+            return [
+                {"name": "Address and search bar", "control_type": "Edit", "x": 420, "y": 55, "width": 500, "height": 30, "region": "browser_chrome"},
+                {"name": "Document", "control_type": "Document", "x": 500, "y": 550, "width": 980, "height": 860},
+                {"name": "Menu", "control_type": "Button", "x": 40, "y": 145, "width": 32, "height": 32, "expanded": False},
+                {"name": "Inbox", "control_type": "Hyperlink", "x": 80, "y": 300, "width": 110, "height": 26},
+                {"name": "Feed", "control_type": "Text", "x": 500, "y": 280, "width": 120, "height": 26},
+                {"name": "Feed", "control_type": "Hyperlink", "x": 90, "y": 360, "width": 110, "height": 26},
+                {"name": "Help", "control_type": "Hyperlink", "x": 920, "y": 320, "width": 80, "height": 24},
+                {"name": "Terms", "control_type": "Hyperlink", "x": 500, "y": 960, "width": 70, "height": 20},
+            ]
+
+    grounder = ScreenGrounder(_NormalInspector(), browser_bridge=None)
+    snap = grounder.ground(hwnd=21, window_title="Dashboard - Mozilla Firefox", image=Image.new("RGB", (800, 600)))
+    assert snap.current_url == ""
+    assert "browser=Mozilla Firefox (normal UIA)" in snap.page_summary
+    assert "collapsed_menus=1" in snap.page_summary
+
+    by_name = {el.name: el for el in snap.elements}
+    assert by_name["Address and search bar"].region == "browser_chrome"
+    assert by_name["Menu"].region == "header" and by_name["Menu"].expanded is False
+    assert by_name["Inbox"].region == "nav"
+    assert by_name["Feed"].control_type == "Hyperlink" and by_name["Feed"].region == "nav"
+    assert by_name["Help"].region == "aside"
+    assert by_name["Terms"].region == "footer"
+
+    table = snap.to_prompt_table()
+    assert "## [BROWSER CHROME (Tabs / Address Bar)]" in table
+    assert "## [PAGE HEADER]" in table
+    assert "## [NAVIGATION / SIDEBAR]" in table
+    assert "## [FOOTER]" in table
+
+
