@@ -145,14 +145,15 @@ class VisionOutcome:
 def build_vision_system_instruction(confirm_sensitive: bool) -> str:
     if confirm_sensitive:
         rule = (
-            "Before clicking final Send on a message/email, deleting files, or submitting a payment/order, "
-            "prepare everything first, then call `ask_user` to ask for brief confirmation unless the user "
-            "already explicitly confirmed in this conversation."
+            "Before clicking final Send on a message/email, deleting files, submitting a payment/order, "
+            "or toggling a sensitive_confirm Windows setting (Wi-Fi/Bluetooth/Airplane/Proxy/VPN/privacy/startup/"
+            "clipboard/explorer flags/restart updates), prepare everything first, then call `ask_user` to ask for "
+            "brief confirmation unless the user already explicitly confirmed in this conversation."
         )
     else:
         rule = (
-            "Sensitive action confirmation is OFF; you may complete messaging tasks directly, "
-            "but still never enter passwords, OTPs, or payment details."
+            "Sensitive action confirmation is OFF; you may complete messaging and sensitive preference tasks directly, "
+            "but still never enter passwords, OTPs, PINs, or payment details."
         )
     return VISION_SYSTEM_PROMPT_TEMPLATE.format(safety_rule=rule)
 
@@ -547,7 +548,11 @@ class VisionControlEngine:
                     final_reply = "Please handle the account choice or verification in the browser."
                 elif attempts and attempts[-1][1].get("status") == "needs_user":
                     status = "needs_user"
-                    final_reply = str(attempts[-1][1].get("error") or "User input or permission is required to proceed.")
+                    final_reply = str(
+                        attempts[-1][1].get("error")
+                        or attempts[-1][1].get("reason")
+                        or "User input or permission is required to proceed."
+                    )
                 elif verified:
                     if action.tool == "focus_window":
                         final_reply = "Window focus confirmed."
@@ -792,6 +797,8 @@ class VisionControlEngine:
                 if tool_name == "browser_control":
                     break
                 delay = self._settle_delay(tool_name)
+                if delay <= 0 and tool_name == "windows_settings" and str(args.get("operation") or "").strip().lower() == "open_page":
+                    delay = self._settle_delay("open_url")
                 if delay > 0:
                     self.safety.sleep_interruptible(delay)
 

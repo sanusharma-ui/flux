@@ -34,7 +34,7 @@ class ActionOutcome:
         if not delivered:
             if result.get("retry_blocked"):
                 reason = "retry_blocked"
-            elif tool == "setting_control" and result.get("reason"):
+            elif tool in {"setting_control", "windows_settings"} and result.get("reason"):
                 reason = str(result["reason"])
             else:
                 reason = "tool_failed"

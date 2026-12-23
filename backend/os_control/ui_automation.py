@@ -660,6 +660,8 @@ def _create_uia_and_cache() -> Tuple[Optional[ctypes.c_void_p], Optional[ctypes.
                 30070,  # UIA_ExpandCollapseExpandCollapseStatePropertyId
                 30079,  # UIA_SelectionItemIsSelectedPropertyId
                 30086,  # UIA_ToggleToggleStatePropertyId
+                30157,  # UIA_LandmarkTypePropertyId
+                30173,  # UIA_HeadingLevelPropertyId
                 30174,  # UIA_IsDialogPropertyId
             ):
                 add_prop(p_cache, prop_id)
@@ -800,6 +802,49 @@ def _extract_expanded_state(elem_ptr: ctypes.c_void_p, ct_name: str, cached: boo
     finally:
         _oleaut32.VariantClear(ctypes.byref(value))
     return None
+
+
+_LANDMARK_NAMES: Dict[int, str] = {
+    80001: "form",
+    80002: "main",
+    80003: "navigation",
+    80004: "search",
+}
+
+
+def _extract_landmark(elem_ptr: ctypes.c_void_p, cached: bool) -> str:
+    """Read UIA LandmarkType (30157) -> canonical landmark string, or ''."""
+    slot = 12 if cached else 10
+    value = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(elem_ptr)[slot])(elem_ptr, 30157, ctypes.byref(value))
+        vt = value[0] & 0xFFFF
+        if hr >= 0 and vt == 3:
+            lm_id = ctypes.c_int32(value[1] & 0xFFFFFFFF).value
+            return _LANDMARK_NAMES.get(lm_id, "")
+    except Exception:
+        pass
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value))
+    return ""
+
+
+def _extract_heading_level(elem_ptr: ctypes.c_void_p, cached: bool) -> int:
+    """Read UIA HeadingLevel (30173): 80051..80059 -> 1..9, else 0."""
+    slot = 12 if cached else 10
+    value = (ctypes.c_uint64 * 3)()
+    try:
+        hr = _PROTO_PROPERTY(_vtable(elem_ptr)[slot])(elem_ptr, 30173, ctypes.byref(value))
+        vt = value[0] & 0xFFFF
+        if hr >= 0 and vt == 3:
+            hl_id = ctypes.c_int32(value[1] & 0xFFFFFFFF).value
+            if 80051 <= hl_id <= 80059:
+                return hl_id - 80050
+    except Exception:
+        pass
+    finally:
+        _oleaut32.VariantClear(ctypes.byref(value))
+    return 0
 
 
 def _extract_extra_fields(elem_ptr: ctypes.c_void_p, cached: bool) -> Tuple[str, bool]:
@@ -1035,7 +1080,7 @@ class UIAutomationInspector:
                 p_walker = ctypes.c_void_p()
                 p_root = ctypes.c_void_p()
                 ClipRect = Optional[Tuple[int, int, int, int]]
-                Node = Tuple[ctypes.c_void_p, int, bool, ClipRect, str]
+                Node = Tuple[ctypes.c_void_p, int, bool, ClipRect, str, str, str, bool]
                 queue: deque[Node] = deque()
                 content_queue: deque[Node] = deque()
                 try:
@@ -1072,11 +1117,22 @@ class UIAutomationInspector:
                     # Instagram/YouTube/WhatsApp buttons) get most of the time budget so they are
                     # not starved by browser chrome (tabs, bookmarks), while app chrome still gets
                     # a guaranteed share.
-                    queue.append((p_root, 0, False, window_clip, ""))
+                    queue.append((p_root, 0, False, window_clip, "", "", "", False))
                     p_root = ctypes.c_void_p()  # ownership transferred to queue
                     visited = 0
                     turn = 0
                     has_document = False
+                    doc_seq = 0
+                    uid_seq = 0
+                    landmark_to_region = {
+                        "navigation": "nav",
+                        "main": "main",
+                        "form": "form",
+                        "search": "header",
+                        "complementary": "aside",
+                        "banner": "header",
+                        "contentinfo": "footer",
+                    }
 
                     while (queue or content_queue) and visited < self.max_nodes:
                         if time.monotonic() >= deadline:
@@ -1084,24 +1140,38 @@ class UIAutomationInspector:
 
                         turn += 1
                         if content_queue and (not queue or turn % 4 != 0):
-                            elem_ptr, depth, in_doc, clip, dialog = content_queue.popleft()
+                            elem_ptr, depth, in_doc, clip, dialog, doc_id, landmark_anc, collapsed_anc = content_queue.popleft()
                         else:
-                            elem_ptr, depth, in_doc, clip, dialog = queue.popleft()
+                            elem_ptr, depth, in_doc, clip, dialog, doc_id, landmark_anc, collapsed_anc = queue.popleft()
                         visited += 1
                         try:
                             descend = True
                             child_in_doc = in_doc
                             child_clip = clip
+                            child_doc_id = doc_id
+                            child_landmark = landmark_anc
+                            child_collapsed = collapsed_anc
+                            is_top_doc = False
+                            heading_level = 0
                             if depth > 0:
                                 name, ct_name, auto_id, rect, offscreen, enabled, focusable = _extract_element_fields(
                                     elem_ptr, cached=use_cache
                                 )
+                                node_landmark = _extract_landmark(elem_ptr, cached=use_cache)
+                                if node_landmark:
+                                    child_landmark = node_landmark
+                                if ct_name == "Text":
+                                    heading_level = _extract_heading_level(elem_ptr, cached=use_cache)
                                 if (not offscreen and ct_name in {"Window", "Pane", "Group", "Custom"}
                                         and _is_dialog(elem_ptr, use_cache)):
                                     self.dialog_visible = True
                                     dialog = name or auto_id or "(dialog)"
                                     child_clip = _intersect_rects(clip, rect)
                                 if ct_name == "Document":
+                                    if not in_doc:
+                                        doc_seq += 1
+                                        child_doc_id = f"d{doc_seq}"
+                                        is_top_doc = True
                                     child_in_doc = True
                                     has_document = True
                                     # Page content is only visible inside the document viewport.
@@ -1110,13 +1180,19 @@ class UIAutomationInspector:
                                 # entirely so the node budget is spent on what the user can see.
                                 if offscreen:
                                     descend = False
-                                is_candidate = ct_name in INTERACTIVE_CONTROL_TYPES or (
-                                    ct_name in FOCUSABLE_EXTRA_TYPES and focusable
+                                node_expanded = _extract_expanded_state(elem_ptr, ct_name, cached=use_cache)
+                                if node_expanded is False and ct_name not in {"Button", "SplitButton"}:
+                                    child_collapsed = True
+                                is_candidate = (
+                                    ct_name in INTERACTIVE_CONTROL_TYPES
+                                    or (ct_name in FOCUSABLE_EXTRA_TYPES and focusable)
+                                    or (heading_level >= 1)
                                 )
-                                if is_candidate and not offscreen and rect is not None:
+                                if is_candidate and not offscreen and not collapsed_anc and rect is not None:
                                     box = _rect_to_norm_box(rect, screen_w, screen_h, clip=clip)
                                     if box is not None:
                                         nx, ny, nw, nh = box
+                                        clipped_px = _intersect_rects(clip, rect) if clip is not None else rect
                                         help_text, is_password = _extract_extra_fields(elem_ptr, cached=use_cache)
                                         label = name
                                         if not label and help_text:
@@ -1135,11 +1211,14 @@ class UIAutomationInspector:
                                                     break
                                             if not dup:
                                                 seen_keys.append((lbl_l, ct_name, nx, ny))
+                                                uid_seq += 1
                                                 st = "" if is_password else _extract_setting_state(elem_ptr, ct_name, cached=use_cache)
-                                                exp = None if is_password else _extract_expanded_state(elem_ptr, ct_name, cached=use_cache)
+                                                exp = None if is_password else node_expanded
                                                 region = ""
                                                 if dialog:
                                                     region = "modal"
+                                                elif child_landmark in landmark_to_region:
+                                                    region = landmark_to_region[child_landmark]
                                                 elif in_doc:
                                                     region = "nav" if ct_name in {"MenuItem", "TreeItem", "TabItem"} else "page"
                                                 elif has_document or ct_name == "TabItem":
@@ -1154,10 +1233,24 @@ class UIAutomationInspector:
                                                     "help": help_text if help_text != label else "",
                                                     "is_password": bool(is_password),
                                                     "enabled": enabled,
+                                                    "offscreen": False,
+                                                    "collapsed_ancestor": bool(collapsed_anc),
                                                     "automation_id": auto_id,
                                                     "dialog": dialog,
+                                                    "uid": f"u{uid_seq}",
+                                                    "chrome": not in_doc and not is_top_doc and (has_document or ct_name == "TabItem"),
                                                     "interactive": ct_name not in {"Text", "Image", "StatusBar", "Separator", "ToolTip", "Header", "TitleBar", "ProgressBar", "ScrollBar"},
                                                 }
+                                                if clipped_px is not None:
+                                                    entry_dict["rect_px"] = tuple(int(v) for v in clipped_px)
+                                                if child_doc_id:
+                                                    entry_dict["doc"] = child_doc_id
+                                                if is_top_doc:
+                                                    entry_dict["top_document"] = True
+                                                if child_landmark:
+                                                    entry_dict["landmark"] = child_landmark
+                                                if heading_level >= 1:
+                                                    entry_dict["heading_level"] = heading_level
                                                 if region:
                                                     entry_dict["region"] = region
                                                 if exp is not None:
@@ -1184,7 +1277,7 @@ class UIAutomationInspector:
                                     if time.monotonic() >= deadline or (visited + len(queue) + len(content_queue)) >= self.max_nodes:
                                         _com_release(child)
                                         break
-                                    target_q.append((child, depth + 1, child_in_doc, child_clip, dialog))
+                                    target_q.append((child, depth + 1, child_in_doc, child_clip, dialog, child_doc_id, child_landmark, child_collapsed))
                                     next_sib = ctypes.c_void_p()
                                     if use_cache:
                                         hr_c = get_next_sibling(p_walker, child, p_cache, ctypes.byref(next_sib))

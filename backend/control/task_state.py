@@ -178,6 +178,8 @@ class TaskState:
             return True
         if tool_name == "setting_control" and str(args.get("operation") or "") == "read":
             return True
+        if tool_name == "windows_settings" and str(args.get("operation") or "") in {"categories", "search", "explain", "read"}:
+            return True
         return False
 
     @staticmethod

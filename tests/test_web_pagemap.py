@@ -242,7 +242,7 @@ def test_normal_mode_browser_pagemap_without_cdp():
     snap = grounder.ground(hwnd=21, window_title="Dashboard - Mozilla Firefox", image=Image.new("RGB", (800, 600)))
     assert snap.current_url == ""
     assert "browser=Mozilla Firefox (normal UIA)" in snap.page_summary
-    assert "collapsed_menus=1" in snap.page_summary
+    assert "collapsed_controls=1" in snap.page_summary
 
     by_name = {el.name: el for el in snap.elements}
     assert by_name["Address and search bar"].region == "browser_chrome"
@@ -257,5 +257,35 @@ def test_normal_mode_browser_pagemap_without_cdp():
     assert "## [PAGE HEADER]" in table
     assert "## [NAVIGATION / SIDEBAR]" in table
     assert "## [FOOTER]" in table
+
+
+def test_identify_browser_avoids_false_substring_matches():
+    from backend.browser_engine import identify_browser, is_cdp_capable_window
+
+    assert identify_browser("Knowledge Base — Mozilla Firefox").id == "firefox"
+    assert not is_cdp_capable_window("Knowledge Base — Mozilla Firefox")
+    assert identify_browser("Operations Dashboard") is None
+    assert identify_browser("Microsoft Edge Guide — Mozilla Firefox").id == "firefox"
+    assert identify_browser("My App - Google Chrome").id == "chrome"
+
+
+def test_normal_sensor_preserves_explicit_landmarks_heading_level_and_surface():
+    from backend.browser_engine import enrich_browser_elements, summarize_browser_ui
+
+    raw = [
+        {"name": "Document", "control_type": "Document", "x": 500, "y": 550, "width": 980, "height": 860},
+        {"name": "Bottom Nav Link", "control_type": "Hyperlink", "x": 500, "y": 950, "width": 90, "height": 24, "landmark": "navigation", "state": "current"},
+        {"name": "Home", "control_type": "Hyperlink", "x": 80, "y": 240, "width": 90, "height": 24, "landmark": "navigation"},
+        {"name": "Projects", "control_type": "Hyperlink", "x": 80, "y": 280, "width": 90, "height": 24, "landmark": "navigation"},
+        {"name": "Editor", "control_type": "Edit", "x": 520, "y": 500, "width": 400, "height": 200, "landmark": "main"},
+        {"name": "Random label", "control_type": "Text", "x": 400, "y": 200, "width": 140, "height": 22, "interactive": False},
+        {"name": "Team Workspace", "control_type": "Text", "x": 400, "y": 150, "width": 200, "height": 28, "interactive": False, "heading_level": 1},
+    ]
+    enriched = enrich_browser_elements("Team Workspace - Google Chrome", raw)
+    assert next(e for e in enriched if e["name"] == "Bottom Nav Link")["region"] == "nav"
+    summary = summarize_browser_ui("Team Workspace - Google Chrome", enriched)
+    assert "headings=Team Workspace" in summary
+    assert "surface=workspace_like (auth=unknown)" in summary
+
 
 

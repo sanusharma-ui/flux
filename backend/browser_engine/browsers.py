@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 from typing import List, Optional, Tuple
 
 from .models import BrowserDescriptor
@@ -69,14 +70,21 @@ SUPPORTED_BROWSERS: Tuple[BrowserDescriptor, ...] = (
 
 
 def identify_browser(window_title: str) -> Optional[BrowserDescriptor]:
-    """Match a desktop window title to a known browser descriptor."""
+    """Match a desktop window title to a browser using word boundaries, preferring the terminal suffix."""
     low = str(window_title or "").strip().lower()
     if not low:
         return None
+    best: Optional[Tuple[int, int, BrowserDescriptor]] = None
     for desc in SUPPORTED_BROWSERS:
-        if any(hint in low for hint in desc.title_hints):
-            return desc
-    return None
+        for hint in desc.title_hints:
+            match = None
+            for m in re.finditer(rf"(?<![a-z0-9]){re.escape(hint)}(?![a-z0-9])", low):
+                match = m
+            if match is not None:
+                score = (match.end(), len(hint))
+                if best is None or score > (best[0], best[1]):
+                    best = (score[0], score[1], desc)
+    return best[2] if best is not None else None
 
 
 def is_browser_window(window_title: str) -> bool:

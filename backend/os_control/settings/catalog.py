@@ -32,13 +32,14 @@ SETTING_TOOL = {
 }
 
 SETTING_RULE = """
-For supported Windows preferences (such as dark/light mode), clarify whether the requested scope is
-Windows or a single application before acting. Use setting_control to read and apply the desired
-state once, verify read-back in the same scope, and leave already-matching settings untouched.
-If access is denied, blocked by policy, or scope is ambiguous, report a clear handoff to the user.
+For Windows settings requests, take full UI control instead of merely guiding the user (except restricted security/account/recovery barriers):
+- For apps dark/light mode (`apps_theme`), `setting_control` can read/apply/restore directly; leave already-matching settings untouched. If a specific app window (like Chrome/VS Code) is active and scope is unclear, clarify Windows vs that app first.
+- For all other Windows settings (Night Light, Display, Sound/Volume, Brightness, Bluetooth, Wi-Fi, Notifications, Focus/DND, System Theme, Transparency, Game Mode, Power/Battery, Mouse/Touchpad, Privacy, Updates, Taskbar, etc.): call `windows_settings(operation="search", ...)` then `windows_settings(operation="open_page", setting=...)` (or follow manual path), and directly click/toggle the setting in the opened UI via `find_ui_elements` / `click_id` / `click_element` and verify on screen. Never stop at `open_page` or tell the user to click it manually just because `ownership_unavailable` / `no_direct_api` was returned.
+- SENSITIVE ASK-USER PROTECTION: If `risk_tier == "sensitive_confirm"`, ask the user for brief confirmation (`ask_user` in Vision mode, or verbally in Live Voice mode) BEFORE toggling unless they already explicitly confirmed that sensitive change, then apply and verify it yourself.
+- Only hand off to the user (open the page and guide cleanly) for `restricted_handoff` settings (Windows Security/Defender, Core Isolation, Firewall, UAC, BitLocker, Account/Sign-in/PIN/Passwords, Recovery/Reset, Developers/Sudo), passwords/credentials, or Group Policy blocks (`policy_blocked` / `access_denied`).
 """
 
-if os.getenv("FLUX_SETTINGS_ADAPTER") != "1":
+if os.getenv("FLUX_SETTINGS_ADAPTER") == "0":
     SETTING_RULE = ""
 
 

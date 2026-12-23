@@ -4,6 +4,7 @@ from copy import copy
 import os
 from backend.browser_engine.browser_actions import BrowserActions, BROWSER_TOOL
 from backend.os_control.settings import SettingsController, SETTING_TOOL
+from backend.windows_settings_engine import WindowsSettingsEngine
 import time
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -270,11 +271,50 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
 ]
 
 
+WINDOWS_SETTINGS_TOOL: Dict[str, Any] = {
+    "name": "windows_settings",
+    "description": (
+        "Search (English, Hindi, Hinglish), explain, list categories, open official ms-settings: pages "
+        "(or get manual File Explorer paths), and read allowlisted Windows 10/11 preferences. "
+        "HOW TO CHANGE A SETTING: "
+        "(1) Call search to find the exact setting id and risk_tier. "
+        "(2) For apps_theme ('dark'/'light'), you may use setting_control directly. For all other non-restricted "
+        "settings (reversible_preference or sensitive_confirm), call open_page (or navigate Explorer sub_path), "
+        "then change the toggle/slider/dropdown yourself in the Windows Settings UI using find_ui_elements / "
+        "click_id / click_element and verify on screen. ownership_unavailable or no_direct_api only means direct "
+        "registry writes are off — always proceed via open_page + UI controls, never tell the user to click it manually. "
+        "(3) SENSITIVE ASK-USER RULE: For sensitive_confirm settings (Wi-Fi/Bluetooth/Airplane/Proxy/VPN/Privacy/"
+        "Startup/Clipboard/File Explorer flags/Windows Update/GPU), ask the user briefly (ask_user or verbally in Live Mode) "
+        "before toggling unless already explicitly confirmed, then apply it via UI controls. "
+        "(4) Only hand off to the user after opening the page for restricted_handoff (Security/Defender/BitLocker/UAC/"
+        "Accounts/PIN/Recovery), or when blocked by passwords, OTPs, admin consent, or Group Policy."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": ["categories", "search", "explain", "open_page", "read", "apply", "restore"],
+            },
+            "setting": {
+                "type": "string",
+                "description": "Exact lowercase setting ID from search results (e.g. 'apps_theme', 'wifi', 'windows_security').",
+            },
+            "query": {"type": "string", "description": "Search keywords when operation='search'."},
+            "category": {"type": "string", "description": "Optional category filter when operation='search'."},
+            "limit": {"type": "integer", "description": "Optional max search results (1-25, default 6) when operation='search'."},
+            "value": {"type": "string", "description": "Desired typed value for direct preferences (e.g. 'dark', 'light', 'on', 'off')."},
+        },
+        "required": ["operation"],
+    },
+}
+
 # Extra tools available to grounded agents (Vision + Gemini Live).
 if os.getenv("FLUX_CDP_SESSION") and os.getenv("FLUX_CDP_ORIGIN"):
     TOOL_DECLARATIONS.append(BROWSER_TOOL)
 if os.getenv("FLUX_SETTINGS_ADAPTER") != "0":
     TOOL_DECLARATIONS.append(SETTING_TOOL)
+    TOOL_DECLARATIONS.append(WINDOWS_SETTINGS_TOOL)
 
 GROUNDED_TOOL_DECLARATIONS: List[Dict[str, Any]] = TOOL_DECLARATIONS + [
     {
@@ -370,6 +410,7 @@ class OSExecutor:
         self.safety = safety or (controller.safety if controller else SafetyGuard())
         self.browser = BrowserActions(error_cls=SafetyViolation)
         self.settings = SettingsController(sleep_fn=self.safety.sleep_interruptible)
+        self.windows_settings = WindowsSettingsEngine(sleep_fn=self.safety.sleep_interruptible)
         self.controller = controller or WindowsController(safety=self.safety)
         self.on_action_point = on_action_point
         self.on_highlight = on_highlight
@@ -1117,6 +1158,17 @@ class OSExecutor:
 
         try:
             self.safety.check()
+            if name == "windows_settings":
+                response = self.windows_settings.execute(params)
+                msg = str(
+                    response.get("detail")
+                    or response.get("error")
+                    or response.get("reason")
+                    or response.get("operation")
+                    or "windows_settings"
+                )
+                self.safety.log_action(name, msg, ok=bool(response.get("ok")))
+                return response
             if name == "setting_control":
                 active_title = str((self.controller.get_active_window() or {}).get("title", "") or "")
                 req = {"active_window": active_title, **params}

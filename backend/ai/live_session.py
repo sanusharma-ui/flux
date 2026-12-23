@@ -273,13 +273,15 @@ class GeminiLiveSession:
     def _build_system_instruction(self) -> str:
         if self.safety.confirm_sensitive:
             rule = (
-                "Before clicking final Send on a message/email, deleting files, or submitting a payment/order, "
-                "pause and ask the user verbally for brief confirmation unless they already explicitly confirmed."
+                "Before clicking final Send on a message/email, deleting files, submitting a payment/order, "
+                "or changing a sensitive_confirm Windows setting (Wi-Fi/Bluetooth/Airplane/Proxy/VPN/privacy/startup/"
+                "clipboard/explorer flags/restart updates), pause and ask the user verbally for brief confirmation "
+                "unless they already explicitly confirmed."
             )
         else:
             rule = (
-                "Sensitive confirmation is OFF; you may complete messaging tasks directly, "
-                "but still never enter passwords, OTPs, or payment details."
+                "Sensitive confirmation is OFF; you may complete messaging and sensitive preference tasks directly, "
+                "but still never enter passwords, OTPs, PINs, or payment details."
             )
         return LIVE_SYSTEM_PROMPT_TEMPLATE.format(safety_rule=rule)
 
@@ -1118,7 +1120,11 @@ class GeminiLiveSession:
                     level="info",
                     meta=call_meta,
                 )
-                is_visual_mutation = name in _VISUAL_MUTATION_TOOLS
+                is_settings_nav = (
+                    name == "windows_settings"
+                    and str(args.get("operation") or "").strip().lower() == "open_page"
+                )
+                is_visual_mutation = name in _VISUAL_MUTATION_TOOLS or is_settings_nav
                 prior_map = self.os_executor.grounding
                 prior_hwnd = getattr(prior_map, "hwnd", None)
                 if is_visual_mutation:
@@ -1255,7 +1261,7 @@ class GeminiLiveSession:
                                 (time.monotonic(), hwnd, args["x"], args["y"], self._last_gray))
                             self._rejected_points = self._rejected_points[-8:]
                     if is_visual_mutation and (result.get("ok") or name in _CLICK_TOOLS or name in {"scroll", "type_text"}):
-                        delay = self._post_action_settle_delay(name)
+                        delay = self._post_action_settle_delay("open_url" if is_settings_nav else name)
                         completed_wait = await self._sleep_interruptible_async(delay)
                         if not completed_wait:
                             return
@@ -1271,10 +1277,13 @@ class GeminiLiveSession:
                                 await self._publish_frame(session, frame, snap)
                                 result["scan_truncated"] = snap.truncated or result.get("scan_truncated", False)
                                 result["active_window"] = snap.window_title
-                                if name in {"open_url", "open_app", "focus_window"}:
+                                if name in {"open_url", "open_app", "focus_window"} or is_settings_nav:
                                     result["visible_controls"] = snap.to_prompt_table(limit=80)
-                                    result["next_step"] = ("Verify active_window and the visible controls match the requested "
-                                                           "destination. If not, list_windows then focus_window before clicking.")
+                                    result.setdefault(
+                                        "next_step",
+                                        "Verify active_window and the visible controls match the requested "
+                                        "destination. If not, list_windows then focus_window before clicking.",
+                                    )
                                 if name in _COORDINATE_CLICKS | {"click_id", "click_element"} and result.get("ok"):
                                     old_ids = {el.id for el in prior_map.elements} if prior_map else set()
                                     ordered = sorted(snap.elements, key=lambda el: el.id in old_ids)[:24]

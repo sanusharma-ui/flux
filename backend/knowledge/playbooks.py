@@ -150,15 +150,21 @@ PLAYBOOKS: Tuple[AppPlaybook, ...] = (
     AppPlaybook(
         id="windows_settings",
         title="Windows Settings",
-        triggers=("settings", "dark mode", "light mode", "display settings", "bluetooth", "wi-fi", "wifi", "sound settings", "ms-settings"),
-        launch="Call open_app('Settings') (or focus existing 'Settings' window).",
+        triggers=(
+            "settings", "ms-settings", "dark mode", "light mode", "night light", "display",
+            "brightness", "refresh rate", "bluetooth", "wi-fi", "wifi", "airplane", "hotspot",
+            "sound", "volume", "notifications", "do not disturb", "focus assist", "power",
+            "battery", "game mode", "transparency", "taskbar", "privacy", "microphone",
+            "camera", "clipboard", "windows update", "storage",
+        ),
+        launch="Call windows_settings(operation='search', ...) then windows_settings(operation='open_page', setting=...) (or open_app('Settings') / focus_window('Settings')).",
         landmarks=(
+            "After open_page, find the target toggle, dropdown, slider, or link via find_ui_elements / click_id / click_element and apply it yourself — never stop at guiding unless it is restricted_handoff or blocked.",
             "Left sidebar: 'Find a setting' search box + categories (System, Bluetooth & devices, Network & internet, Personalization, Apps, Accounts, Windows Update).",
-            "For Dark Mode: confirm scope (Windows vs current app) first, read current mode, leave untouched if already matching, or use Personalization -> Colors -> Choose your mode -> Dark and verify read-back.",
-            "If a menu moved across Windows builds, search by intent in 'Find a setting' and check UIA state ('on'/'off'/'selected') before clicking.",
+            "For Dark Mode (`apps_theme`): `setting_control` can change app mode directly; for Windows theme/other settings, open Colors/Settings UI and check UIA state ('on'/'off'/'selected') before and after clicking.",
         ),
         blockers=(
-            "If a setting is disabled, managed by organization policy, or requires missing privileges, stop and hand off clearly to the user.",
+            "For sensitive_confirm settings, ask the user for brief confirmation before toggling unless already confirmed. Hand off only for restricted_handoff (Security/Account/PIN/Recovery/BitLocker/UAC), passwords, or Group Policy locks.",
         ),
     ),
     AppPlaybook(

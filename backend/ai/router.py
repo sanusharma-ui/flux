@@ -55,11 +55,12 @@ OBVIOUS_PC_CONTROL_RE = re.compile(
     r"minimize|maximize|focus|switch(?!\s+(?:statement|case)\b)\s+to|"
     r"click(?:\s+on)?|double[\s-]?click|right[\s-]?click|scroll(?:\s+(?:up|down|left|right))?|"
     r"type(?!\s+of\b)|press(?!\s+release\b)|drag|highlight|search|play(?!\s+(?:a\s+role|with\s+words)\b)|"
-    r"go\s+to|navigate\s+to|visit|mute|unmute)\b"
+    r"go\s+to|navigate\s+to|visit|mute|unmute|turn\s+(?:on|off)|enable|disable)\b"
     r"|"
     # 3. Unmistakable Hinglish / Hindi desktop action verbs
     r".*\b(?:kholo|khol\s+do|khol\s+de|khol\s+kar|kholke|chalao|chala\s+do|chala\s+de|"
-    r"band\s+karo|band\s+kar\s+do|band\s+kar\s+de|dabao|daba\s+do|"
+    r"band\s+karo|band\s+kar\s+do|band\s+kar\s+de|dabao|daba\s+do|chalu\s+kar(?:o|\s+do|\s+de)|"
+    r"on\s+kar(?:o|\s+do|\s+de)|off\s+kar(?:o|\s+do|\s+de)|"
     r"likh\s+do|likho|(?:scroll|type|click|search|play|highlight|switch|focus)\s+karo)\b"
     r"|"
     # 4. Known Windows app / web target paired with an action verb in either order
