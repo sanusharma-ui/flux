@@ -1,0 +1,33 @@
+appId: com.sanusharma.flux
+productName: FLUX
+asar: true
+electronDist: node_modules/electron/dist
+compression: normal
+npmRebuild: false
+directories:
+  output: ../artifacts
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - "!**/*.map"
+  - "!**/.env*"
+extraResources:
+  - from: ../frozen/flux-backend
+    to: backend
+    filter:
+      - "**/*"
+      - "!**/.env*"
+      - "!**/*.sqlite*"
+win:
+  target: nsis
+  verifyUpdateCodeSignature: true
+nsis:
+  oneClick: true
+  perMachine: false
+  deleteAppDataOnUninstall: false
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+publish:
+  provider: github
+  owner: sanusharma-ui
+  repo: flux
+  releaseType: release

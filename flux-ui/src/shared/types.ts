@@ -12,6 +12,26 @@ export type FluxStatus =
   | "error"
   | "offline";
 
+export type UpdateStatus =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "downloaded"
+  | "up-to-date"
+  | "error"
+  | "unsupported";
+
+export interface UpdateState {
+  supported: boolean;
+  currentVersion: string;
+  status: UpdateStatus;
+  availableVersion?: string;
+  progress?: number;
+  error?: string;
+  lastCheckedAt?: number;
+}
+
 export type MessageRole = "user" | "flux" | "system";
 
 export interface ChatMessage {
@@ -45,6 +65,7 @@ export interface FluxSnapshot {
   auraPreview: boolean;
   settings: FluxSettings;
   messages: ChatMessage[];
+  updateState: UpdateState;
 }
 
 export interface ActionPoint {
@@ -152,6 +173,8 @@ export interface FluxBridgeApi {
   saveBackendConfig: (values: Partial<BackendConfig>) => Promise<SaveConfigResult>;
   testBackendKeys: () => Promise<KeysTestResult>;
   listNvidiaModels: (apiKey?: string) => Promise<string[]>;
+  checkForUpdates: () => Promise<UpdateState>;
+  installUpdate: () => Promise<boolean>;
   onSnapshot: (listener: (snapshot: FluxSnapshot) => void) => () => void;
   onFocusComposer: (listener: () => void) => () => void;
   onSpeechReply: (listener: (text: string) => void) => () => void;

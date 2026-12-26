@@ -9,6 +9,21 @@ from backend.os_control.grounding import GroundedElement, GroundingSnapshot, Scr
 from backend.os_control.intent import check_click
 
 
+def test_short_label_cannot_bypass_ambiguity_or_choose_an_unrelated_action():
+    first = GroundedElement(1, "Studio Lens Plus", "Hyperlink", 400, 240, 160, 45)
+    second = GroundedElement(2, "Studio Lens Mini", "Hyperlink", 400, 350, 160, 45)
+    button = GroundedElement(3, "Remove Lens", "Button", 400, 460, 160, 45)
+    assert check_click("Lens", "click_id", {"id": 1}, GroundingSnapshot((first,))) is None
+    for snap, args in [(GroundingSnapshot((first, second)), {"id": 1}),
+                       (GroundingSnapshot((first,), truncated=True), {"id": 1}),
+                       (GroundingSnapshot((button,)), {"id": 3}),
+                       (GroundingSnapshot((first, button)), {"id": 3})]:
+        assert not check_click("Lens", "click_id", args, snap)["ok"]
+    assert not check_click("Lens", "click", {"x": 400, "y": 240}, GroundingSnapshot((first,)))["ok"]
+    link = GroundedElement(4, "Save as", "Hyperlink", 200, 180, 90, 30)
+    assert not check_click("Save", "click_id", {"id": 4}, GroundingSnapshot((link,)))["ok"]
+
+
 def test_select_elements_prefers_interactive_and_drops_static_duplicate():
     raw = [
         {"name": "Activity", "control_type": "Text", "x": 400, "y": 120, "width": 140, "height": 28, "region": "main"},

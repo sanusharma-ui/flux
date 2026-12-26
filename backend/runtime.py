@@ -725,7 +725,7 @@ class Runtime(QObject):
             self.emit({"type": "config_saved", "ok": False, "message": "No settings provided."})
             return
 
-        env_path = Path(__file__).resolve().parents[1] / ".env"
+        env_path = config.settings_file(__file__)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(

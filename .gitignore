@@ -4,6 +4,10 @@
 __pycache__/
 *.py[cod]
 /models/
+/.build/
+/release/
+*.pfx
+*.p12
 
 node_modules/
 flux-ui/dist/

@@ -19,6 +19,8 @@ interface ExpandedPanelProps {
   onCollapse: () => void;
   onClearMessages: () => void;
   onOpenMonitor: () => void;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
   onTerminate: () => void;
 }
 
@@ -134,6 +136,8 @@ export function ExpandedPanel({
   onCollapse,
   onClearMessages,
   onOpenMonitor,
+  onCheckForUpdates,
+  onInstallUpdate,
   onTerminate,
 }: ExpandedPanelProps) {
   const [input, setInput] = useState("");
@@ -290,6 +294,7 @@ export function ExpandedPanel({
       {settingsOpen && (
         <SettingsMenu
           settings={snapshot.settings}
+          updateState={snapshot.updateState}
           auraPreview={snapshot.auraPreview}
           connected={snapshot.connected}
           hasMessages={snapshot.messages.length > 0}
@@ -298,10 +303,31 @@ export function ExpandedPanel({
           onOpenApiKeys={() => setKeysOpen(true)}
           onOpenMonitor={onOpenMonitor}
           onOpenBackendSettings={() => onAction("settings")}
+          onCheckForUpdates={onCheckForUpdates}
+          onInstallUpdate={onInstallUpdate}
           onClearMessages={onClearMessages}
           onQuit={onTerminate}
           onClose={() => setSettingsOpen(false)}
         />
+      )}
+
+      {(snapshot.updateState.status === "available" ||
+        snapshot.updateState.status === "downloading" ||
+        snapshot.updateState.status === "downloaded") && (
+        <div className="update-banner" role="status" aria-live="polite">
+          <span className="update-banner-text">
+            {snapshot.updateState.status === "downloaded"
+              ? `Update v${snapshot.updateState.availableVersion ?? "latest"} ready`
+              : snapshot.updateState.status === "downloading"
+                ? `Downloading v${snapshot.updateState.availableVersion ?? "latest"} (${snapshot.updateState.progress ?? 0}%)`
+                : `Update v${snapshot.updateState.availableVersion ?? "latest"} found`}
+          </span>
+          {snapshot.updateState.status === "downloaded" && (
+            <button type="button" className="update-banner-btn" onClick={onInstallUpdate}>
+              Restart &amp; Update
+            </button>
+          )}
+        </div>
       )}
 
       {keysOpen ? (

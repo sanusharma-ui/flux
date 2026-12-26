@@ -2,7 +2,7 @@
 from unittest import TestCase
 from unittest.mock import Mock
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from backend.os_control.executor import OSExecutor
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
@@ -32,6 +32,74 @@ class ClickSafetyTests(TestCase):
     def bind(self, name, source="uia"):
         el = GroundedElement(1, name, "Button", 500, 500, 30, 20, source=source)
         self.executor.set_grounding(GroundingSnapshot((el,), hwnd=7))
+
+    def bind_rendered(self, role, draw_control, **fields):
+        image = Image.new("RGB", (1001, 1001), "white")
+        draw_control(ImageDraw.Draw(image))
+        screen = ScreenCapture(grabber=lambda: image)
+        screen.capture()
+        self.executor = self.executor.for_screen(screen)
+        target = GroundedElement(1, "Primary item", role, 500, 500, 300, 80, **fields)
+        self.hit = [vars(target).copy()]
+        self.inspector._element_provider = lambda _: self.hit
+        self.executor.set_grounding(GroundingSnapshot((target,), hwnd=7))
+        self.ctrl.get_cursor_pos.side_effect = lambda: self.ctrl.move.return_value
+        return self.executor.grounding
+
+    def test_link_title_above_or_below_empty_center_and_distinct_retry(self):
+        for top in [465, 519]:
+            def render(draw):
+                draw.text((365, top), "Primary item", fill="black")
+            snap = self.bind_rendered("Hyperlink", render)
+            first = self.executor.execute("click_id", {"id": 1})
+            self.assertTrue(first["ok"], first)
+            self.assertTrue(top <= first["y"] <= top + 16, first)
+            self.executor.set_grounding(snap)
+            retry = self.executor.execute("click_element", {"query": "Primary item"})
+            self.assertTrue(retry["ok"], retry)
+            self.assertNotEqual((first["x"], first["y"]), (retry["x"], retry["y"]))
+            self.executor.set_grounding(snap)
+            self.assertTrue(self.executor.execute("click_id", {"id": 1})["retry_blocked"])
+
+    def test_wide_checkbox_hits_square_and_unknown_state_cannot_retoggle(self):
+        snap = self.bind_rendered("CheckBox", lambda draw: draw.rectangle((358, 491, 376, 509), outline="black"))
+        first = self.executor.execute("click_element", {"query": "Primary item"})
+        self.assertTrue(first["ok"], first)
+        self.assertAlmostEqual(first["x"], 367)
+        self.executor.set_grounding(snap)
+        self.assertTrue(self.executor.execute("click_id", {"id": 1})["retry_blocked"])
+        self.assertEqual(self.flags, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP])
+
+    def test_checkbox_changed_on_hover_is_never_pressed(self):
+        self.bind_rendered("CheckBox", lambda draw: None, state="off")
+        def change(*args):
+            self.hit[0]["state"] = "on"
+            return (500, 500)
+        self.ctrl.move.side_effect = change
+        self.assertFalse(self.executor.execute("click_id", {"id": 1})["ok"])
+        self.assertFalse(self.flags)
+
+    def test_small_checkbox_retry_requires_unchanged_readback_and_new_point(self):
+        box = GroundedElement(1, "Mark", "CheckBox", 500, 500, 10, 16, state="off")
+        self.hit = [vars(box).copy()]
+        self.inspector._element_provider = lambda _: self.hit
+        snap = GroundingSnapshot((box,), hwnd=7)
+        self.executor.set_grounding(snap)
+        first = self.executor.execute("click_id", {"id": 1})
+        self.assertEqual(first["unchanged_state"], "off")
+        self.executor.set_grounding(snap)
+        retry = self.executor.execute("click_id", {"id": 1})
+        self.assertTrue(retry["ok"], retry)
+        self.assertTrue(495 < retry["x"] < 505 and retry["x"] != 500)
+        self.executor.set_grounding(snap)
+        self.assertTrue(self.executor.execute("click_id", {"id": 1})["retry_blocked"])
+        self.assertEqual(len(self.flags), 4)
+
+    def test_hud_cannot_receive_task_input(self):
+        self.executor.set_grounding(GroundingSnapshot(hwnd=7, window_title="FLUX HUD"))
+        result = self.executor.execute("click", {"x": 500, "y": 500})
+        self.assertIn("focus", result["error"])
+        self.assertFalse(self.flags)
 
     def test_exact_hit_and_used_map(self):
         self.assertTrue(self.executor.execute("click_id", {"id": 1})["ok"])

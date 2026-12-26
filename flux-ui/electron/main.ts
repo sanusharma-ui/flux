@@ -13,12 +13,14 @@ import type {
   TraceCategory,
   TraceEvent,
   TraceLevel,
+  UpdateState,
 } from "../src/shared/types";
 import { exportDiagnosticPdfReport } from "./pdfReport";
 import { PythonBridge } from "./pythonBridge";
 import { SettingsStore } from "./settingsStore";
 import { FluxTray } from "./tray";
 import { WindowManager } from "./windowManager";
+import { startUpdates } from "./updates";
 
 const singleInstance = app.requestSingleInstanceLock();
 if (!singleInstance) {
@@ -48,6 +50,13 @@ let store: SettingsStore;
 let windows: WindowManager;
 let backend: PythonBridge;
 let tray: FluxTray;
+let updates: ReturnType<typeof startUpdates> | undefined;
+let updateNotifiedVersion: string | undefined;
+let updateState: UpdateState = {
+  supported: false,
+  currentVersion: app.getVersion(),
+  status: "unsupported",
+};
 
 function isAuraActive(): boolean {
   if (liveActive) return true;
@@ -70,6 +79,7 @@ function buildSnapshot(): FluxSnapshot {
     auraPreview,
     settings: store.get(),
     messages,
+    updateState,
   };
 }
 
@@ -107,7 +117,7 @@ function syncAll(): void {
   windows?.setAuraVisible(snap.auraActive);
   windows?.broadcast("flux:snapshot", snap);
   windows?.sendToMonitor("flux:snapshot", snap);
-  tray?.refresh(paused);
+  tray?.refresh(paused, updateState);
 }
 
 function releaseHudFocus(): void {
@@ -140,9 +150,30 @@ async function terminateFlux(): Promise<void> {
   globalShortcut.unregisterAll();
   windows?.setAuraVisible(false);
   tray?.destroy();
-  await backend?.stop();
+  const backendClosed = await backend?.stop();
+  updates?.stop(backendClosed === true);
   windows?.closeAll();
   app.quit();
+}
+
+async function installPendingUpdate(): Promise<boolean> {
+  if (quitting || !updates || updates.getState().status !== "downloaded") return false;
+  quitting = true;
+  liveActive = false;
+  liveMuted = false;
+  windows?.broadcast("flux:guidance-clear", undefined);
+  globalShortcut.unregisterAll();
+  windows?.setAuraVisible(false);
+  tray?.destroy();
+  const backendClosed = await backend?.stop();
+  if (backendClosed !== true) {
+    updates.stop(false);
+    windows?.closeAll();
+    app.quit();
+    return false;
+  }
+  windows?.closeAll();
+  return updates.install();
 }
 
 function emergencyStop(): void {
@@ -449,6 +480,15 @@ function registerIpc(): void {
       }
     });
   });
+
+  ipcMain.handle("flux:check-for-updates", async () => {
+    if (!updates) return updateState;
+    updateState = await updates.check();
+    syncAll();
+    return updateState;
+  });
+
+  ipcMain.handle("flux:install-update", () => installPendingUpdate());
 }
 
 function registerShortcuts(): void {
@@ -614,6 +654,12 @@ app.whenReady().then(() => {
     onBackendSettings: () => {
       if (connected) backend.send({ type: "settings" });
     },
+    onCheckForUpdates: () => {
+      if (updates) void updates.check();
+    },
+    onInstallUpdate: () => {
+      void installPendingUpdate();
+    },
     onTerminate: () => {
       void terminateFlux();
     },
@@ -623,6 +669,46 @@ app.whenReady().then(() => {
   windows.createAll();
   registerShortcuts();
   backend.start(process.platform === "win32" ? windows.hud?.getNativeWindowHandle().readUInt32LE(0) : undefined);
+  if (app.isPackaged && process.platform === "win32") {
+    try {
+      updates = startUpdates({
+        currentVersion: app.getVersion(),
+        onTrace: (stage, failed, detail) => {
+          if (!quitting) {
+            pushTrace({
+              category: "IPC",
+              level: failed ? "warn" : "info",
+              stage: "auto_update",
+              detail: detail ? `${stage}: ${detail}` : stage,
+            });
+          }
+        },
+        onState: (next) => {
+          updateState = next;
+          if (!quitting) {
+            if (next.status === "downloaded") {
+              const tag = next.availableVersion ?? "latest";
+              if (updateNotifiedVersion !== tag) {
+                updateNotifiedVersion = tag;
+                pushMessage("system", `Update v${tag} is ready. Click Restart & Update or quit FLUX to install.`);
+              }
+            }
+            syncAll();
+          }
+        },
+      });
+      updateState = updates.getState();
+    } catch {
+      updateState = {
+        supported: false,
+        currentVersion: app.getVersion(),
+        status: "error",
+        error: "Updater unavailable",
+      };
+      pushTrace({ category: "IPC", level: "warn", stage: "auto_update", detail: "Updater unavailable" });
+    }
+  }
+  tray.refresh(paused, updateState);
 
   app.on("second-instance", () => {
     windows.setExpanded(true, true);

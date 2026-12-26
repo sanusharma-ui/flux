@@ -236,7 +236,7 @@ class SettingsDialog(QDialog):
             "TELEGRAM_ENABLED": "true" if self.telegram_enabled.isChecked() else "false",
         }
 
-        env_path = Path(__file__).resolve().parents[1] / ".env"
+        env_path = config.settings_file(__file__)
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(

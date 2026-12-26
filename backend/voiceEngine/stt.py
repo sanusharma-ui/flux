@@ -234,7 +234,8 @@ def _transcribe_audio(audio):
     t0 = time.perf_counter()
     try:
         result = subprocess.run(
-            [sys.executable, str(_WORKER)],
+            [sys.executable, "--whisper-worker" if getattr(sys, "frozen", False) else str(_WORKER)],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             input=np.asarray(audio, dtype="<f4").tobytes(),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

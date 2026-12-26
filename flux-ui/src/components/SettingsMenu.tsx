@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { AuraTheme, FluxSettings } from "../shared/types";
+import type { AuraTheme, FluxSettings, UpdateState } from "../shared/types";
 
 const AURA_SWATCHES: { id: AuraTheme; label: string; bg: string }[] = [
   { id: "amber", label: "Amber Ember", bg: "linear-gradient(135deg, #FFB020, #FF6B2B)" },
@@ -12,6 +12,7 @@ const AURA_SWATCHES: { id: AuraTheme; label: string; bg: string }[] = [
 
 interface SettingsMenuProps {
   settings: FluxSettings;
+  updateState: UpdateState;
   auraPreview: boolean;
   connected: boolean;
   hasMessages: boolean;
@@ -20,6 +21,8 @@ interface SettingsMenuProps {
   onOpenApiKeys: () => void;
   onOpenMonitor: () => void;
   onOpenBackendSettings: () => void;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
   onClearMessages: () => void;
   onQuit: () => void;
   onClose: () => void;
@@ -27,6 +30,7 @@ interface SettingsMenuProps {
 
 export function SettingsMenu({
   settings,
+  updateState,
   auraPreview,
   connected,
   hasMessages,
@@ -35,6 +39,8 @@ export function SettingsMenu({
   onOpenApiKeys,
   onOpenMonitor,
   onOpenBackendSettings,
+  onCheckForUpdates,
+  onInstallUpdate,
   onClearMessages,
   onQuit,
   onClose,
@@ -203,6 +209,46 @@ export function SettingsMenu({
         }}
       >
         <span className="menu-row-label">Clear Chat</span>
+      </button>
+
+      <button
+        type="button"
+        role="menuitem"
+        className="menu-row"
+        disabled={
+          !updateState.supported ||
+          updateState.status === "checking" ||
+          updateState.status === "available" ||
+          updateState.status === "downloading"
+        }
+        title={updateState.error || `FLUX v${updateState.currentVersion}`}
+        onClick={() => {
+          if (updateState.status === "downloaded") {
+            onInstallUpdate();
+          } else {
+            onCheckForUpdates();
+          }
+          onClose();
+        }}
+      >
+        <span className="menu-row-label">
+          {updateState.status === "downloaded"
+            ? `Restart & Update (v${updateState.availableVersion ?? "new"})`
+            : `Updates · v${updateState.currentVersion}`}
+        </span>
+        <span className={`menu-pill ${updateState.status === "downloaded" ? "is-on" : ""}`}>
+          {!updateState.supported
+            ? "DEV"
+            : updateState.status === "downloaded"
+              ? "READY"
+              : updateState.status === "downloading"
+                ? `${updateState.progress ?? 0}%`
+                : updateState.status === "checking" || updateState.status === "available"
+                  ? "..."
+                  : updateState.status === "up-to-date"
+                    ? "LATEST"
+                    : "CHECK"}
+        </span>
       </button>
 
       <div className="menu-sep" role="separator" />

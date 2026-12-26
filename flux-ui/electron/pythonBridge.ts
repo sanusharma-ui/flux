@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { app } from "electron";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -57,18 +58,24 @@ export class PythonBridge {
   constructor(private callbacks: PythonBridgeCallbacks) {}
 
   start(hudHandle?: number): void {
-    const root = process.env.FLUX_BACKEND_ROOT || path.resolve(__dirname, "../..");
-    if (!existsSync(path.join(root, "backend", "runtime.py"))) {
-      this.callbacks.onDisconnect("Python backend not found. Launch FLUX using `python main.py` from the project root.");
+    const installed = app.isPackaged;
+    const root = installed ? path.join(process.resourcesPath, "backend")
+      : process.env.FLUX_BACKEND_ROOT || path.resolve(__dirname, "../..");
+    const host = path.join(root, "flux-backend.exe");
+    if (!existsSync(installed ? host : path.join(root, "backend", "runtime.py"))) {
+      this.callbacks.onDisconnect(installed ? "FLUX backend missing. Repair the installation."
+        : "Python backend not found. Launch FLUX using `python main.py` from the project root.");
       return;
     }
 
-    const pythonBin = process.env.FLUX_PYTHON || "python";
-    const child = spawn(pythonBin, ["-u", "-m", "backend.runtime"], {
+    const pythonBin = installed ? host : process.env.FLUX_PYTHON || "python";
+    const child = spawn(pythonBin, installed ? [] : ["-u", "-m", "backend.runtime"], {
       cwd: root,
       windowsHide: true,
       stdio: "pipe",
-      env: { ...process.env, PYTHONIOENCODING: "utf-8", FLUX_UI_PID: String(process.pid), FLUX_HUD_HWND: String(hudHandle ?? 0) },
+      env: { ...process.env, PYTHONIOENCODING: "utf-8", FLUX_UI_PID: String(process.pid),
+        FLUX_HUD_HWND: String(hudHandle ?? 0),
+        ...(installed ? { FLUX_DATA_DIR: app.getPath("userData") } : {}) },
     });
 
     this.child = child;
@@ -201,7 +208,8 @@ export class PythonBridge {
 
     child.once("error", () => {
       this.ready = false;
-      this.callbacks.onDisconnect("Could not start Python runtime. Run `python main.py` from the project root.");
+      this.callbacks.onDisconnect(installed ? "Could not start the installed FLUX backend."
+        : "Could not start Python runtime. Run `python main.py` from the project root.");
     });
 
     child.once("close", () => {
@@ -212,7 +220,8 @@ export class PythonBridge {
       rl.close();
       this.ready = false;
       if (!this.stopping) {
-        this.callbacks.onDisconnect("Python backend stopped unexpectedly. Check the terminal and restart `python main.py`.");
+        this.callbacks.onDisconnect(installed ? "FLUX backend stopped unexpectedly. Restart FLUX."
+          : "Python backend stopped unexpectedly. Check the terminal and restart `python main.py`.");
       }
     });
   }
@@ -239,8 +248,7 @@ export class PythonBridge {
     return true;
   }
 
-  async stop(): Promise<void> {
-    if (this.stopping) return this.stopped;
+  async stop(): Promise<boolean> {
     this.stopping = true;
     this.ready = false;
     const child = this.child;
@@ -251,18 +259,19 @@ export class PythonBridge {
         // Ignore pipe write errors on shutdown.
       }
     }
-    const timeout = new Promise<void>((resolve) => {
-      setTimeout(() => {
-        if (child && !child.killed) {
-          try {
-            child.kill();
-          } catch {
-            // Ignore kill errors.
-          }
-        }
-        resolve();
-      }, 2600);
-    });
-    await Promise.race([this.stopped, timeout]);
+    const closed = async (ms: number) => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([
+          this.stopped.then(() => true),
+          new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), ms); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    if (await closed(2600)) return true;
+    try { child?.kill(); } catch { return false; }
+    return closed(2000);
   }
 }

@@ -947,6 +947,8 @@ class UIAutomationInspector:
                         st = _extract_setting_state(p_elem, ct_name, cached=False)
                         if st:
                             chain_item["state"] = st
+                        if ct_name == "CheckBox":
+                            chain_item["runtime_id"] = _runtime_id(p_elem)
                         chain.append(chain_item)
                         if get_parent is None:
                             break
@@ -1257,7 +1259,7 @@ class UIAutomationInspector:
                                                     entry_dict["expanded"] = exp
                                                 if st:
                                                     entry_dict["state"] = st
-                                                if ct_name in {"Edit", "ComboBox", "Document"}:
+                                                if ct_name in {"Edit", "ComboBox", "Document", "CheckBox"}:
                                                     entry_dict["runtime_id"] = _runtime_id(elem_ptr)
                                                 results.append(entry_dict)
 

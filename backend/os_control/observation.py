@@ -13,10 +13,14 @@ class ObservationError(RuntimeError):
     """The desktop changed or cannot be mapped to the primary display."""
 
 
+class ObservationChanged(ObservationError):
+    """A transition interrupted this capture. Retry only the read."""
+
+
 def _badge_identity(el):
     # A focused input can expand. Use its current rectangle for the click,
     # but retain the badge only when Windows still identifies the same input.
-    if el.runtime_id and el.control_type in {"Edit", "ComboBox"}:
+    if el.runtime_id and el.control_type in {"Edit", "ComboBox", "CheckBox"}:
         return replace(el, id=0, x=0, y=0, width=0, height=0, help="")
     return replace(el, id=0)
 
@@ -66,7 +70,15 @@ def observe(executor, screen, grounder, *, active=None, goal="", force_ocr=False
             prior = {}
             if (previous is not None and previous.context == key and previous.image_size == image.size
                     and previous.browser_stamp == snap.browser_stamp and previous.current_url == snap.current_url):
-                prior = {_badge_identity(el): el.id for el in previous.elements}
+                for el in previous.elements:
+                    identity = _badge_identity(el)
+                    prior[identity] = el.id if identity not in prior else None
+                seen = set()
+                for el in snap.elements:
+                    identity = _badge_identity(el)
+                    if identity in seen:
+                        prior.pop(identity, None)
+                    seen.add(identity)
             snap = replace(snap, elements=tuple(
                 replace(el, id=prior.pop(_badge_identity(el), None) or next(live_ids)) for el in snap.elements))
         frame = screen.capture(image=image, draw_grid=True, defer_reference=True,
@@ -81,10 +93,10 @@ def observe(executor, screen, grounder, *, active=None, goal="", force_ocr=False
                 def document_valid():
                     return bridge.inspect_active_tab(title)[0] == url
             if not document_valid():
-                raise ObservationError("Browser document changed during capture.")
+                raise ObservationChanged("Browser document changed during capture.")
             snap = replace(snap, document_valid=document_valid)
         if context_key(current()) != key:
-            raise ObservationError("Foreground window or document changed during capture.")
+            raise ObservationChanged("Foreground window or document changed during capture.")
     except Exception as exc:
         executor.invalidate_observation()
         screen.reset_diff()

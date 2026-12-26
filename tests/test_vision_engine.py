@@ -62,6 +62,22 @@ class PlaybooksAndMemoryTests(unittest.TestCase):
 
 
 class VisionControlEngineTests(unittest.TestCase):
+    def test_capture_transition_retries_read_only(self):
+        from backend.os_control.observation import observe, ObservationChanged
+        engine, ctrl, prompts, *_ = self._setup_engine([
+            ([("click_id", {"id": 2})], ""), ([], "Done")])
+        def capture(*args, **kwargs):
+            if len(prompts) == 1 and not getattr(capture, "retried", False):
+                capture.retried = True
+                raise ObservationChanged("Foreground changed")
+            return observe(*args, **kwargs)
+        with patch("backend.ai.vision_engine.observe", side_effect=capture) as reads:
+            result = engine.run("click Profile")
+        self.assertEqual(reads.call_count, 3)
+        self.assertEqual(result.status, "unknown")
+        self.assertIn("No navigation confirmed", prompts[-1])
+        ctrl.click.assert_called_once()
+
     def _setup_engine(self, responses, *, elements=None, mem_path=None):
         safety = SafetyGuard(mouse_takeover_enabled=False)
         ctrl = MagicMock(spec=WindowsController)

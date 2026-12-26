@@ -19,6 +19,9 @@ class SpeechRecognitionTests(unittest.TestCase):
         self.audio = np.full(6 * 44100, 4096, dtype=np.int16)
         self.record_patch = patch.object(sd, "rec", return_value=self.audio)
         self.patches = [
+            # A local fallback test must never use a configured cloud credential.
+            patch.object(config, "GEMINI_API_KEY", ""),
+            patch.object(config, "GROQ_API_KEY", ""),
             patch.object(sd, "default", self.device),
             patch.object(sd, "query_devices", return_value={"default_samplerate": 44100, "max_input_channels": 2}),
             self.record_patch,

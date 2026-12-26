@@ -21,6 +21,8 @@ const api: FluxBridgeApi = {
   saveBackendConfig: (values) => ipcRenderer.invoke("flux:save-backend-config", values),
   testBackendKeys: () => ipcRenderer.invoke("flux:test-backend-keys"),
   listNvidiaModels: (apiKey?: string) => ipcRenderer.invoke("flux:list-nvidia-models", apiKey),
+  checkForUpdates: () => ipcRenderer.invoke("flux:check-for-updates"),
+  installUpdate: () => ipcRenderer.invoke("flux:install-update"),
   onSnapshot: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, snapshot: FluxSnapshot) => listener(snapshot);
     ipcRenderer.on("flux:snapshot", wrapped);

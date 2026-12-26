@@ -1,4 +1,4 @@
-import { BrowserWindow, screen, type Rectangle } from "electron";
+import { app, BrowserWindow, screen, type Rectangle } from "electron";
 import path from "node:path";
 import type { FluxSettings, TraceEvent } from "../src/shared/types";
 
@@ -41,7 +41,7 @@ export class WindowManager {
   }
 
   private rendererTarget(hash?: string): { url?: string; file?: string; hash?: string } {
-    const devUrl = process.env.FLUX_DEV_URL;
+    const devUrl = app.isPackaged ? undefined : process.env.FLUX_DEV_URL;
     if (devUrl) {
       return { url: hash ? `${devUrl}#${hash}` : devUrl };
     }
@@ -511,7 +511,7 @@ export class WindowManager {
       this.monitor = null;
     });
 
-    const devUrl = process.env.FLUX_DEV_URL;
+    const devUrl = app.isPackaged ? undefined : process.env.FLUX_DEV_URL;
     if (devUrl) {
       void this.monitor.loadURL(`${devUrl.replace(/\/+$/, "")}/monitor.html`);
     } else {

@@ -707,6 +707,42 @@
     background: var(--border-hairline);
   }
 
+  .update-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 12px;
+    background: color-mix(in srgb, var(--accent) 12%, rgba(14, 12, 18, 0.92));
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    font-size: 11px;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .update-banner-text {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--accent);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .update-banner-btn {
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--accent-on);
+    background: var(--accent-grad);
+    flex-shrink: 0;
+  }
+
+  .update-banner-btn:hover:not(:disabled) {
+    filter: brightness(1.1);
+  }
+
   .aura-picker-wrap {
     padding: 4px 9px 7px;
     display: flex;

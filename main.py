@@ -20,6 +20,9 @@ def main():
     env["FLUX_BACKEND_ROOT"] = str(ROOT)
     if not (frontend / "node_modules/electron/dist").is_dir():
         subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=frontend, env=env, check=True)
+        # Recent Electron packages fetch their development binary on first use.
+        if not (frontend / "node_modules/electron/dist").is_dir():
+            subprocess.run([npm, "run", "install:electron"], cwd=frontend, env=env, check=True)
     sources = [frontend / "package.json", frontend / "vite.config.ts"]
     for folder in ("src", "electron", "scripts"):
         folder_path = frontend / folder

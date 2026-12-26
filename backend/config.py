@@ -1,10 +1,20 @@
-"""Local configuration for FLUX. Secrets are loaded from the root .env file."""
+"""Use the project .env in development and per-user storage in installed builds."""
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+def settings_file(module_file=__file__):
+    if not getattr(sys, "frozen", False):
+        return Path(module_file).resolve().parents[1] / ".env"
+    # Electron supplies its userData directory. Never write into the install tree.
+    root = Path(os.environ.get("FLUX_DATA_DIR") or Path.home() / ".flux")
+    root.mkdir(parents=True, exist_ok=True)
+    return root / ".env"
+
+
+load_dotenv(settings_file(), override=False)
 APP_NAME = os.getenv("ASSISTANT_NAME", "FLUX")
 
 # Vision provider priority: "auto" (Gemini -> NVIDIA failover), "nvidia" (NVIDIA first), "gemini" (Gemini first)

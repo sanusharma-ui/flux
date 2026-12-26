@@ -1,0 +1,98 @@
+name: Build and Release FLUX (Windows)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer override (e.g. 1.0.5)"
+        required: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.13 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          architecture: "x64"
+
+      - name: Setup Node.js 24 x64
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "flux-ui/package-lock.json"
+
+      - name: Resolve release version
+        shell: pwsh
+        run: |
+          $manual = "${{ inputs.version }}".Trim()
+          if ($manual) {
+            if ($manual -notmatch '^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$') {
+              throw "Invalid version override: $manual"
+            }
+            $ver = $manual
+          } elseif ("${{ github.ref_type }}" -eq "tag" -and "${{ github.ref_name }}" -match '^v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$') {
+            $ver = $Matches[1]
+          } else {
+            $pkg = Get-Content "flux-ui/package.json" -Raw | ConvertFrom-Json
+            $parts = $pkg.version.Split(".")
+            $major = [int]$parts[0]
+            $minor = [int]$parts[1]
+            $pkgPatch = [int]$parts[2]
+            $runNum = [int]"${{ github.run_number }}"
+            $patch = if ($runNum -gt $pkgPatch) { $runNum } else { $pkgPatch + $runNum }
+            $ver = "$major.$minor.$patch"
+          }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved release version: $ver"
+
+      - name: Build, test, freeze, package, and verify Windows installer
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          python scripts/windows/build.py --ci --version "$env:RELEASE_VERSION"
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = $env:RELEASE_VERSION
+          $tag = "v$ver"
+          $dir = "release/$ver"
+          $files = @(
+            "$dir/FLUX-Setup-$ver-x64.exe",
+            "$dir/FLUX-Setup-$ver-x64.exe.blockmap",
+            "$dir/latest.yml"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { throw "Missing release artifact: $f" }
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "FLUX $tag" --generate-notes
+          }

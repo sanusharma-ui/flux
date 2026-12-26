@@ -7,6 +7,15 @@ from backend.telemetry import trace
 from backend.os_control.intent import click_label, matches_label
 
 
+def link_feedback(before, after):
+    """A foreground transition is useful evidence, but cannot prove the destination."""
+    if (before.hwnd, before.window_title, before.current_url, before.browser_stamp) != (
+            after.hwnd, after.window_title, after.current_url, after.browser_stamp):
+        return "Window or document changed. Verify the actual destination before claiming success."
+    return ("No navigation confirmed. Inspect the target, new tabs or loading state. "
+            "Do not repeat the same point. Use another verified link method if necessary.")
+
+
 _DARK_MODE_GOAL_RE = re.compile(
     r"\b(?:dark\s+mode|dark\s+theme)\b.*\b(?:on|enable|activate|chalu|laga|karo|kar\s+do|set|switch)\b"
     r"|\b(?:turn\s+on|enable|activate|switch\s+to|set)\b.*\b(?:dark\s+mode|dark\s+theme)\b",
@@ -49,8 +58,10 @@ class ActionOutcome:
             effect, reason = "verified", result["state"]
         elif tool == "scroll" and result.get("effect_verified") is True:
             effect, reason = "verified", "pane_moved"
-        elif tool in {"click_id", "click_element"} and result.get("observed_state"):
+        elif tool in {"click_id", "click_element", "scroll_until_visible"} and result.get("observed_state"):
             effect, reason = "verified", "control_state_changed"
+        elif result.get("control_type") == "CheckBox":
+            reason = "state_unchanged" if result.get("unchanged_state") else "state_unconfirmed"
         elif tool in {"click_id", "click_element", "click"} and result.get("focus_matched"):
             effect, reason = "verified", "field_focused"
         elif tool == "focus_window" and result.get("effect_verified") is True:
@@ -58,8 +69,10 @@ class ActionOutcome:
         outcome = cls(tool, "delivered" if delivered else "unconfirmed", effect, reason)
         result.update(attempt_id=attempt_id, delivery=outcome.delivery, effect=effect,
                       effect_verified=effect == "verified", effect_reason=reason, goal_status="unknown")
+        states = {key: result[key] for key in ("previous_state", "observed_state", "unchanged_state")
+                  if result.get(key) in ("on", "off", "indeterminate", "selected", "unselected")}
         trace("OS", "action_outcome", f"{tool} / {outcome.delivery} / {reason}",
-              meta={"mode": mode, **vars(outcome)})
+              meta={"mode": mode, **vars(outcome), **states})
         return outcome
 
     def proves_goal(self, goal, result, active):

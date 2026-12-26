@@ -1,4 +1,5 @@
 import { Menu, Tray, nativeImage } from "electron";
+import type { UpdateState } from "../src/shared/types";
 
 export interface TrayHandlers {
   onToggleExpand: () => void;
@@ -7,6 +8,8 @@ export interface TrayHandlers {
   onEmergencyStop: () => void;
   onOpenMonitor: () => void;
   onBackendSettings: () => void;
+  onCheckForUpdates: () => void;
+  onInstallUpdate: () => void;
   onTerminate: () => void;
 }
 
@@ -76,9 +79,27 @@ export class FluxTray {
     this.refresh(false);
   }
 
-  refresh(paused: boolean): void {
+  refresh(paused: boolean, updateState?: UpdateState): void {
+    const title = updateState?.currentVersion ? `FLUX v${updateState.currentVersion}` : "FLUX";
+    let updateItem: Electron.MenuItemConstructorOptions;
+    if (!updateState?.supported) {
+      updateItem = { label: "Auto-Update (Installed App Only)", enabled: false };
+    } else if (updateState.status === "downloaded") {
+      const target = updateState.availableVersion ? `v${updateState.availableVersion}` : "latest";
+      updateItem = {
+        label: `Restart & Update to ${target}`,
+        click: () => this.handlers.onInstallUpdate(),
+      };
+    } else if (updateState.status === "downloading") {
+      updateItem = { label: `Downloading Update (${updateState.progress ?? 0}%)...`, enabled: false };
+    } else if (updateState.status === "checking" || updateState.status === "available") {
+      updateItem = { label: "Checking for Updates...", enabled: false };
+    } else {
+      updateItem = { label: "Check for Updates", click: () => this.handlers.onCheckForUpdates() };
+    }
+
     const menu = Menu.buildFromTemplate([
-      { label: "FLUX", enabled: false },
+      { label: title, enabled: false },
       { type: "separator" },
       { label: "Toggle FLUX (Ctrl+Space)", click: () => this.handlers.onToggleExpand() },
       { label: "Bring Orb to Front / Reset Position", click: () => this.handlers.onResetPosition() },
@@ -93,6 +114,7 @@ export class FluxTray {
       },
       { label: "Activity Monitor (Debug)", click: () => this.handlers.onOpenMonitor() },
       { label: "Backend API Settings...", click: () => this.handlers.onBackendSettings() },
+      updateItem,
       { type: "separator" },
       { label: "Quit FLUX", click: () => this.handlers.onTerminate() },
     ]);

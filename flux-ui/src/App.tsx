@@ -25,6 +25,11 @@ const INITIAL_SNAPSHOT: FluxSnapshot = {
     verticalRatio: 0.5,
   },
   messages: [],
+  updateState: {
+    supported: false,
+    currentVersion: "1.0.0",
+    status: "unsupported",
+  },
 };
 
 export function App() {
@@ -121,6 +126,8 @@ export function App() {
           onCollapse={handleCollapse}
           onClearMessages={() => void window.fluxApi?.clearMessages()}
           onOpenMonitor={() => void window.fluxApi?.openMonitor()}
+          onCheckForUpdates={() => void window.fluxApi?.checkForUpdates()}
+          onInstallUpdate={() => void window.fluxApi?.installUpdate()}
           onTerminate={() => void window.fluxApi?.terminateApp()}
         />
       ) : (

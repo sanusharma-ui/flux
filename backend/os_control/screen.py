@@ -243,6 +243,11 @@ class ScreenCapture:
     def publish_reference(self, frame: CapturedFrame) -> None:
         self._last_view = frame.reference
 
+    @property
+    def reference(self) -> Optional[Image.Image]:
+        """Unannotated full-resolution grayscale view from the published observation."""
+        return self._last_view
+
     def unchanged_detail(self, nx: float, ny: float) -> bool:
         """Require a nonblank, unchanged patch for icons with no accessible label."""
         previous = self._last_view

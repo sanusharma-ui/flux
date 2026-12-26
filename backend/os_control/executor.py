@@ -10,6 +10,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.os_control.grounding import GroundedElement, GroundingSnapshot
+from backend.os_control.click_points import visual_points
 from backend.os_control.intent import matches_label
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
 from backend.os_control.observation import context_key
@@ -393,6 +394,10 @@ _NON_MUTATING_TOOLS = frozenset({
 })
 
 
+class _RetryBlocked(SafetyViolation):
+    """A prior press may have succeeded. Require different evidence."""
+
+
 class OSExecutor:
     """Dispatches validated OS tool calls with safety checks and optional visual overlay hooks."""
 
@@ -421,6 +426,7 @@ class OSExecutor:
         self.grounding: Optional[GroundingSnapshot] = None
         self._observation_invalid = False
         self._input_binding = None
+        self.reset_click_history()
         # Set after any pointer action: later click_id calls in the same batch must be re-verified
         # strictly because the screen may have changed since the element map was built.
         self._grounding_dirty = False
@@ -429,6 +435,7 @@ class OSExecutor:
         """Share the controller and safety guard, isolate each session's observation."""
         executor = copy(self)
         executor._screen = screen
+        executor.reset_click_history()
         executor.reset_input_binding()
         executor.set_grounding(None)
         return executor
@@ -577,6 +584,8 @@ class OSExecutor:
             return False
         if second.get("enabled") is False:
             return False
+        if first.get("runtime_id") and tuple(first["runtime_id"]) != tuple(second.get("runtime_id") or ()):
+            return False
         # Allow only small layout jitter within both rectangles.
         for axis, size in (("x", "width"), ("y", "height")):
             margin = min(first.get(size, 0), second.get(size, 0)) / 4
@@ -628,6 +637,8 @@ class OSExecutor:
                 trace("OS", "click_guard", "Displayed target is covered or changed", level="warn",
                       meta={"reason": "hit_conflict", "matches": len(matches)})
                 raise SafetyViolation("Displayed control is covered or changed. Inspect the current dialog.")
+            if target and target.control_type == "CheckBox":
+                raise SafetyViolation(f"Use click_id({target.id}) for this checkbox so its state can be verified.")
 
         def verify(actual=None):
             self._check_context()
@@ -670,6 +681,11 @@ class OSExecutor:
                     raise SafetyViolation("Cannot verify coordinate target. Use a named or numbered control.")
                 return
             if self._hit_matches(target, chain):
+                if target.control_type == "CheckBox":
+                    node = next((n for n in chain if n.get("control_type") == "CheckBox"), {})
+                    if ((target.runtime_id and tuple(node.get("runtime_id") or ()) != target.runtime_id)
+                            or (target.state and node.get("state") and node["state"] != target.state)):
+                        raise SafetyViolation("Checkbox changed before the press. Inspect its current state.")
                 return
             if target.dialog or (chain and chain[0].get("dialog")):
                 raise SafetyViolation("Active dialog changed or covers the intended target.")
@@ -685,7 +701,9 @@ class OSExecutor:
                 fresh = self.ui_inspector.scan_elements(timeout_s=TARGET_SCAN_SECONDS)
                 title = self.controller.get_active_window().get("title", "")
                 can_rescan = not chain or self._is_container_hit(chain, title)
-                if can_rescan and any(self._same_location(vars(target), e) for e in fresh):
+                if can_rescan and any(self._same_location(vars(target), e)
+                                      and (target.control_type != "CheckBox" or not target.state
+                                           or target.state == e.get("state")) for e in fresh):
                     return
             raise SafetyViolation("Could not confirm the target after hover. Inspect again.")
 
@@ -705,29 +723,75 @@ class OSExecutor:
             match.get("width", 0), match.get("height", 0),
             source="ocr" if match["control_type"] == "Text (OCR)" else "uia",
             automation_id=match.get("automation_id", ""), dialog=match.get("dialog", ""),
+            runtime_id=tuple(match.get("runtime_id") or ()), state=match.get("state", ""),
         )
         nx, ny = target.x, target.y
         probes = self._bbox_probe_points(target) if target.source == "uia" else []
         if probes:
             self.controller.clear_hud(nx, ny)
             center = self.ui_inspector.elements_at_point(nx, ny)
-            if center and (center[0].get("dialog") or "") != target.dialog:
+            if center and (center[0].get("control_type") == "Dialog"
+                           or (center[0].get("dialog") or "") != target.dialog):
                 raise SafetyViolation("Active dialog changed or covers the intended target.")
-            if not self._hit_matches(target, center):
-                # A row can contain a separate action at its centre. Stay within
-                # the original bounds and require a live hit on the row itself.
-                for x, y in probes:
-                    if self._hit_matches(target, self.ui_inspector.elements_at_point(x, y)):
-                        nx, ny = x, y
-                        break
+        preferred = self._preferred_point(target, hwnd, after_scroll=tool == "scroll_until_visible")
+        if preferred:
+            nx, ny = preferred
+        elif probes and not self._hit_matches(target, center):
+            for x, y in probes:
+                if self._hit_matches(target, self.ui_inspector.elements_at_point(x, y)):
+                    nx, ny = x, y
+                    break
         self._notify_point(nx, ny, tool)
         return nx, ny, self._press_guard(nx, ny, target, hwnd)
+
+    def reset_click_history(self):
+        self._click_history = {}
+
+    def _target_key(self, target, hwnd):
+        snap = self.grounding
+        return (hwnd, snap.context if snap else None, snap.current_url if snap else "",
+                target["control_type"], target["name"], target.get("dialog", ""),
+                target.get("automation_id", ""), tuple(target.get("runtime_id") or ()))
+
+    def _preferred_point(self, el, hwnd, *, after_scroll=False):
+        """Only refine a UIA point inside the original target, with a fresh live hit."""
+        if el.source != "uia" or el.control_type not in {"Hyperlink", "CheckBox"}:
+            return None
+        key = self._target_key(vars(el), hwnd)
+        used, retry_state = self._click_history.get(key, ([], None))
+        if used and el.control_type == "CheckBox" and (not retry_state or retry_state != el.state):
+            raise _RetryBlocked("Checkbox already pressed. Verify its current state before another press.")
+        if len(used) >= 2:
+            raise _RetryBlocked("Control already tried at distinct points. Inspect the result or ask the user.")
+        reference = None
+        if isinstance(self._screen, ScreenCapture):
+            reference = self._screen._grab_pil().convert("L") if after_scroll else self._screen.reference
+        choices = visual_points(reference, el)
+        if used:
+            choices.extend([(el.x, el.y), *self._bbox_probe_points(el)])
+        for x, y in choices:
+            if any(abs(x - px) < 2 and abs(y - py) < 2 for px, py in used):
+                continue
+            if abs(x - el.x) >= el.width / 2 or abs(y - el.y) >= el.height / 2:
+                continue
+            if self._hit_matches(el, self.ui_inspector.elements_at_point(x, y)):
+                return x, y
+        if used:
+            raise _RetryBlocked("No other verified point on this control. Inspect the screen before retrying.")
+        return None
 
     @staticmethod
     def _bbox_probe_points(el: GroundedElement) -> List[Tuple[float, float]]:
         """Return alternate interior points inside wide/tall elements in case the center is occluded (e.g. by FLUX HUD)."""
         pts: List[Tuple[float, float]] = []
         nx, ny = float(el.x), float(el.y)
+        if el.control_type == "CheckBox":
+            # Tiny native controls can be smaller than the wide-row thresholds.
+            # Keep probes strictly inside the control at every display scale.
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                x, y = nx + dx * el.width / 4, ny + dy * el.height / 4
+                if 0 < x < 1000 and 0 < y < 1000:
+                    pts.append((x, y))
         if el.width >= 60:
             dx = max(20.0, min(el.width * 0.34, el.width / 2.0 - 8.0))
             pts.append((max(1.0, nx - dx), ny))
@@ -791,6 +855,11 @@ class OSExecutor:
         # 1) Exact hit-test: is the intended element really the topmost thing at that pixel?
         hit_fn = getattr(self.ui_inspector, "elements_at_point", None)
         chain = hit_fn(nx, ny) if callable(hit_fn) else []
+        if chain and (chain[0].get("control_type") == "Dialog" or (chain[0].get("dialog") or "") != el.dialog):
+            raise SafetyViolation(f"Element [{el.id}] is no longer under its expected position. Inspect the dialog.")
+        preferred = self._preferred_point(el, snap.hwnd)
+        if preferred:
+            return el, *preferred, "verified by hit-test (interior point)"
         if chain:
             if self._hit_matches(el, chain):
                 return el, nx, ny, "verified by hit-test"
@@ -851,19 +920,37 @@ class OSExecutor:
             return el, nx, ny, f"grounded via {el.source}"
         raise SafetyViolation("Cannot verify this element. Re-observe the screen.")
 
+    def _after_click(self, target, hwnd, nx, ny):
+        evidence = self._read_control_change(target, hwnd)
+        role = target["control_type"]
+        if role in {"Hyperlink", "CheckBox"}:
+            key = self._target_key(target, hwnd)
+            points, _ = self._click_history.get(key, ([], None))
+            self._click_history[key] = ((points + [(nx, ny)])[-2:], evidence.get("unchanged_state"))
+        if role == "CheckBox" and not evidence.get("observed_state"):
+            evidence["next_step"] = ("Checkbox state change unconfirmed. Inspect the current checked state. "
+                                     "Do not claim success, submit, or blindly toggle it again.")
+        return evidence
+
     def _read_control_change(self, target, hwnd):
         """Confirm a toggle/selection only on the same control in the same window."""
         old = target.get("state")
-        if old not in {"on", "off", "selected", "unselected"} or not hwnd:
+        if old not in {"on", "off", "selected", "unselected", "indeterminate"} or not hwnd:
             return {}
         try:
             if self.controller.get_active_window().get("hwnd") != hwnd:
                 return {}
+            checkbox = target["control_type"] == "CheckBox"
+            if checkbox:
+                self.safety.sleep_interruptible(0.12)
             fresh = self.ui_inspector.resolve_element(query=target["name"], control_type=target["control_type"])
             if not self._same_location(target, fresh) or self.controller.get_active_window().get("hwnd") != hwnd:
                 return {}
             new = fresh.get("state")
-            if (old, new) in {("on", "off"), ("off", "on"), ("unselected", "selected")}:
+            if checkbox and old == new:
+                return {"unchanged_state": old}
+            if (old, new) in {("on", "off"), ("off", "on"), ("unselected", "selected"),
+                              ("indeterminate", "on"), ("indeterminate", "off")}:
                 return {"previous_state": old, "observed_state": new, "control_hwnd": hwnd}
         except AbortRequested:
             raise
@@ -1136,6 +1223,8 @@ class OSExecutor:
             detail = (f"Scrolled {scrolls}x {direction}, found and clicked {match['name']!r} "
                       f"({match['control_type']}) at ({mx}, {my})")
             return {"ok": True, "action": "scroll_until_visible", "detail": detail, "found": True,
+                    "control_type": match["control_type"], "element_name": match["name"],
+                    **self._after_click(match, scroll_hwnd, mx, my),
                     "clicked": True, "x": mx, "y": my, "scrolls": scrolls, "active_window": active}
 
         preview = "; ".join(f"{c['name']!r} @ ({c['x']}, {c['y']})" for c in candidates[:4])
@@ -1205,6 +1294,8 @@ class OSExecutor:
             if name in {"click", "double_click", "right_click", "click_id", "click_element", "type_into_id",
                         "type_text", "drag", "move", "scroll", "scroll_until_visible", "press_key", "hotkey"}:
                 self._check_context()
+                if self.grounding is not None and self.grounding.window_title == "FLUX HUD":
+                    raise SafetyViolation("FLUX HUD still has focus. List windows and focus the intended application first.")
             if name not in _NON_MUTATING_TOOLS and name not in {"click_id", "type_into_id"}:
                 self._grounding_dirty = True
             if name in {"open_app", "open_url", "focus_window", "maximize_window"}:
@@ -1542,6 +1633,8 @@ class OSExecutor:
                     if final_window.get("hwnd") != before_window.get("hwnd") or not self._same_location(match, refreshed):
                         raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                     match = refreshed
+                if match["control_type"] == "CheckBox" and clicks != 1:
+                    raise SafetyViolation("Use a single checkbox press and verify its state.")
                 nx, ny, guard = self._prepare_named_click(query, match, before_window.get("hwnd"), name)
                 px, py = self.controller.click(
                     nx, ny, button="left", clicks=clicks,
@@ -1576,7 +1669,7 @@ class OSExecutor:
                     "y": ny,
                     "element_name": match["name"],
                     "control_type": match["control_type"],
-                    **self._read_control_change(match, input_hwnd),
+                    **self._after_click(match, input_hwnd, nx, ny),
                     "active_window": self.controller.get_active_window().get("title", ""),
                     "focused_element": fe,
                     "focus_matched": focus_match,
@@ -1597,6 +1690,8 @@ class OSExecutor:
                         raise SafetyViolation("click_id button must be 'left' or 'right'.")
                     raw_clicks = params.get("clicks", 1)
                     clicks = max(1, min(2, int(1 if raw_clicks is None else raw_clicks)))
+                    if el.control_type == "CheckBox" and clicks != 1:
+                        raise SafetyViolation("Use a single checkbox press and verify its state.")
                 self._grounding_dirty = True
                 self._notify_point(nx, ny, name)
                 px, py = self.controller.click(
@@ -1631,7 +1726,7 @@ class OSExecutor:
                 }
                 if name == "click_id":
                     result_ok["focus_matched"] = focus_match
-                    result_ok.update(self._read_control_change(vars(el), input_hwnd))
+                    result_ok.update(self._after_click(vars(el), input_hwnd, nx, ny))
                 if fe is not None:
                     result_ok["focused_element"] = fe
                 return result_ok
@@ -1724,6 +1819,11 @@ class OSExecutor:
             stage = "mouse_takeover" if "mouse takeover" in str(exc).lower() else "safety_abort"
             trace("ERROR", stage, f"OS '{name}' aborted: {exc}", level="error", meta={"tool": name, "reason": str(exc)})
             raise
+        except _RetryBlocked as exc:
+            trace("OS", name, str(exc), level="warn", meta={"tool": name, "retry_blocked": True})
+            return {"ok": False, "action": name, "retry_blocked": True, "error": str(exc),
+                    "recovery": "RECOVERY HINT: Inspect a fresh frame for the expected effect. "
+                                "Choose another method or ask the user if the result is unclear."}
         except (KeyError, TypeError, ValueError, SafetyViolation, RuntimeError) as exc:
             self.safety.log_action(name, str(exc), ok=False)
             trace("OS", name, f"{name} failed: {exc}", level="error", meta={"tool": name, "error": str(exc)})

@@ -15,6 +15,7 @@ from PIL import Image
 # Inline PowerShell helper using native Windows 10/11 WinRT OCR (Windows.Media.Ocr).
 _WINRT_OCR_SCRIPT = r"""
 param([string]$ImgPath)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
@@ -184,6 +185,8 @@ class WindowsOcrGrounder:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=self.timeout_s,
                 creationflags=creationflags,
             )

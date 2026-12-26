@@ -174,6 +174,56 @@ def _server_content_msg(
 
 
 class LiveClickTests(unittest.IsolatedAsyncioTestCase):
+    async def test_short_link_name_and_spoken_confusion(self):
+        self.elements[:] = [dict(self.elements[0], name="Alpine Wave Mini", control_type="Hyperlink")]
+        badge = (await self.publish()).elements[0].id
+        self.live._output_transcript_buf.append("I see Alpine Wave Mini.")
+        self.live._flush_output_transcript()
+        self.live._begin_request("Wade वाले पे क्लिक करो।")
+        for tool, args in [("click_id", {"id": badge}), ("click", {"x": 400, "y": 210})]:
+            blocked = await self.call(tool, **args)
+            self.assertTrue(blocked["retry_blocked"])
+            self.assertEqual(blocked["status"], "needs_user")
+            self.assertIn("Alpine Wave Mini", blocked["suggested_links"][0])
+        self.ctrl.click.assert_not_called()
+        self.live._begin_request("Wave वाले पे क्लिक करो।")
+        result = await self.call("click_id", id=badge)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("No navigation confirmed", result["next_step"])
+        self.ctrl.click.assert_called_once()
+
+    async def test_checkbox_moves_during_scroll_then_changes_state(self):
+        box = dict(self.elements[0], name="Include charts", control_type="CheckBox",
+                   runtime_id=(1, 2), state="off")
+        self.elements[:] = [box]
+        badge = (await self.publish()).elements[0].id
+        box["y"] += 100
+        self.assertEqual((await self.publish()).elements[0].id, badge)
+        def toggle(*args, **kwargs):
+            box["state"] = "on"
+            return 400, 310
+        self.ctrl.click.side_effect = toggle
+        response = await self.call("click_id", id=badge)
+        self.assertEqual(response["observed_state"], "on")
+        self.assertTrue(response["effect_verified"])
+        current = self.live.os_executor.grounding.elements[0].id
+        self.assertNotEqual(badge, current)
+        self.assertTrue((await self.call("click_id", id=current))["retry_blocked"])
+        self.ctrl.click.assert_called_once()
+
+    async def test_checkbox_unknown_stops_dependent_batch_even_if_click_delivered(self):
+        self.elements.append(dict(name="Include charts", control_type="CheckBox",
+                                  x=400, y=420, width=30, height=30))
+        snap = await self.publish()
+        calls = [SimpleNamespace(name="click_id", args={"id": el.id}, id=str(el.id))
+                 for el in reversed(snap.elements)]
+        await self.live._execute_tool_calls_locked(self.session, calls)
+        response = self.session.tool_responses[-2].response
+        self.assertEqual(response["effect_reason"], "state_unconfirmed")
+        self.assertIn("unconfirmed", response["next_step"])
+        self.assertFalse(self.session.tool_responses[-1].response["ok"])
+        self.ctrl.click.assert_called_once()
+
     async def asyncSetUp(self):
         self.elements = [dict(name="Open library", control_type="Button", x=400, y=210, width=110, height=36)]
         executor, self.ctrl, safety, *_ = _make_mock_executor(self.elements)

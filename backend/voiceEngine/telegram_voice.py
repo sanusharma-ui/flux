@@ -17,7 +17,8 @@ class VoiceTranscriber:
         """Keep native audio/Whisper failures outside the Qt application."""
         try:
             result = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), str(Path(path).resolve()),
+                [sys.executable, "--telegram-worker" if getattr(sys, "frozen", False) else str(Path(__file__).resolve()),
+                 str(Path(path).resolve()),
                  self.model_name, self.language or ""],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300,
                 creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
@@ -80,7 +81,7 @@ class VoiceTranscriber:
             raise RuntimeError("Voice transcription failed. Check the model/language setting and internet access for the first model download.") from None
 
 
-if __name__ == "__main__":
+def main():
     import contextlib
     try:
         with contextlib.redirect_stdout(sys.stderr):
@@ -91,3 +92,7 @@ if __name__ == "__main__":
     except Exception:
         result = {"error": "Voice transcription failed. Check your voice dependencies and try again."}
     print(json.dumps(result, ensure_ascii=True), flush=True)
+
+
+if __name__ == "__main__":
+    main()

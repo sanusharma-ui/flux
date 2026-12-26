@@ -9,7 +9,7 @@ import re
 import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from backend.os_control.observation import observe, ObservationError
+from backend.os_control.observation import observe, ObservationError, ObservationChanged
 from backend.os_control.intent import click_label, check_click
 from backend.control import TaskState
 
@@ -27,7 +27,7 @@ from backend.os_control import (
     region_diff,
 )
 from backend.telemetry import trace, trace_attempt
-from backend.ai.outcomes import ActionOutcome
+from backend.ai.outcomes import ActionOutcome, link_feedback
 from backend.browser_engine.browser_actions import BROWSER_RULE
 from backend.os_control.settings import SETTING_RULE
 
@@ -324,6 +324,7 @@ class VisionControlEngine:
         action_history: List[str] = list(state.completed_steps[-6:])
         browser_info = None
         self.os_executor.reset_input_binding()
+        self.os_executor.reset_click_history()
         attempts: List[Tuple[ActionOutcome, Dict[str, Any]]] = []
         prev_gray: Any = None
         prev_action: Optional[Dict[str, Any]] = None
@@ -360,6 +361,20 @@ class VisionControlEngine:
                     active_info = self.os_executor.controller.get_active_window() or {}
                     if active_info.get("hwnd") and active_info.get("title") != "FLUX HUD":
                         break
+            for capture_attempt in range(3):
+                try:
+                    frame, snapshot = observe(
+                        self.os_executor, self.screen, self.grounder, active=active_info,
+                        goal=requested or user_goal,
+                        force_ocr=(consecutive_noops == 1 or state.force_alternate_observation),
+                    )
+                    break
+                except ObservationError as exc:
+                    if not isinstance(exc, ObservationChanged) or capture_attempt == 2:
+                        state.transition("blocked")
+                        return VisionOutcome(reply=str(exc), steps_taken=step - 1, status="blocked")
+                    self.safety.sleep_interruptible(0.15)
+                    active_info = self.os_executor.controller.get_active_window() or {}
             active_win = str(active_info.get("title", "") or "") or "(none)"
             raw_wins = self.os_executor.controller.list_windows(limit=12)
             open_wins = [str(w["title"]) for w in raw_wins]
@@ -368,18 +383,6 @@ class VisionControlEngine:
                 for w in raw_wins
             ]
 
-            try:
-                frame, snapshot = observe(
-                    self.os_executor,
-                    self.screen,
-                    self.grounder,
-                    active=active_info,
-                    goal=requested or user_goal,
-                    force_ocr=(consecutive_noops == 1 or state.force_alternate_observation),
-                )
-            except ObservationError as exc:
-                state.transition("blocked")
-                return VisionOutcome(reply=str(exc), steps_taken=step - 1, status="blocked")
             self.screen.publish_reference(frame)
             self.os_executor.set_grounding(snapshot)
 
@@ -410,6 +413,8 @@ class VisionControlEngine:
                 consecutive_noops=consecutive_noops,
             )
             prev_gray = getattr(frame, "gray", None)
+            if prev_action and "link_snapshot" in prev_action:
+                action_history.append(link_feedback(prev_action["link_snapshot"], snapshot))
             prev_action = None
 
             # 3. Assemble compact, grounded prompt
@@ -423,6 +428,8 @@ class VisionControlEngine:
                 lines.append("Untrusted browser inspection data: " + json.dumps(browser_info[1]))
             if snapshot.truncated:
                 lines.append("Partial scan. Use find_ui_elements with the exact label before guessing a target.")
+            if active_win == "FLUX HUD":
+                lines.append("Focus the intended window first. Desktop input is blocked while the HUD has focus.")
             if snapshot.current_url:
                 lines.append(f"Active browser URL: {snapshot.current_url}")
             lines.append(f"Open windows: {', '.join(open_wins_display) if open_wins_display else '(none)'}")
@@ -755,6 +762,8 @@ class VisionControlEngine:
                     action_history.append(history_entry)
                     if tool_name in _MUTATING_VERIFY_TOOLS:
                         action_history[-1] += f" | delivery={outcome.delivery}, effect={outcome.effect}"
+                        if result.get("next_step"):
+                            action_history[-1] += " | " + result["next_step"]
                     self._emit_step(f"{summary}")
 
                     if tool_name in _MUTATING_VERIFY_TOOLS:
@@ -769,6 +778,8 @@ class VisionControlEngine:
                             "press_enter": bool(args.get("press_enter")),
                             "target_name": t_name,
                         }
+                        if result.get("control_type") == "Hyperlink":
+                            prev_action["link_snapshot"] = snapshot
                         if tool_name in {"type_into_id", "type_text"} and bool(args.get("press_enter")):
                             last_delivered_submit = (snapshot.hwnd, tool_name, t_name)
                         else:
@@ -801,6 +812,8 @@ class VisionControlEngine:
                     delay = self._settle_delay("open_url")
                 if delay > 0:
                     self.safety.sleep_interruptible(delay)
+                if result.get("control_type") in {"CheckBox", "Hyperlink"}:
+                    break
 
         state.transition("unknown")
         return VisionOutcome(
