@@ -267,8 +267,9 @@ class OSExecutorTests(unittest.TestCase):
 
     def test_dispatches_all_declared_tools_and_emits_points(self):
         executor, ctrl, _guard, points, _highlights, _clears = self._mock_executor()
-        self.assertEqual(len(TOOL_DECLARATIONS), 22)
+        self.assertEqual(len(TOOL_DECLARATIONS), 23)
         declared_names = {tool["name"] for tool in TOOL_DECLARATIONS}
+        self.assertIn("set_slider", declared_names)
         self.assertIn("highlight_screen", declared_names)
         self.assertIn("clear_highlights", declared_names)
         self.assertIn("find_ui_elements", declared_names)

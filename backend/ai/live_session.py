@@ -25,7 +25,15 @@ from backend.os_control import (
 )
 from backend.os_control.grounding import ScreenGrounder
 from backend.os_control.ocr_grounder import WindowsOcrGrounder
-from backend.os_control.intent import check_click, click_label
+from backend.os_control.intent import (
+    ambiguous_input_question,
+    check_click,
+    click_label,
+    is_check_request,
+    is_confirmation_reply,
+    matches_label,
+    risky_action_confirmation_needed,
+)
 from backend.os_control.observation import ObservationError, observe
 from backend.os_control.ui_automation import TARGET_SCAN_SECONDS
 from backend.os_control.screen import region_diff
@@ -45,6 +53,7 @@ _VISUAL_MUTATION_TOOLS = {
     "double_click",
     "right_click",
     "click_element",
+    "set_slider",
     "type_text",
     "press_key",
     "hotkey",
@@ -67,7 +76,7 @@ CORE RULES:
    - MULTI-STEP TASKS: Work toward the requested end state one transition at a time. After each click inspect the fresh frame and visible_controls, starting with new_control_ids. Check the active dialog, required fields and validation errors before choosing the next action. A delivered click or a changed screen does not prove success. If loading, wait and inspect again. Never resubmit blindly. For account creation distinguish registration from signing in with an existing account, use only user-authorized details, and report completion only with visible confirmation. Pause for missing details or user-only verification.
    - PAGEMAP REGIONS & HIDDEN TARGETS: Inspect region headers (`[MODAL / DIALOG]`, `[BROWSER CHROME]`, `[NAVIGATION / SIDEBAR]`, `[HEADER]`, `[MAIN CONTENT]`) in `visible_controls` so you never confuse browser chrome with page navigation or static headings (`[STATIC TEXT / CONTEXT]`) with clickable links. If a requested item is not visible, check for a collapsed menu (`expanded=false`), scroll the right region, or use `Ctrl+F` instead of guessing blind clicks.
    - NUMBERED CONTROLS: Use click_id on the latest matching badge, never its coordinates. Old ids expire. Inspect fresh visible_controls after scrolling. Use type_into_id only for a verified input. For a named item prefer the matching full title link. If status is needs_user, stop trying tools and ask which name the user meant.
-   - CHECKBOXES: Inspect state first. Only toggle if needed. Wait for the tool response and confirm the desired observed_state or a visibly checked box before proceeding or reporting success. If uncertain, inspect again or ask. Never toggle repeatedly or submit an unconfirmed form.
+   - CHECKBOXES & SLIDERS: Inspect state first. Only toggle checkboxes if needed and confirm observed_state. For ANY Slider (e.g. Brightness, Volume), ALWAYS use `set_slider(element, value)` — NEVER use `click` or `click_id` on a slider. Only claim success when `verified=true` (and `actual` matches `requested`).
    - ACTION MODE: When the user asks you to perform a task on the PC, prefer `click_element(query)` or `find_ui_elements(query)` FIRST whenever clicking a named button, search box, tab, link, or input field in ANY app (Chrome, YouTube, WhatsApp, Spotify, VS Code, Notepad, Settings) instead of guessing raw (x, y) coordinates. Fall back to grid-guided `click(x, y)` only if UI Automation does not list the target (e.g., canvas, video player, or custom icon).
    - Use `open_app`, `open_url`, `focus_window`, and universal shortcuts whenever faster and more reliable: on YouTube press `/` (`press_key("/")`) to focus the search bar instantly; in browsers use `Ctrl+L` (`hotkey(["ctrl", "l"])`) for the address bar and `Ctrl+F` (`hotkey(["ctrl", "f"])`) to find text on the page.
    - NEVER call `open_app` twice for the same app: after calling `open_app`, wait briefly or call `list_windows`/`focus_window` instead of launching a second duplicate window.
@@ -75,7 +84,7 @@ CORE RULES:
    - POPUP / ONE-TAP GUARD: If a floating popup (like Google "Continue as ..." or a notification bubble) appears over a page when the user asked to click a specific button (e.g. "Log in"), click the EXACT button the user requested — do NOT click a different popup button unless the user asks for it, and NEVER say "logged in" until you visually confirm the logged-in page.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
    - INPUT: On a focus or protected-field error, stop dependent input. Re-identify the field. Never simulate typing via other keys to bypass a refusal.
-   - HONEST VERIFICATION: A delivered tool with goal_status unknown requires independent confirmation. After a visual action, inspect the fresh frame and relevant UI or focus state to confirm the intended outcome. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
+   - HONEST VERIFICATION: A delivered tool with goal_status unknown or `verified=false` requires independent confirmation — NEVER claim an action succeeded or repeat a requested value unless `verified=true` / `effect_verified=true`. For any "check" or verification request ("check karo", "is it set?"), ALWAYS perform a fresh read (`find_ui_elements` or `windows_settings` read) first; NEVER answer from memory of an earlier turn. `screen_changed` and `diff_score` are coarse hints, not proof of success or failure: animation may change the screen and small changes can be missed. If uncertain, inspect with `find_ui_elements` and recover or ask the user rather than claiming success.
    - GUIDANCE MODE (Skydive Visual Pointer): When the user asks WHERE something is, HOW to do something, or asks you to guide/show them WITHOUT clicking, call `highlight_screen(x, y, label, width, height, duration)` to draw a glowing spotlight box and callout label on their screen without moving the mouse or clicking. Call `clear_highlights()` before highlighting a new step or when guidance is complete.
 4. HARD SAFETY:
    - {safety_rule}
@@ -176,11 +185,16 @@ class GeminiLiveSession:
         self._spoken_context = ""
         self._label_misses = 0
         self._user_turn = 0
+        self._turn_user_text = ""
+        self._turn_read_performed = False
+        self._pending_confirmation = None
+        self._confirmed_risky = None
         self._target_until = 0.0
         self._last_gray = None
         self._rejected_points = []
         self._last_left_click = None
         self._failed_targets = {}
+        self._action_succeeded_since_failure = False
         self.on_transcript = on_transcript
         self.on_state = on_state
         self.on_step = on_step
@@ -576,6 +590,14 @@ class GeminiLiveSession:
         self._user_turn += 1
         self.os_executor.reset_click_history()
         self._label_misses = 0
+        self._turn_user_text = str(text or "").strip()
+        self._turn_read_performed = False
+        if self._pending_confirmation is not None and is_confirmation_reply(self._turn_user_text):
+            self._confirmed_risky = self._pending_confirmation
+            self._pending_confirmation = None
+        else:
+            self._confirmed_risky = None
+            self._pending_confirmation = None
         self._requested_label = click_label(text)
         self._target_query = self._requested_label
         self._target_until = time.monotonic() + 15
@@ -603,6 +625,14 @@ class GeminiLiveSession:
         self._output_transcript_buf.clear()
         if text:
             self._spoken_context = text
+            if is_check_request(self._turn_user_text) and not self._turn_read_performed:
+                trace(
+                    "LIVE",
+                    "unverified_check_reply",
+                    "Check request answered without a fresh tool read",
+                    level="warn",
+                    meta={"user_text": self._turn_user_text[:120]},
+                )
             trace(
                 "LIVE",
                 "transcript_flux",
@@ -708,11 +738,27 @@ class GeminiLiveSession:
         async with self._capture_lock:
             return await asyncio.to_thread(self._observe, recover_text)
 
+    def _grounding_changed(self, prev, snap) -> bool:
+        if prev is None or snap is None:
+            return False
+        if (prev.hwnd, prev.window_title, prev.current_url, prev.browser_stamp, prev.dialog_visible, prev.context) != (
+                snap.hwnd, snap.window_title, snap.current_url, snap.browser_stamp, snap.dialog_visible, snap.context):
+            return True
+        sig = lambda s: tuple(
+            (el.control_type, el.name, el.automation_id, el.dialog, el.enabled, el.state, el.value, el.x // 10, el.y // 10)
+            for el in s.elements
+        )
+        return self._action_succeeded_since_failure and sig(prev) != sig(snap)
+
     async def _publish_frame(self, session, frame, snap):
         from google.genai import types
 
         await self._send_realtime(session, video=types.Blob(data=frame.jpeg_bytes, mime_type="image/jpeg"))
         self.screen.publish_reference(frame)
+        if self._grounding_changed(self.os_executor.grounding, snap):
+            self._failed_targets.clear()
+            self._rejected_points.clear()
+            self._action_succeeded_since_failure = False
         self.os_executor.set_grounding(snap)
         self._last_gray = frame.gray
         self._last_frame_ts = time.monotonic()
@@ -733,21 +779,52 @@ class GeminiLiveSession:
                 item["click_id"] = matches[0]
 
     def _click_target(self, name, args):
-        # Link retries only for the same requested target, never just adjacent actions.
-        hwnd = getattr(self.os_executor.grounding, "hwnd", None)
-        button = str(args.get("button", "left"))
-        count = str(args.get("clicks", 1))
-        if name in _COORDINATE_CLICKS:
-            return (hwnd, name, button, count, str(args.get("x")), str(args.get("y")))
+        # Link retries across all click tools for the same control, never unrelated targets.
+        snap = self.os_executor.grounding
+        hwnd = getattr(snap, "hwnd", None)
+        button = str(args.get("button", "left") or "left").strip().lower()
+        count = str(2 if name == "double_click" else args.get("clicks", 1) or 1)
+        if name == "right_click":
+            button = "right"
+
+        def _control_key(el, role_tag="click"):
+            if role_tag == "click" and button == "left" and count == "1":
+                return (hwnd, "control", el.control_type, el.name.strip().casefold(),
+                        el.automation_id, el.dialog, el.x // 10, el.y // 10)
+            return (hwnd, role_tag, button, count, el.control_type, el.name.strip().casefold(),
+                    el.automation_id, el.dialog, el.x // 10, el.y // 10)
+
         if name in {"click_id", "type_into_id"}:
-            snap = self.os_executor.grounding
             el = snap.get(args.get("id")) if snap else None
             if el:
-                return (hwnd, name, button, count, el.control_type, el.name, el.automation_id,
-                        el.dialog, el.x // 10, el.y // 10)
+                return _control_key(el, "type_into_id" if name == "type_into_id" else "click")
             return (hwnd, name, button, count, str(args.get("id")))
-        if name == "click_element":
-            return (hwnd, name, count, str(args.get("query", "")).strip().casefold())
+        if name in {"click_element", "scroll_until_visible"}:
+            if name == "scroll_until_visible" and not args.get("click"):
+                return None
+            query = str(args.get("query", "")).strip()
+            if snap and query:
+                matched = [el for el in snap.elements if el.enabled and matches_label(query, el.name)]
+                if len(matched) == 1:
+                    return _control_key(matched[0], "click")
+            return (hwnd, "query", button, count, query.casefold())
+        if name in _COORDINATE_CLICKS:
+            try:
+                nx, ny = float(args["x"]), float(args["y"])
+            except (KeyError, TypeError, ValueError):
+                return (hwnd, name, button, count, str(args.get("x")), str(args.get("y")))
+            if snap:
+                under = [
+                    el for el in snap.elements
+                    if el.enabled and abs(el.x - nx) <= el.width / 2.0 and abs(el.y - ny) <= el.height / 2.0
+                ]
+                for el in under:
+                    ck = _control_key(el, "click")
+                    if ck in self._failed_targets:
+                        return ck
+                if len(under) == 1:
+                    return _control_key(under[0], "click")
+            return (hwnd, "point", button, count, round(nx / 10), round(ny / 10))
         if name == "type_text":
             return (hwnd, name, self.os_executor._input_binding)
         return None
@@ -1120,7 +1197,7 @@ class GeminiLiveSession:
                 if retry_of:
                     call_meta["retry_of"] = retry_of
                 args_preview = str({k: v for k, v in args.items()
-                                    if k in {"id", "x", "y", "clicks", "button", "amount", "seconds"}
+                                    if k in {"id", "x", "y", "clicks", "button", "amount", "seconds", "query", "element", "value"}
                                     and isinstance(v, (int, float, str))})[:160]
                 trace(
                     "LIVE",
@@ -1140,11 +1217,56 @@ class GeminiLiveSession:
                     self._visual_action_in_progress = True
                 try:
                     try:
+                        ambiguous_q = (
+                            ambiguous_input_question(
+                                self._turn_user_text,
+                                snap=prior_map,
+                                spoken_context=self._spoken_context,
+                                has_pending_confirmation=bool(self._confirmed_risky),
+                            )
+                            if is_visual_mutation
+                            else None
+                        )
+                        risk_gate = (
+                            risky_action_confirmation_needed(
+                                name,
+                                args,
+                                snap=prior_map,
+                                user_text=self._turn_user_text,
+                                confirmed=self._confirmed_risky,
+                                confirm_sensitive=self.safety.confirm_sensitive,
+                            )
+                            if is_visual_mutation and not ambiguous_q
+                            else None
+                        )
                         mismatch = check_click(self._requested_label, name, args, prior_map,
                                                spoken_context=self._spoken_context)
                         if turn is not None and turn != self._user_turn:
                             result = {"ok": False, "action": name, "retry_blocked": True,
                                       "error": "New user input arrived. Re-evaluate the latest request."}
+                        elif ambiguous_q:
+                            result = {
+                                "ok": False,
+                                "action": name,
+                                "status": "needs_user",
+                                "retry_blocked": True,
+                                "error": ambiguous_q,
+                                "question": ambiguous_q,
+                                "recovery": "Input is ambiguous. Stop calling tools and ask the user to clarify.",
+                            }
+                        elif risk_gate:
+                            self._pending_confirmation = risk_gate["key"]
+                            result = {
+                                "ok": False,
+                                "action": name,
+                                "status": "needs_user",
+                                "retry_blocked": True,
+                                "requires_confirmation": True,
+                                "risk_category": risk_gate["category"],
+                                "error": risk_gate["question"],
+                                "question": risk_gate["question"],
+                                "recovery": "Ask the user to confirm before performing this action.",
+                            }
                         elif mismatch:
                             result = mismatch
                             if result.get("target_status") in {"intent_mismatch", "ambiguous", "needs_clarification"}:
@@ -1153,7 +1275,7 @@ class GeminiLiveSession:
                                     result.update(retry_blocked=True, status="needs_user",
                                                   recovery="Stop retrying. Ask the user to confirm the full visible name.")
                         elif (retry_of and previous[2] >= 2 and previous[3] == self._user_turn
-                              and name in {"click_id", "click_element", "type_into_id", "type_text"}):
+                              and name in (_CLICK_TOOLS | {"type_text"})):
                             result = {"ok": False, "action": name, "retry_blocked": True,
                                       "error": "Same control failed twice. Inspect window focus or an overlay before retrying."}
                         elif self._repeat_delivered(name, args, prior_hwnd):
@@ -1187,7 +1309,15 @@ class GeminiLiveSession:
                     call_meta["duration_ms"] = elapsed
                     if isinstance(result, dict):
                         result = dict(result)
+                        if result.get("ok") and (
+                            name in {"find_ui_elements", "list_windows", "set_slider"}
+                            or (name in {"windows_settings", "setting_control"} and str(args.get("operation") or "").strip().lower() == "read")
+                            or (name == "browser_control" and str(args.get("operation") or "").strip().lower() == "inspect")
+                        ):
+                            self._turn_read_performed = True
                         if is_visual_mutation and result.get("ok"):
+                            if self._failed_targets:
+                                self._action_succeeded_since_failure = True
                             self._last_left_click = None
                             if name == "click" and args.get("button", "left") == "left":
                                 self._last_left_click = (time.monotonic(), prior_hwnd, float(args["x"]), float(args["y"]))
@@ -1355,7 +1485,12 @@ class GeminiLiveSession:
                             trace("LIVE", "verification_error", f"Cannot verify {name}: {exc}", level="error", meta={"tool": name, "call_id": str(call_id or "")})
                     if is_visual_mutation:
                         ActionOutcome.record(name, result, mode="live", attempt_id=attempt_id)
-                        if result.get("control_type") == "CheckBox" and not result.get("effect_verified"):
+                        if not result.get("effect_verified"):
+                            result.setdefault(
+                                "claim_policy",
+                                "UNVERIFIED: Do NOT claim the task succeeded or report a target value unless verified=true.",
+                            )
+                        if result.get("control_type") in {"CheckBox", "Slider"} and not result.get("effect_verified"):
                             mutation_failed = True
                 finally:
                     if is_visual_mutation:

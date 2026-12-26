@@ -1,6 +1,7 @@
 """Unified validated OS tool executor and Gemini-ready tool declarations."""
 
 from copy import copy
+import math
 import os
 from backend.browser_engine.browser_actions import BrowserActions, BROWSER_TOOL
 from backend.os_control.settings import SettingsController, SETTING_TOOL
@@ -269,6 +270,27 @@ TOOL_DECLARATIONS: List[Dict[str, Any]] = [
             "required": ["query"],
         },
     },
+    {
+        "name": "set_slider",
+        "description": (
+            "Set a UI Slider control (e.g. Brightness, Volume) to an exact numeric value via UI Automation "
+            "RangeValuePattern and verify the read-back value. Always use this instead of clicking a slider."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "element": {
+                    "type": "string",
+                    "description": "Slider label (e.g. 'Brightness') or numbered badge id from the UI element table.",
+                },
+                "value": {
+                    "type": "number",
+                    "description": "Target numeric value within the slider's range (e.g. 40 for 40%).",
+                },
+            },
+            "required": ["element", "value"],
+        },
+    },
 ]
 
 
@@ -281,8 +303,8 @@ WINDOWS_SETTINGS_TOOL: Dict[str, Any] = {
         "(1) Call search to find the exact setting id and risk_tier. "
         "(2) For apps_theme ('dark'/'light'), you may use setting_control directly. For all other non-restricted "
         "settings (reversible_preference or sensitive_confirm), call open_page (or navigate Explorer sub_path), "
-        "then change the toggle/slider/dropdown yourself in the Windows Settings UI using find_ui_elements / "
-        "click_id / click_element and verify on screen. ownership_unavailable or no_direct_api only means direct "
+        "then change toggles/dropdowns via click_id / click_element and sliders via set_slider(element, value), "
+        "and verify on screen. ownership_unavailable or no_direct_api only means direct "
         "registry writes are off — always proceed via open_page + UI controls, never tell the user to click it manually. "
         "(3) SENSITIVE ASK-USER RULE: For sensitive_confirm settings (Wi-Fi/Bluetooth/Airplane/Proxy/VPN/Privacy/"
         "Startup/Clipboard/File Explorer flags/Windows Update/GPU), ask the user briefly (ask_user or verbally in Live Mode) "
@@ -593,11 +615,157 @@ class OSExecutor:
                 return False
         return True
 
+    def _guard_slider_click(self, nx: float, ny: float, *, initial=None, target=None) -> None:
+        """Refuse raw or grounded clicks on Slider controls; require set_slider instead."""
+        if target is not None and getattr(target, "control_type", None) == "Slider":
+            hint = target.id if getattr(target, "id", 0) else target.name
+            raise SafetyViolation(
+                f"Cannot click slider {target.name!r}; use set_slider(element={hint!r}, value=...) instead."
+            )
+        if self.grounding is not None:
+            for el in self.grounding.elements:
+                if (el.control_type == "Slider"
+                        and abs(float(nx) - float(el.x)) <= float(el.width) / 2.0
+                        and abs(float(ny) - float(el.y)) <= float(el.height) / 2.0):
+                    hint = el.id if el.id else el.name
+                    raise SafetyViolation(
+                        f"Cannot click inside slider {el.name!r} bounds; use set_slider(element={hint!r}, value=...) instead."
+                    )
+        if initial:
+            for node in initial:
+                kind = node.get("control_type")
+                if kind in {"Document", "Window", "Dialog"}:
+                    break
+                if kind == "Slider":
+                    label = str(node.get("name") or "Slider")
+                    raise SafetyViolation(
+                        f"Cannot click slider {label!r}; use set_slider(element={label!r}, value=...) instead."
+                    )
+
+    def _set_slider(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        raw_el = params.get("element")
+        raw_val = params.get("value")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            raise SafetyViolation("set_slider 'value' must be a number.")
+        requested = float(raw_val)
+        if not math.isfinite(requested):
+            raise SafetyViolation("set_slider 'value' must be a finite number.")
+        if raw_el is None or (isinstance(raw_el, str) and not raw_el.strip()):
+            raise SafetyViolation("set_slider 'element' cannot be empty.")
+
+        active = self.controller.get_active_window()
+        active_title = str(active.get("title", "") or "")
+        active_hwnd = int(active.get("hwnd") or 0)
+        target_dict: Optional[Dict[str, Any]] = None
+
+        elem_id: Optional[int] = None
+        if isinstance(raw_el, int) and not isinstance(raw_el, bool):
+            elem_id = raw_el
+        elif isinstance(raw_el, str) and raw_el.strip().lstrip("#").isdigit():
+            elem_id = int(raw_el.strip().lstrip("#"))
+
+        if elem_id is not None and self.grounding is not None:
+            el = self.grounding.get(elem_id)
+            if el is None:
+                raise SafetyViolation(f"Slider [{elem_id}] is not in the latest UI element table.")
+            if el.control_type != "Slider":
+                raise SafetyViolation(f"Element [{el.id}] {el.name!r} is a {el.control_type}, not a Slider.")
+            if not el.enabled:
+                raise SafetyViolation(f"Slider [{el.id}] {el.name!r} is disabled.")
+            if self.grounding.hwnd and active_hwnd != self.grounding.hwnd:
+                raise SafetyViolation("Foreground window changed since the element map was built; inspect again.")
+            target_dict = vars(el)
+        else:
+            query = str(raw_el).strip()
+            match = self.ui_inspector.resolve_element(query=query, control_type="Slider")
+            if match is None:
+                candidates = self.ui_inspector.find_ui_elements(query=query, control_type="Slider", limit=12)
+                exact = [c for c in candidates if self._matches_query(query, c.get("name", ""))]
+                if len(exact) == 1:
+                    match = exact[0]
+            if match is None or match.get("control_type") != "Slider":
+                raise SafetyViolation(f"No visible Slider matching {query!r} found in active window.")
+            target_dict = match
+
+        target_name = str(target_dict.get("name") or raw_el)
+        rv = self.ui_inspector.set_slider_value(target_dict, requested)
+        actual_raw = rv.get("actual")
+        actual = float(actual_raw) if isinstance(actual_raw, (int, float)) and not isinstance(actual_raw, bool) else None
+        minimum = rv.get("minimum")
+        maximum = rv.get("maximum")
+
+        if rv.get("error") or not rv.get("supported", True) or rv.get("out_of_range"):
+            err = str(rv.get("error") or f"Could not set slider {target_name!r} to {requested:g}.")
+            self.safety.log_action("set_slider", err, ok=False)
+            trace("OS", "set_slider", err, level="warn", meta={
+                "tool": "set_slider", "element_name": target_name,
+                "requested": requested, "actual": actual, "verified": False,
+            })
+            return {
+                "ok": False,
+                "action": "set_slider",
+                "verified": False,
+                "requested": requested,
+                "actual": actual,
+                "minimum": minimum,
+                "maximum": maximum,
+                "element_name": target_name,
+                "control_type": "Slider",
+                "error": err,
+                "active_window": active_title,
+            }
+
+        span = abs(float(maximum) - float(minimum)) if minimum is not None and maximum is not None else 100.0
+        tolerance = max(0.05, min(0.5, span * 0.005)) if span < 10.0 else max(0.5, span * 0.005)
+        verified = actual is not None and abs(actual - requested) <= tolerance
+        if verified:
+            detail = f"Set slider {target_name!r} to {actual:g} (requested {requested:g})"
+            self.safety.log_action("set_slider", detail, ok=True)
+            trace("OS", "set_slider", detail, level="ok", meta={
+                "tool": "set_slider", "element_name": target_name,
+                "requested": requested, "actual": actual, "verified": True,
+            })
+            return {
+                "ok": True,
+                "action": "set_slider",
+                "verified": True,
+                "requested": requested,
+                "actual": actual,
+                "minimum": minimum,
+                "maximum": maximum,
+                "element_name": target_name,
+                "control_type": "Slider",
+                "detail": detail,
+                "active_window": active_title,
+            }
+
+        actual_str = f"{actual:g}" if actual is not None else "unknown"
+        err = f"Slider {target_name!r} read back {actual_str} instead of requested {requested:g}."
+        self.safety.log_action("set_slider", err, ok=False)
+        trace("OS", "set_slider", err, level="warn", meta={
+            "tool": "set_slider", "element_name": target_name,
+            "requested": requested, "actual": actual, "verified": False,
+        })
+        return {
+            "ok": False,
+            "action": "set_slider",
+            "verified": False,
+            "requested": requested,
+            "actual": actual,
+            "minimum": minimum,
+            "maximum": maximum,
+            "element_name": target_name,
+            "control_type": "Slider",
+            "error": err,
+            "active_window": active_title,
+        }
+
     def _press_guard(self, nx, ny, target=None, hwnd=None):
         """Bind a click to this window and point, then recheck after hover."""
         if hwnd is None:
             hwnd = self.controller.get_active_window().get("hwnd")
         initial = self.ui_inspector.elements_at_point(nx, ny)
+        self._guard_slider_click(nx, ny, initial=initial, target=target)
         if target is None and self.grounding and self.grounding.hwnd and self.grounding.hwnd != hwnd:
             raise SafetyViolation("Window changed since the screenshot. Inspect again.")
 
@@ -660,8 +828,19 @@ class OSExecutor:
                         or abs(y - target.y) >= target.height / 2 or not self._hit_matches(target, chain)):
                     raise SafetyViolation("Cursor moved away from the verified control.")
             if before != after:
+                active_title = str(self.controller.get_active_window().get("title", "") or "")
+                materialized_intended = (
+                    before is None
+                    and target is not None
+                    and self._hit_matches(target, chain)
+                    and (not initial or (
+                        (initial[0].get("dialog") or "") == target.dialog
+                        and initial[0].get("control_type") != "Dialog"
+                        and self._is_container_hit(initial, active_title)
+                    ))
+                )
                 same_target = (target and self._hit_matches(target, initial)
-                               and self._hit_matches(target, chain))
+                               and self._hit_matches(target, chain)) or materialized_intended
                 id_changed = before and after and before[2] and after[2] and before[2] != after[2]
                 if not same_target or id_changed:
                     trace("OS", "click_guard", "Hover changed the target", meta={
@@ -1292,7 +1471,8 @@ class OSExecutor:
                     raise SafetyViolation("Use browser_control for the authorized document.")
                 self.browser.refs.clear()
             if name in {"click", "double_click", "right_click", "click_id", "click_element", "type_into_id",
-                        "type_text", "drag", "move", "scroll", "scroll_until_visible", "press_key", "hotkey"}:
+                        "type_text", "drag", "move", "scroll", "scroll_until_visible", "press_key", "hotkey",
+                        "set_slider"}:
                 self._check_context()
                 if self.grounding is not None and self.grounding.window_title == "FLUX HUD":
                     raise SafetyViolation("FLUX HUD still has focus. List windows and focus the intended application first.")
@@ -1633,6 +1813,10 @@ class OSExecutor:
                     if final_window.get("hwnd") != before_window.get("hwnd") or not self._same_location(match, refreshed):
                         raise SafetyViolation("UI target changed during resolution; inspect again before clicking.")
                     match = refreshed
+                if match["control_type"] == "Slider":
+                    raise SafetyViolation(
+                        f"Cannot click slider {match['name']!r}; use set_slider(element={match['name']!r}, value=...) instead."
+                    )
                 if match["control_type"] == "CheckBox" and clicks != 1:
                     raise SafetyViolation("Use a single checkbox press and verify its state.")
                 nx, ny, guard = self._prepare_named_click(query, match, before_window.get("hwnd"), name)
@@ -1685,6 +1869,10 @@ class OSExecutor:
                         raise SafetyViolation("Refusing to type into a password field. Ask the user to enter it themselves.")
                     button, clicks = "left", 1
                 else:
+                    if el.control_type == "Slider":
+                        raise SafetyViolation(
+                            f"Cannot click slider [{el.id}] {el.name!r}; use set_slider(element={el.id!r}, value=...) instead."
+                        )
                     button = str(params.get("button", "left") or "left").strip().lower()
                     if button not in {"left", "right"}:
                         raise SafetyViolation("click_id button must be 'left' or 'right'.")
@@ -1730,6 +1918,9 @@ class OSExecutor:
                 if fe is not None:
                     result_ok["focused_element"] = fe
                 return result_ok
+
+            elif name == "set_slider":
+                return self._set_slider(params)
 
             elif name == "scroll_until_visible":
                 res = self._scroll_until_visible(params)

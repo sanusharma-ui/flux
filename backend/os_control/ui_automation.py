@@ -157,6 +157,7 @@ CONTROL_TYPE_FILTER_ALIASES: Dict[str, frozenset[str]] = {
     "dropdown": frozenset({"combobox", "button", "splitbutton"}),
     "document": frozenset({"document", "edit"}),
     "text": frozenset({"text", "edit", "document"}),
+    "slider": frozenset({"slider"}),
 }
 
 # Semantic query aliases for common UI targets across Chrome, YouTube, WhatsApp, VS Code, Explorer, Settings
@@ -329,6 +330,8 @@ if os.name == "nt":
     )
     _PROTO_GET_INT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))
     _PROTO_GET_BOOL = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL))
+    _PROTO_GET_DOUBLE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double))
+    _PROTO_SET_DOUBLE = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_double)
     _PROTO_GET_BSTR = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
     _PROTO_GET_RECT = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.RECT))
     _PROTO_ELEM_FROM_POINT = ctypes.WINFUNCTYPE(
@@ -378,6 +381,13 @@ def _read_bool_prop(elem_ptr: ctypes.c_void_p, slot: int, default: bool = False)
     vt = _vtable(elem_ptr)
     hr = _PROTO_GET_BOOL(vt[slot])(elem_ptr, ctypes.byref(val))
     return bool(val.value) if hr >= 0 else default
+
+
+def _read_double_prop(elem_ptr: ctypes.c_void_p, slot: int) -> Optional[float]:
+    val = ctypes.c_double(0.0)
+    vt = _vtable(elem_ptr)
+    hr = _PROTO_GET_DOUBLE(vt[slot])(elem_ptr, ctypes.byref(val))
+    return float(val.value) if hr >= 0 else None
 
 
 def _read_rect_prop(elem_ptr: ctypes.c_void_p, slot: int) -> Optional[Tuple[int, int, int, int]]:
@@ -589,7 +599,7 @@ def _compact_element(elem: Dict[str, Any]) -> Dict[str, Any]:
         "y": int(elem.get("y", 0)),
         "width": int(elem.get("width", 0)),
         "height": int(elem.get("height", 0)),
-        **{k: elem[k] for k in ("dialog", "enabled", "automation_id", "runtime_id") if k in elem},
+        **{k: elem[k] for k in ("dialog", "enabled", "automation_id", "runtime_id", "value", "min", "max") if k in elem},
     }
     if state:
         out["state"] = state
@@ -747,6 +757,33 @@ def _writable_value(elem_ptr: ctypes.c_void_p) -> bool:
         _com_release(pattern)
 
 
+UIA_RANGE_VALUE_PATTERN_ID = 10003
+IID_IUIAutomationRangeValuePattern_STR = "59213f4f-7346-49e5-b120-80555987a648"
+
+
+def _read_range_value(elem_ptr: ctypes.c_void_p) -> Optional[Dict[str, Any]]:
+    """Read current, min, max, and readonly state via UIA RangeValuePattern."""
+    iid = _make_guid(IID_IUIAutomationRangeValuePattern_STR)
+    pattern = ctypes.c_void_p()
+    try:
+        hr = _PROTO_PATTERN_AS(_vtable(elem_ptr)[14])(
+            elem_ptr, UIA_RANGE_VALUE_PATTERN_ID, ctypes.byref(iid), ctypes.byref(pattern)
+        )
+        if hr < 0 or not pattern.value:
+            return None
+        val = _read_double_prop(pattern, 4)
+        readonly = _read_bool_prop(pattern, 5, False)
+        maximum = _read_double_prop(pattern, 6)
+        minimum = _read_double_prop(pattern, 7)
+        if val is None:
+            return None
+        return {"value": val, "min": minimum, "max": maximum, "readonly": readonly}
+    except Exception:
+        return None
+    finally:
+        _com_release(pattern)
+
+
 def _extract_setting_state(elem_ptr: ctypes.c_void_p, ct_name: str, cached: bool) -> str:
     """Read non-sensitive toggle/selection state via cached/current UIA VARIANT properties."""
     if ct_name not in {"CheckBox", "RadioButton", "Button", "SplitButton", "ComboBox", "ListItem", "TabItem", "MenuItem"}:
@@ -885,6 +922,7 @@ class UIAutomationInspector:
         element_provider: Optional[Callable[[float], List[Dict[str, Any]]]] = None,
         focused_provider: Optional[Callable[[float], Optional[Dict[str, Any]]]] = None,
         point_provider: Optional[Callable[[float, float], List[Dict[str, Any]]]] = None,
+        slider_provider: Optional[Callable[[Dict[str, Any], float], Dict[str, Any]]] = None,
     ):
         self._screen_size = screen_size
         self.max_nodes = max(20, int(max_nodes))
@@ -892,6 +930,7 @@ class UIAutomationInspector:
         self._element_provider = element_provider
         self._focused_provider = focused_provider
         self._point_provider = point_provider
+        self._slider_provider = slider_provider
         self.scan_truncated = False
         self.dialog_visible = False
 
@@ -1259,8 +1298,16 @@ class UIAutomationInspector:
                                                     entry_dict["expanded"] = exp
                                                 if st:
                                                     entry_dict["state"] = st
-                                                if ct_name in {"Edit", "ComboBox", "Document", "CheckBox"}:
+                                                if ct_name in {"Edit", "ComboBox", "Document", "CheckBox", "Slider"}:
                                                     entry_dict["runtime_id"] = _runtime_id(elem_ptr)
+                                                if ct_name == "Slider":
+                                                    rv = _read_range_value(elem_ptr)
+                                                    if rv is not None:
+                                                        entry_dict["value"] = rv["value"]
+                                                        if rv["min"] is not None:
+                                                            entry_dict["min"] = rv["min"]
+                                                        if rv["max"] is not None:
+                                                            entry_dict["max"] = rv["max"]
                                                 results.append(entry_dict)
 
                             pending = len(queue) + len(content_queue)
@@ -1455,6 +1502,152 @@ class UIAutomationInspector:
                     _com_release(p_uia)
         except Exception:
             return None
+
+    def set_slider_value(
+        self,
+        target: Dict[str, Any],
+        value: float,
+        timeout_s: float = TARGET_SCAN_SECONDS,
+    ) -> Dict[str, Any]:
+        """Set a UIA Slider via RangeValuePattern.SetValue and read CurrentValue back."""
+        req = float(value)
+        if self._slider_provider is not None:
+            return dict(self._slider_provider(dict(target), req))
+        if os.name != "nt" or _ole32 is None or _user32 is None:
+            return {"supported": False, "actual": None, "error": "Windows UI Automation is unavailable."}
+
+        hwnd = int(_user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return {"supported": False, "actual": None, "error": "No foreground window."}
+
+        want_name = " ".join(str(target.get("name", "") or "").strip().casefold().split())
+        want_auto = str(target.get("automation_id", "") or "").strip()
+        want_rt = tuple(target.get("runtime_id") or ())
+        deadline = time.monotonic() + max(0.1, float(timeout_s))
+
+        try:
+            with _COMInitGuard():
+                p_uia, p_cache = _create_uia_and_cache()
+                _com_release(p_cache)
+                if not p_uia:
+                    return {"supported": False, "actual": None, "error": "UI Automation unavailable."}
+                p_walker = ctypes.c_void_p()
+                p_root = ctypes.c_void_p()
+                queue: deque[ctypes.c_void_p] = deque()
+                try:
+                    vt_uia = _vtable(p_uia)
+                    hr = _PROTO_OUT_PTR(vt_uia[14])(p_uia, ctypes.byref(p_walker))
+                    if hr < 0 or not p_walker.value:
+                        return {"supported": False, "actual": None, "error": "UI Automation walker unavailable."}
+                    hr = _PROTO_ELEM_FROM_HWND(vt_uia[6])(p_uia, hwnd, ctypes.byref(p_root))
+                    if hr < 0 or not p_root.value:
+                        return {"supported": False, "actual": None, "error": "Cannot inspect foreground window."}
+                    vt_walker = _vtable(p_walker)
+                    get_first_child = _PROTO_WALK_ELEM(vt_walker[4])
+                    get_next_sibling = _PROTO_WALK_ELEM(vt_walker[6])
+                    queue.append(p_root)
+                    p_root = ctypes.c_void_p()
+                    visited = 0
+                    while queue and visited < self.max_nodes and time.monotonic() < deadline:
+                        elem_ptr = queue.popleft()
+                        visited += 1
+                        try:
+                            name, ct_name, auto_id, _rect, offscreen, enabled, _foc = _extract_element_fields(
+                                elem_ptr, cached=False
+                            )
+                            if ct_name == "Slider" and enabled and not offscreen:
+                                matched = False
+                                if want_rt and _runtime_id(elem_ptr) == want_rt:
+                                    matched = True
+                                elif want_auto and auto_id == want_auto:
+                                    matched = not want_name or " ".join(name.casefold().split()) == want_name
+                                elif want_name:
+                                    help_text, _pw = _extract_extra_fields(elem_ptr, cached=False)
+                                    lbl = " ".join((name or help_text or auto_id).casefold().split())
+                                    matched = lbl == want_name
+                                if matched:
+                                    iid = _make_guid(IID_IUIAutomationRangeValuePattern_STR)
+                                    pattern = ctypes.c_void_p()
+                                    try:
+                                        hr_p = _PROTO_PATTERN_AS(_vtable(elem_ptr)[14])(
+                                            elem_ptr, UIA_RANGE_VALUE_PATTERN_ID,
+                                            ctypes.byref(iid), ctypes.byref(pattern),
+                                        )
+                                        if hr_p < 0 or not pattern.value:
+                                            return {
+                                                "supported": False,
+                                                "actual": None,
+                                                "error": "Slider does not support RangeValuePattern.",
+                                            }
+                                        readonly = _read_bool_prop(pattern, 5, False)
+                                        prev_v = _read_double_prop(pattern, 4)
+                                        max_v = _read_double_prop(pattern, 6)
+                                        min_v = _read_double_prop(pattern, 7)
+                                        if readonly:
+                                            return {
+                                                "supported": False,
+                                                "minimum": min_v,
+                                                "maximum": max_v,
+                                                "previous": prev_v,
+                                                "actual": prev_v,
+                                                "error": "Slider is read-only.",
+                                            }
+                                        if (min_v is not None and req < min_v) or (max_v is not None and req > max_v):
+                                            min_s = f"{min_v:g}" if min_v is not None else "-inf"
+                                            max_s = f"{max_v:g}" if max_v is not None else "inf"
+                                            return {
+                                                "supported": True,
+                                                "out_of_range": True,
+                                                "minimum": min_v,
+                                                "maximum": max_v,
+                                                "previous": prev_v,
+                                                "actual": prev_v,
+                                                "error": f"Requested value {req:g} is outside [{min_s}, {max_s}].",
+                                            }
+                                        hr_set = _PROTO_SET_DOUBLE(_vtable(pattern)[3])(pattern, ctypes.c_double(req))
+                                        if hr_set < 0:
+                                            actual_v = _read_double_prop(pattern, 4)
+                                            return {
+                                                "supported": True,
+                                                "minimum": min_v,
+                                                "maximum": max_v,
+                                                "previous": prev_v,
+                                                "actual": actual_v,
+                                                "error": "RangeValuePattern.SetValue failed.",
+                                            }
+                                        time.sleep(0.06)
+                                        actual_v = _read_double_prop(pattern, 4)
+                                        return {
+                                            "supported": True,
+                                            "minimum": min_v,
+                                            "maximum": max_v,
+                                            "previous": prev_v,
+                                            "actual": actual_v,
+                                        }
+                                    finally:
+                                        _com_release(pattern)
+                            if not offscreen:
+                                child = ctypes.c_void_p()
+                                hr_c = get_first_child(p_walker, elem_ptr, ctypes.byref(child))
+                                while hr_c >= 0 and child.value:
+                                    if time.monotonic() >= deadline or (visited + len(queue)) >= self.max_nodes:
+                                        _com_release(child)
+                                        break
+                                    queue.append(child)
+                                    next_sib = ctypes.c_void_p()
+                                    hr_c = get_next_sibling(p_walker, child, ctypes.byref(next_sib))
+                                    child = next_sib
+                        finally:
+                            _com_release(elem_ptr)
+                finally:
+                    while queue:
+                        _com_release(queue.popleft())
+                    _com_release(p_root)
+                    _com_release(p_walker)
+                    _com_release(p_uia)
+        except Exception as exc:
+            return {"supported": False, "actual": None, "error": str(exc)}
+        return {"supported": False, "actual": None, "error": "Matching Slider control was not found in foreground window."}
 
 
 # Module-level convenience helpers

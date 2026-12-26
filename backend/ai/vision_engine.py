@@ -10,7 +10,15 @@ import json
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from backend.os_control.observation import observe, ObservationError, ObservationChanged
-from backend.os_control.intent import click_label, check_click
+from backend.os_control.intent import (
+    ambiguous_input_question,
+    click_label,
+    check_click,
+    is_check_request,
+    is_confirmation_reply,
+    matches_label,
+    risky_action_confirmation_needed,
+)
 from backend.control import TaskState
 
 from backend.knowledge import EpisodicMemory, format_playbook_hints
@@ -81,7 +89,7 @@ CORE RULES:
 2. TARGETING PRIORITY (HIGHEST ACCURACY FIRST):
    - FIRST: Use `click_id(id)` or `type_into_id(id, text)` whenever the intended button, link, icon, tab, menu, or text field has a numbered `[id]` tag on the screenshot / PageMap. Read region headers (`[MODAL / DIALOG]`, `[BROWSER CHROME]`, `[NAVIGATION / SIDEBAR]`, `[HEADER]`, `[MAIN CONTENT]`, `[FOOTER]`) to distinguish page navigation from browser tabs or static headings (`[STATIC TEXT / CONTEXT]`). Never guess pixel coordinates when a numbered `[id]` exists!
    - HIDDEN / COLLAPSED TARGETS: If the requested destination or control is not visible in the PageMap, do NOT click random elements — first check for a collapsed menu/sidebar (`expanded=false`), scroll the intended region (`[NAVIGATION / SIDEBAR]` vs `[MAIN CONTENT]`), or use `Ctrl+F` / site search.
-   - SECOND: Use `click_element(query)` or `find_ui_elements(query)` for named controls not in the top table.
+   - SECOND: Use `click_element(query)` or `find_ui_elements(query)` for named controls not in the top table. For any `Slider` (e.g. Brightness, Volume), ALWAYS use `set_slider(element, value)` — NEVER `click` or `click_id` on a slider.
    - THIRD: If a target is a tiny or unlabeled custom icon without a `[id]` tag, call `zoom_region(x, y)` to inspect it at 4x resolution before clicking.
    - LAST RESORT: Use grid-guided `click(x, y)` using the 0..1000 coordinate grid (`100` to `900`) on the frame edges.
    - PRECISION CHECK: Before clicking, confirm the tagged element's label really is the user's target (exact song/video title, artist, contact or button text). Prefer the real result over ads, "Sponsored" items, Shorts, or similarly named entries unless the user asked for them.
@@ -97,7 +105,7 @@ CORE RULES:
    - After a click, app launch, or window change, observe the fresh screenshot before dependent actions. Do not batch typing after an unverified click or app launch.
    - Read `Last action verification` carefully. If it warns `NO VISUAL CHANGE`, do NOT repeat the exact same click blindly — check for popups/modals, focus the right window, call `zoom_region(x, y)`, scroll, or try another element/shortcut.
    - Do NOT call `wait(5)` unnecessarily; only call `wait(1)` or `wait(2)` if the screen is visibly blank or loading.
-   - NEVER claim a task is complete until you verify the final state visually on the latest screenshot.
+   - NEVER claim a task is complete until you verify `verified=true` / `effect_verified=true` or confirm the final state on the latest screenshot. For "check" or verification requests, ALWAYS perform a fresh read (`find_ui_elements` / `windows_settings` read) rather than answering from memory.
    - NEVER use `click` or `type_text` to reply to the user inside the FLUX chat window — your final text reply is ALREADY displayed automatically in FLUX chat!
    - NEVER click empty corners like (0, 0) or (1, 1). Only click real, clearly visible UI buttons/inputs in target apps.
    - If the user is just greeting you or asking a question (even about what is on the screen, e.g. "mere screen par kya hai", "explain this error"), answer directly in text WITHOUT calling any tools.
@@ -118,6 +126,7 @@ _MUTATING_VERIFY_TOOLS = frozenset({
     "scroll_until_visible",
     "click_element",
     "click_id",
+    "set_slider",
     "type_into_id",
     "type_text",
     "press_key",
@@ -163,7 +172,7 @@ def default_settle_delay(tool_name: str) -> float:
         return 0.65
     if tool_name in {"focus_window", "hotkey"}:
         return 0.22
-    if tool_name in {"click", "double_click", "right_click", "click_element", "click_id", "drag", "scroll", "scroll_until_visible"}:
+    if tool_name in {"click", "double_click", "right_click", "click_element", "click_id", "set_slider", "drag", "scroll", "scroll_until_visible"}:
         return 0.16
     if tool_name in {"type_text", "type_into_id", "press_key"}:
         return 0.10
@@ -320,6 +329,9 @@ class VisionControlEngine:
     ) -> VisionOutcome:
         limit = max(1, min(20, int(max_steps or self.MAX_STEPS)))
         state = task_state or TaskState.start(user_goal, max_steps=limit)
+        if state.pending_confirmation is not None and is_confirmation_reply(ephemeral_correction):
+            state.confirmed_risky = state.pending_confirmation
+            state.pending_confirmation = None
         requested = click_label(user_goal)
         action_history: List[str] = list(state.completed_steps[-6:])
         browser_info = None
@@ -331,6 +343,11 @@ class VisionControlEngine:
         last_delivered_submit: Optional[Tuple[int, str, str]] = None
         consecutive_noops = 0
         pending_zoom: Optional[Tuple[bytes, Tuple[float, float, float, float]]] = None
+        fresh_read_done = False
+        check_nudged = False
+        prev_page_sig: Optional[Tuple[Any, ...]] = None
+        prev_table_sig: Optional[Tuple[Any, ...]] = None
+        action_succeeded_since_failure = False
 
         reset_diff = getattr(self.screen, "reset_diff", None)
         if callable(reset_diff):
@@ -385,6 +402,25 @@ class VisionControlEngine:
 
             self.screen.publish_reference(frame)
             self.os_executor.set_grounding(snapshot)
+            cur_page_sig = (
+                active_win,
+                snapshot.hwnd,
+                snapshot.current_url,
+                snapshot.browser_stamp,
+                snapshot.dialog_visible,
+            )
+            cur_table_sig = tuple(
+                (el.control_type, el.name, el.automation_id, el.dialog, el.enabled, el.state, el.x // 10, el.y // 10)
+                for el in snapshot.elements
+            )
+            if prev_page_sig is not None and (
+                cur_page_sig != prev_page_sig
+                or (action_succeeded_since_failure and cur_table_sig != prev_table_sig)
+            ):
+                state.reset_failure_counts()
+                action_succeeded_since_failure = False
+            prev_page_sig = cur_page_sig
+            prev_table_sig = cur_table_sig
 
             frame_kb = round(len(frame.jpeg_bytes) / 1024.0, 1)
             trace(
@@ -537,6 +573,35 @@ class VisionControlEngine:
 
             # A model stopping is not evidence of completion. Keep direct screen Q&A.
             if not calls:
+                ambig = ambiguous_input_question(
+                    ephemeral_correction or user_goal,
+                    snap=snapshot,
+                    spoken_context=prior_context,
+                    has_pending_confirmation=bool(state.confirmed_risky),
+                )
+                if ambig and not attempts:
+                    state.transition("needs_user")
+                    return VisionOutcome(
+                        reply=ambig,
+                        needs_followup=True,
+                        status="needs_user",
+                        steps_taken=step - 1,
+                        history_summary="\n".join(action_history[-6:]),
+                    )
+                if is_check_request(user_goal) and not fresh_read_done and not attempts:
+                    if not check_nudged and step < limit:
+                        check_nudged = True
+                        action_history.append(
+                            f"Step {step}: Fresh read required before reporting status — call find_ui_elements or windows_settings(read)."
+                        )
+                        continue
+                    state.transition("unknown")
+                    return VisionOutcome(
+                        reply="Task completion unconfirmed. Perform a fresh read before reporting status.",
+                        status="unknown",
+                        steps_taken=step - 1,
+                        history_summary="\n".join(action_history[-6:]),
+                    )
                 self.safety.check()
                 verified = False
                 text = (text or "").strip()
@@ -567,6 +632,8 @@ class VisionControlEngine:
                         final_reply = f"{result['element_name']} is now {result['observed_state']}."
                     elif action.tool == "setting_control":
                         final_reply = str(result.get("detail") or "Setting updated and verified.")
+                    elif action.tool == "set_slider":
+                        final_reply = f"{result['element_name']} is set to {result['actual']:g}."
                     else:
                         final_reply = "Scroll movement confirmed."
                     if self.memory is not None and not ephemeral_correction:
@@ -595,7 +662,7 @@ class VisionControlEngine:
                     detail = (f"{last.tool} delivered. Check the current screen before retrying."
                               if last.delivery == "delivered" else result.get("error", "Action failed."))
                     final_reply = f"Task completion unconfirmed. {detail}"
-                elif text and _inspection_request(user_goal):
+                elif text and (_inspection_request(user_goal) or (is_check_request(user_goal) and fresh_read_done)):
                     final_reply = text
                 else:
                     final_reply = "Task completion unconfirmed. No verified action was reported."
@@ -654,17 +721,40 @@ class VisionControlEngine:
                           meta={"tool": tool_name, "task_id": state.task_id})
                     break
 
+                strategy_tool = tool_name
                 target_sig = state.target_signature(tool_name, args)
                 evidence = obs_sig
+                matched_el = None
                 if tool_name in {"click_id", "type_into_id"}:
-                    element = snapshot.get(args.get("id"))
-                    if element:
-                        # Badge numbers and unrelated tag counts change every scan.
-                        identity = (element.control_type, element.name, element.automation_id, element.dialog)
-                        target_sig = f"control={hash(identity):x}"
-                        evidence = (snapshot.hwnd, snapshot.current_url, snapshot.dialog_visible,
-                                    element.x // 10, element.y // 10)
-                if state.is_strategy_blocked(tool_name, target_sig, evidence):
+                    matched_el = snapshot.get(args.get("id"))
+                    if tool_name == "click_id":
+                        strategy_tool = "click"
+                elif tool_name == "click_element":
+                    strategy_tool = "click"
+                    q = str(args.get("query") or "").strip()
+                    if q:
+                        found_els = [el for el in snapshot.elements if el.enabled and matches_label(q, el.name)]
+                        if len(found_els) == 1:
+                            matched_el = found_els[0]
+                elif tool_name in {"click", "double_click", "right_click"}:
+                    if tool_name == "click" and str(args.get("button", "left") or "left").lower() == "left" and int(args.get("clicks", 1) or 1) == 1:
+                        strategy_tool = "click"
+                    try:
+                        cx, cy = float(args["x"]), float(args["y"])
+                        under = [
+                            el for el in snapshot.elements
+                            if el.enabled and abs(el.x - cx) <= el.width / 2.0 and abs(el.y - cy) <= el.height / 2.0
+                        ]
+                        if len(under) == 1:
+                            matched_el = under[0]
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                if matched_el is not None:
+                    identity = (matched_el.control_type, matched_el.name, matched_el.automation_id, matched_el.dialog)
+                    target_sig = f"control={hash(identity):x}"
+                    evidence = (snapshot.hwnd, snapshot.current_url, snapshot.dialog_visible,
+                                matched_el.x // 10, matched_el.y // 10)
+                if state.is_strategy_blocked(strategy_tool, target_sig, evidence):
                     msg = (
                         f"Blocked repeated failing strategy {tool_name}({target_sig}) on unchanged screen evidence. "
                         "Choose a different method or stop."
@@ -724,6 +814,44 @@ class VisionControlEngine:
                               meta={"tool": tool_name, "target": cur_target, "task_id": state.task_id})
                         break
 
+                if tool_name in _MUTATING_VERIFY_TOOLS:
+                    ambig = ambiguous_input_question(
+                        ephemeral_correction or user_goal,
+                        snap=snapshot,
+                        spoken_context=prior_context,
+                        has_pending_confirmation=bool(state.confirmed_risky),
+                    )
+                    if ambig:
+                        action_history.append(f"Step {step}: asked user -> {ambig}")
+                        state.transition("needs_user")
+                        return VisionOutcome(
+                            reply=ambig,
+                            needs_followup=True,
+                            status="needs_user",
+                            steps_taken=step,
+                            history_summary="\n".join(action_history[-6:]),
+                        )
+                    risk_gate = risky_action_confirmation_needed(
+                        tool_name,
+                        args,
+                        snap=snapshot,
+                        user_text=ephemeral_correction or user_goal,
+                        confirmed=state.confirmed_risky,
+                        confirm_sensitive=self.safety.confirm_sensitive,
+                    )
+                    if risk_gate:
+                        state.pending_confirmation = risk_gate["key"]
+                        question = risk_gate["question"]
+                        action_history.append(f"Step {step}: confirmation required -> {question}")
+                        state.transition("needs_user")
+                        return VisionOutcome(
+                            reply=question,
+                            needs_followup=True,
+                            status="needs_user",
+                            steps_taken=step,
+                            history_summary="\n".join(action_history[-6:]),
+                        )
+
                 with trace_attempt() as attempt_id:
                     result = check_click(requested, tool_name, args, snapshot)
                     if result is None:
@@ -742,6 +870,14 @@ class VisionControlEngine:
                         browser_info = (snapshot.browser_stamp, {k: result[k] for k in
                                         ("controls", "gaps", "truncated", "state", "pending", "confirmed")})
                 if result.get("ok"):
+                    if tool_name in _MUTATING_VERIFY_TOOLS and state._failure_counts:
+                        action_succeeded_since_failure = True
+                    if (
+                        tool_name in {"find_ui_elements", "list_windows", "set_slider"}
+                        or (tool_name in {"windows_settings", "setting_control"} and str(args.get("operation") or "").strip().lower() == "read")
+                        or (tool_name == "browser_control" and str(args.get("operation") or "").strip().lower() == "inspect")
+                    ):
+                        fresh_read_done = True
                     state.transition("verify")
                     summary = result.get("detail") or f"{tool_name} succeeded"
                     if tool_name == "list_windows":
@@ -787,7 +923,7 @@ class VisionControlEngine:
                 else:
                     err = result.get("error", "action failed")
                     state.record_failure(
-                        tool=tool_name,
+                        tool=strategy_tool,
                         target=target_sig,
                         error=str(err),
                         obs_sig=evidence,

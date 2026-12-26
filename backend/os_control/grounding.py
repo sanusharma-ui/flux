@@ -98,6 +98,7 @@ class GroundedElement:
     region: str = ""
     expanded: Optional[bool] = None
     interactive: bool = True
+    value: Optional[float] = None
 
     @property
     def area(self) -> int:
@@ -106,6 +107,8 @@ class GroundedElement:
     def describe(self) -> str:
         label = json.dumps(self.name[:70], ensure_ascii=False)
         parts = [f"[{self.id}] {self.control_type} {label} @({self.x},{self.y}) {self.width}x{self.height}"]
+        if self.value is not None:
+            parts.append(f"value={self.value:g}")
         if self.state:
             parts.append(f"state={json.dumps(self.state[:24], ensure_ascii=False)}")
         if self.expanded is not None:
@@ -481,6 +484,7 @@ class ScreenGrounder:
                     if "interactive" in e
                     else is_interactive_control(str(e.get("control_type", "")), str(e.get("source", "uia")))
                 ),
+                value=(float(e["value"]) if isinstance(e.get("value"), (int, float)) and not isinstance(e.get("value"), bool) else None),
             )
             for idx, e in enumerate(selected, start=1)
         )

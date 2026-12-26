@@ -206,6 +206,23 @@ APP_ALIASES: Dict[str, Tuple[str, ...]] = {
     "visual studio code": ("code.cmd", "Code.exe"),
 }
 
+WINDOW_BROWSER_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "chromium": ("google chrome", "chromium", "microsoft edge", "brave"),
+    "chrome": ("google chrome", "chrome", "chromium"),
+    "google chrome": ("google chrome", "chrome", "chromium"),
+    "edge": ("microsoft edge", "edge", "msedge"),
+    "msedge": ("microsoft edge", "edge", "msedge"),
+    "microsoft edge": ("microsoft edge", "edge", "msedge"),
+    "firefox": ("mozilla firefox", "firefox"),
+    "mozilla": ("mozilla firefox", "firefox"),
+    "mozilla firefox": ("mozilla firefox", "firefox"),
+    "brave": ("brave", "brave browser"),
+    "opera": ("opera",),
+    "vivaldi": ("vivaldi",),
+    "arc": ("arc",),
+    "browser": ("google chrome", "microsoft edge", "mozilla firefox", "brave", "opera", "vivaldi", "chromium"),
+}
+
 
 def resolve_vk(key_name: str) -> int:
     key = key_name.strip().lower()
@@ -953,21 +970,35 @@ class WindowsController:
             raise SafetyViolation("Window title query cannot be empty.")
         windows = self.list_windows(limit=60)
         exact = [win for win in windows if str(win["title"]).lower() == needle]
-        matches = exact or [win for win in windows if needle in str(win["title"]).lower()]
+        matches = exact
+        if not matches and needle in WINDOW_BROWSER_ALIASES:
+            for alias in WINDOW_BROWSER_ALIASES[needle]:
+                pat = re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE)
+                alias_hits = [win for win in windows if pat.search(str(win["title"]))]
+                if alias_hits:
+                    matches = alias_hits
+                    break
+        if not matches:
+            word_pat = re.compile(rf"\b{re.escape(needle)}\b", re.IGNORECASE)
+            matches = [win for win in windows if word_pat.search(str(win["title"]))]
+        if not matches:
+            matches = [win for win in windows if needle in str(win["title"]).lower()]
         if len(matches) > 1:
             non_min = [w for w in matches if not w.get("minimized")]
             if len(non_min) == 1:
                 matches = non_min
             else:
-                raise SafetyViolation("Multiple windows match; choose an exact, unambiguous window title.")
+                choices = ", ".join(repr(str(w["title"])) for w in matches[:10])
+                raise SafetyViolation(f"Multiple windows match {query!r}: {choices}. Choose an exact, unambiguous window title.")
         for win in matches:
             title = str(win["title"])
-            if needle in title.lower():
-                hwnd = int(win["hwnd"])
-                if self.user32 and not self._force_focus_hwnd(hwnd, expected_title=title):
-                    raise RuntimeError("Windows did not focus the requested window; no follow-up input should be sent.")
-                return title
-        raise RuntimeError(f"No visible window matching {query!r} was found.")
+            hwnd = int(win["hwnd"])
+            if self.user32 and not self._force_focus_hwnd(hwnd, expected_title=title):
+                raise RuntimeError("Windows did not focus the requested window; no follow-up input should be sent.")
+            return title
+        open_titles = [str(w["title"]) for w in windows if w.get("title")]
+        available = ", ".join(repr(t) for t in open_titles[:15]) if open_titles else "(none)"
+        raise RuntimeError(f"No visible window matching {query!r} was found. Open windows: {available}")
 
     def _find_start_menu_shortcut(self, query: str) -> Optional[Path]:
         needle = query.strip().lower()

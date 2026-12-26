@@ -52,6 +52,11 @@ class ActionOutcome:
         elif tool == "setting_control" and result.get("verified") is True:
             effect = "verified"
             reason = "already_correct" if result.get("already_correct") else "setting_verified"
+        elif tool == "set_slider":
+            if result.get("verified") is True:
+                effect, reason = "verified", "slider_verified"
+            else:
+                effect, reason = "unknown", "slider_unverified"
         elif tool == "browser_control" and result.get("confirmed"):
             effect, reason = "verified", "registration_confirmed"
         elif tool == "browser_control" and result.get("effect_verified"):
@@ -97,6 +102,8 @@ class ActionOutcome:
             if val == "light" and _LIGHT_MODE_GOAL_RE.search(request):
                 return True
             return False
+        if self.tool == "set_slider":
+            return bool(result.get("verified") is True and active.get("title") == result.get("active_window"))
         if self.tool == "focus_window":
             title = str(result.get("active_window") or "")
             return bool(title and active.get("hwnd") == result.get("focused_hwnd")

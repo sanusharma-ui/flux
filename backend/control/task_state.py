@@ -98,6 +98,8 @@ class TaskState:
     replanning_enabled: bool = True
     last_recovery_cause: str = ""
     force_alternate_observation: bool = False
+    pending_confirmation: Optional[Tuple[str, str]] = None
+    confirmed_risky: Optional[Tuple[str, str]] = None
     _failure_counts: Dict[Tuple[str, str, Tuple[object, ...]], int] = field(default_factory=dict, repr=False)
     _blocked_strategies: Set[Tuple[str, str, Tuple[object, ...]]] = field(default_factory=set, repr=False)
 
@@ -196,6 +198,11 @@ class TaskState:
 
     def is_strategy_blocked(self, tool: str, target_sig: str, obs_sig: Tuple[object, ...]) -> bool:
         return (tool, target_sig, obs_sig) in self._blocked_strategies
+
+    def reset_failure_counts(self) -> None:
+        self._failure_counts.clear()
+        self._blocked_strategies.clear()
+        self.replanning_enabled = True
 
     def record_failure(
         self,
