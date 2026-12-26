@@ -1,3 +1,5 @@
+import type { HudLayout } from "./hudLayout";
+
 export type DockEdge = "right" | "left";
 
 export type AuraTheme = "amber" | "electric" | "neon" | "aurora" | "prism" | "crimson";
@@ -49,6 +51,7 @@ export interface FluxSettings {
   voiceReplies: boolean;
   soundCues: boolean;
   verticalRatio: number;
+  onboardingComplete?: boolean;
   windowX?: number;
   windowY?: number;
 }
@@ -166,9 +169,13 @@ export interface FluxBridgeApi {
   setAuraPreview: (active: boolean) => Promise<void>;
   updateSettings: (patch: Partial<FluxSettings>) => Promise<FluxSettings>;
   nudgeVertical: (deltaPx: number) => Promise<void>;
+  onHudLayout: (listener: (layout: HudLayout) => void) => () => void;
+  setDockRevealed: (revealed: boolean) => void;
   moveWindow: (dx: number, dy: number) => Promise<void>;
   clearMessages: () => Promise<void>;
   openMonitor: () => Promise<void>;
+  openWelcome: () => Promise<void>;
+  completeOnboarding: () => Promise<void>;
   getBackendConfig: () => Promise<BackendConfig | null>;
   saveBackendConfig: (values: Partial<BackendConfig>) => Promise<SaveConfigResult>;
   testBackendKeys: () => Promise<KeysTestResult>;

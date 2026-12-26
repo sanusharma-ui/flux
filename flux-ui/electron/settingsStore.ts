@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: FluxSettings = {
   voiceReplies: false,
   soundCues: true,
   verticalRatio: 0.5,
+  onboardingComplete: false,
 };
 
 export class SettingsStore {
@@ -57,6 +58,8 @@ export class SettingsStore {
       voiceReplies: typeof raw.voiceReplies === "boolean" ? raw.voiceReplies : DEFAULT_SETTINGS.voiceReplies,
       soundCues: typeof raw.soundCues === "boolean" ? raw.soundCues : DEFAULT_SETTINGS.soundCues,
       verticalRatio: ratio,
+      onboardingComplete:
+        typeof raw.onboardingComplete === "boolean" ? raw.onboardingComplete : DEFAULT_SETTINGS.onboardingComplete,
       windowX,
       windowY,
     };

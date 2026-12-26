@@ -1,33 +1,18 @@
 import { app, BrowserWindow, screen, type Rectangle } from "electron";
 import path from "node:path";
 import type { FluxSettings, TraceEvent } from "../src/shared/types";
-
-// 16px transparent shadow padding on every side (+32px total) so corners & shadow never clip.
-const PAD = 16;
-const ORB_PANEL_SIZE = 56;
-const EXPANDED_PANEL_WIDTH = 350;
-const EXPANDED_PANEL_HEIGHT = 480;
-
-const COLLAPSED_W = ORB_PANEL_SIZE + PAD * 2; // 88
-const COLLAPSED_H = ORB_PANEL_SIZE + PAD * 2; // 88
-const EXPANDED_W = EXPANDED_PANEL_WIDTH + PAD * 2; // 382
-const EXPANDED_H = EXPANDED_PANEL_HEIGHT + PAD * 2; // 512
-
-const RESIZE_DURATION_MS = 175;
-
-function easeOutCubic(t: number): number {
-  return 1 - Math.pow(1 - t, 3);
-}
+import { BAR_HEIGHT, BAR_WIDTH, barBounds, layoutHud, type HudLayout } from "../src/shared/hudLayout";
 
 export class WindowManager {
   public hud: BrowserWindow | null = null;
   public aura: BrowserWindow | null = null;
   public monitor: BrowserWindow | null = null;
+  public welcome: BrowserWindow | null = null;
   private expanded = false;
   private settings: FluxSettings;
   private anchorPos: { x: number; y: number } | null = null;
-  private resizeTimer: ReturnType<typeof setInterval> | null = null;
-  private isAnimatingBounds = false;
+  private layout!: HudLayout;
+  private dockRevealed = false;
   private auraVisible = false;
   private onPositionSaved?: (x: number, y: number) => void;
 
@@ -60,173 +45,68 @@ export class WindowManager {
     }
   }
 
-  private getWorkAreaFor(point?: { x: number; y: number }): Rectangle {
-    if (point) {
-      return screen.getDisplayNearestPoint(point).workArea;
-    }
-    return screen.getPrimaryDisplay().workArea;
+  private computeLayout(): HudLayout {
+    const display = this.anchorPos
+      ? screen.getDisplayNearestPoint({ x: this.anchorPos.x + BAR_WIDTH / 2, y: this.anchorPos.y + BAR_HEIGHT / 2 })
+      : screen.getPrimaryDisplay();
+    return layoutHud(display.workArea, this.anchorPos, this.expanded);
   }
 
-  private clampBounds(bounds: Rectangle): Rectangle {
-    const work = this.getWorkAreaFor({
-      x: bounds.x + Math.round(bounds.width / 2),
-      y: bounds.y + Math.round(bounds.height / 2),
-    });
-    const width = Math.min(bounds.width, work.width);
-    const height = Math.min(bounds.height, work.height);
-    const maxX = work.x + work.width - width;
-    const maxY = work.y + work.height - height;
-    return {
-      x: Math.round(Math.min(maxX, Math.max(work.x, bounds.x))),
-      y: Math.round(Math.min(maxY, Math.max(work.y, bounds.y))),
-      width: Math.round(width),
-      height: Math.round(height),
-    };
-  }
-
-  private defaultCollapsedBounds(): Rectangle {
-    const work = screen.getPrimaryDisplay().workArea;
-    if (this.anchorPos) {
-      return this.clampBounds({
-        x: this.anchorPos.x,
-        y: this.anchorPos.y,
-        width: COLLAPSED_W,
-        height: COLLAPSED_H,
-      });
-    }
-    const x = work.x + work.width - COLLAPSED_W - 8;
-    const y = work.y + Math.round((work.height - COLLAPSED_H) * 0.5);
-    return this.clampBounds({ x, y, width: COLLAPSED_W, height: COLLAPSED_H });
-  }
-
-  private computeExpandedBounds(): Rectangle {
-    const current = this.hud && !this.hud.isDestroyed() ? this.hud.getBounds() : this.defaultCollapsedBounds();
-    const work = this.getWorkAreaFor({
-      x: current.x + Math.round(current.width / 2),
-      y: current.y + Math.round(current.height / 2),
-    });
-    const targetH = Math.min(EXPANDED_H, work.height);
-    const targetW = Math.min(EXPANDED_W, work.width);
-
-    const orbCenterX = current.x + current.width / 2;
-    const onRightHalf = orbCenterX >= work.x + work.width / 2;
-    const x = onRightHalf ? current.x + current.width - targetW : current.x;
-
-    const orbCenterY = current.y + current.height / 2;
-    const onBottomHalf = orbCenterY > work.y + work.height * 0.65;
-    const y = onBottomHalf ? current.y + current.height - targetH : current.y;
-
-    return this.clampBounds({ x, y, width: targetW, height: targetH });
-  }
-
-  private computeCollapsedBoundsFromCurrent(): Rectangle {
-    if (this.anchorPos) {
-      return this.clampBounds({
-        x: this.anchorPos.x,
-        y: this.anchorPos.y,
-        width: COLLAPSED_W,
-        height: COLLAPSED_H,
-      });
-    }
-    const current = this.hud && !this.hud.isDestroyed() ? this.hud.getBounds() : this.defaultCollapsedBounds();
-    const work = this.getWorkAreaFor({
-      x: current.x + Math.round(current.width / 2),
-      y: current.y + Math.round(current.height / 2),
-    });
-    const onRightHalf = current.x + current.width / 2 >= work.x + work.width / 2;
-    const x = onRightHalf ? current.x + current.width - COLLAPSED_W : current.x;
-    return this.clampBounds({ x, y: current.y, width: COLLAPSED_W, height: COLLAPSED_H });
-  }
-
-  private animateBounds(target: Rectangle, onComplete?: () => void): void {
+  private applyLayout(): void {
     if (!this.hud || this.hud.isDestroyed()) return;
-    if (this.resizeTimer) {
-      clearInterval(this.resizeTimer);
-      this.resizeTimer = null;
+    const previous = this.layout;
+    this.layout = this.computeLayout();
+    this.hud.setBounds(this.layout.bounds, false);
+    // Dragging normally changes only screen coordinates.
+    if (previous.below !== this.layout.below || previous.dock.x !== this.layout.dock.x ||
+        previous.bounds.height !== this.layout.bounds.height || previous.bounds.width !== this.layout.bounds.width) {
+      this.applyHudShape("resize");
+      this.sendHudLayout();
     }
-
-    const start = this.hud.getBounds();
-    const clampedTarget = this.clampBounds(target);
-
-    if (
-      start.x === clampedTarget.x &&
-      start.y === clampedTarget.y &&
-      start.width === clampedTarget.width &&
-      start.height === clampedTarget.height
-    ) {
-      onComplete?.();
-      return;
-    }
-
-    this.isAnimatingBounds = true;
-    const startTime = Date.now();
-
-    this.resizeTimer = setInterval(() => {
-      if (!this.hud || this.hud.isDestroyed()) {
-        if (this.resizeTimer) clearInterval(this.resizeTimer);
-        this.resizeTimer = null;
-        this.isAnimatingBounds = false;
-        return;
-      }
-
-      const progress = Math.min(1, (Date.now() - startTime) / RESIZE_DURATION_MS);
-      const eased = easeOutCubic(progress);
-
-      const frame: Rectangle = {
-        x: Math.round(start.x + (clampedTarget.x - start.x) * eased),
-        y: Math.round(start.y + (clampedTarget.y - start.y) * eased),
-        width: Math.round(start.width + (clampedTarget.width - start.width) * eased),
-        height: Math.round(start.height + (clampedTarget.height - start.height) * eased),
-      };
-
-      this.hud.setBounds(frame, false);
-
-      if (progress >= 1) {
-        if (this.resizeTimer) clearInterval(this.resizeTimer);
-        this.resizeTimer = null;
-        this.hud.setBounds(clampedTarget, false);
-        this.isAnimatingBounds = false;
-        if (!this.hud.isVisible()) {
-          this.hud.showInactive();
-        }
-        onComplete?.();
-      }
-    }, 16);
   }
 
-  private saveAnchor(x: number, y: number): void {
-    this.anchorPos = { x: Math.round(x), y: Math.round(y) };
-    this.onPositionSaved?.(this.anchorPos.x, this.anchorPos.y);
+  sendHudLayout(): void {
+    if (this.hud && !this.hud.isDestroyed()) this.hud.webContents.send("flux:hud-layout", this.layout);
+  }
+
+  setDockRevealed(revealed: boolean): void {
+    if (this.dockRevealed === revealed) return;
+    this.dockRevealed = revealed;
+    this.applyHudShape("reveal");
   }
 
   private applyHudShape(reason: string): void {
     if (process.platform !== "win32" || !this.hud || this.hud.isDestroyed()) return;
-    const { width, height } = this.hud.getBounds();
-    // A native region excludes the transparent gutter where Windows can paint
-    // an inactive caption strip. Keep CSS rounded edges inside the region.
-    const w = Math.max(1, width - PAD * 2);
-    const h = Math.max(1, height - PAD * 2);
-    const radius = Math.min(this.expanded ? 18 : 28, w / 2, h / 2);
-    const rects: Rectangle[] = [];
-    for (let y = 0; y < h; y++) {
-      const distance = Math.max(0, radius - Math.min(y + 0.5, h - y - 0.5));
-      // Round outward so native clipping does not cut into CSS antialiasing.
-      const inset = Math.max(0, Math.floor(radius - Math.sqrt(radius * radius - distance * distance)) - 1);
-      rects.push({ x: PAD + inset, y: PAD + y, width: Math.max(1, w - inset * 2), height: 1 });
+    const { bounds, dock, panel } = this.layout;
+    const bar = barBounds(this.layout);
+    // Leave the invisible area above the bar available to other apps.
+    const rects: Rectangle[] = [this.dockRevealed ? dock : {
+      ...bar, x: bar.x - bounds.x, y: bar.y - bounds.y,
+    }];
+    if (panel) {
+      const radius = 18;
+      for (let y = 0; y < panel.height; y++) {
+        const distance = Math.max(0, radius - Math.min(y + 0.5, panel.height - y - 0.5));
+        const inset = Math.max(0, Math.floor(radius - Math.sqrt(radius * radius - distance * distance)) - 1);
+        rects.push({ x: panel.x + inset, y: panel.y + y, width: panel.width - inset * 2, height: 1 });
+      }
     }
     try {
       this.hud.setShape(rects);
-      if (reason !== "resize") this.onWindowTrace?.({ category: "IPC", level: "info", stage: "hud_shape",
-        detail: `HUD native shape applied (${reason})`, meta: { width, height, expanded: this.expanded } });
+      if (reason !== "resize" && reason !== "reveal") this.onWindowTrace?.({
+        category: "IPC", level: "info", stage: "hud_shape", detail: `HUD native shape applied (${reason})`,
+        meta: { width: bounds.width, height: bounds.height, expanded: this.expanded },
+      });
     } catch (error) {
       this.onWindowTrace?.({ category: "ERROR", level: "error", stage: "hud_shape",
-        detail: `HUD shape failed: ${String(error)}`, meta: { reason, width, height } });
+        detail: `HUD shape failed: ${String(error)}`, meta: { reason, width: bounds.width, height: bounds.height } });
     }
   }
 
   createAll(): void {
     const preload = path.resolve(__dirname, "preload.cjs");
-    const initial = this.defaultCollapsedBounds();
+    this.layout = this.computeLayout();
+    const initial = this.layout.bounds;
 
     this.hud = new BrowserWindow({
       x: initial.x,
@@ -260,7 +140,6 @@ export class WindowManager {
     this.hud.setMenuBarVisibility(false);
     this.hud.setMenu(null);
     this.applyHudShape("created");
-    this.hud.on("resize", () => this.applyHudShape("resize"));
     this.hud.on("blur", () => this.applyHudShape("blur"));
     this.hud.on("focus", () => this.applyHudShape("focus"));
 
@@ -270,28 +149,23 @@ export class WindowManager {
 
     this.hud.once("ready-to-show", () => {
       if (!this.hud || this.hud.isDestroyed()) return;
-      this.hud.setBounds(this.defaultCollapsedBounds(), false);
+      this.applyLayout();
       this.hud.show();
       if (this.settings.alwaysOnTop) {
         this.hud.moveTop();
       }
     });
 
-    // Remember user's dragged position in expanded mode so collapse returns near where they moved it.
+    // Native dragging of the chat header moves the whole window.
     this.hud.on("moved", () => {
-      if (this.isAnimatingBounds || !this.hud || this.hud.isDestroyed()) return;
+      if (!this.hud || this.hud.isDestroyed()) return;
       const bounds = this.hud.getBounds();
-      if (this.expanded) {
-        const work = this.getWorkAreaFor({
-          x: bounds.x + Math.round(bounds.width / 2),
-          y: bounds.y + Math.round(bounds.height / 2),
-        });
-        const onRightHalf = bounds.x + bounds.width / 2 >= work.x + work.width / 2;
-        const orbX = onRightHalf ? bounds.x + bounds.width - COLLAPSED_W : bounds.x;
-        this.saveAnchor(orbX, bounds.y);
-      } else {
-        this.saveAnchor(bounds.x, bounds.y);
-      }
+      // Windows may round a programmatic move by one DIP at fractional scales.
+      if (Math.abs(bounds.x - this.layout.bounds.x) <= 1 && Math.abs(bounds.y - this.layout.bounds.y) <= 1) return;
+      const bar = barBounds({ ...this.layout, bounds });
+      this.anchorPos = { x: bar.x, y: bar.y };
+      this.applyLayout();
+      this.persistPosition();
     });
 
     this.loadPage(this.hud);
@@ -331,6 +205,7 @@ export class WindowManager {
     this.aura.setIgnoreMouseEvents(true, { forward: true });
     this.loadPage(this.aura, "aura");
 
+    screen.on("display-removed", () => this.repositionHud());
     screen.on("display-metrics-changed", () => {
       this.repositionHud();
       this.repositionAura();
@@ -370,20 +245,9 @@ export class WindowManager {
 
   resetPositionAndShow(): void {
     if (!this.hud || this.hud.isDestroyed()) return;
-    if (this.resizeTimer) {
-      clearInterval(this.resizeTimer);
-      this.resizeTimer = null;
-      this.isAnimatingBounds = false;
-    }
-    const work = screen.getPrimaryDisplay().workArea;
-    const width = this.expanded ? Math.min(EXPANDED_W, work.width) : COLLAPSED_W;
-    const height = this.expanded ? Math.min(EXPANDED_H, work.height) : COLLAPSED_H;
-    const x = work.x + work.width - width - 12;
-    const y = work.y + Math.round((work.height - height) * 0.5);
-    const bounds = this.clampBounds({ x, y, width, height });
-    this.hud.setBounds(bounds, false);
-    const orbX = this.expanded ? bounds.x + bounds.width - COLLAPSED_W : bounds.x;
-    this.saveAnchor(orbX, bounds.y);
+    this.anchorPos = null;
+    this.applyLayout();
+    this.persistPosition();
     if (this.hud.isMinimized()) this.hud.restore();
     this.hud.show();
     this.hud.moveTop();
@@ -391,32 +255,9 @@ export class WindowManager {
 
   setExpanded(expanded: boolean, focus = false): void {
     if (!this.hud || this.hud.isDestroyed()) return;
-    if (this.expanded === expanded) {
-      this.ensureVisible(expanded && focus);
-      if (expanded && focus) {
-        this.hud.webContents.send("flux:focus-composer");
-      }
-      return;
-    }
-
-    if (!this.expanded && expanded) {
-      const curr = this.hud.getBounds();
-      this.saveAnchor(curr.x, curr.y);
-    }
-
     this.expanded = expanded;
-    const target = expanded ? this.computeExpandedBounds() : this.computeCollapsedBoundsFromCurrent();
-
-    this.animateBounds(target, () => {
-      if (!this.hud || this.hud.isDestroyed()) return;
-      if (expanded && focus) {
-        this.hud.show();
-        this.hud.focus();
-        this.hud.webContents.send("flux:focus-composer");
-      } else {
-        this.ensureVisible(false);
-      }
-    });
+    this.ensureVisible(expanded && focus);
+    if (expanded && focus) this.hud.webContents.send("flux:focus-composer");
   }
 
   isExpanded(): boolean {
@@ -424,18 +265,17 @@ export class WindowManager {
   }
 
   moveWindowBy(dx: number, dy: number): void {
-    if (!this.hud || this.hud.isDestroyed() || this.isAnimatingBounds) return;
-    const current = this.hud.getBounds();
-    const next = this.clampBounds({
-      x: current.x + dx,
-      y: current.y + dy,
-      width: current.width,
-      height: current.height,
-    });
-    this.hud.setBounds(next, false);
-    if (!this.expanded) {
-      this.saveAnchor(next.x, next.y);
-    }
+    if (!this.hud || this.hud.isDestroyed()) return;
+    const bar = barBounds(this.layout);
+    this.anchorPos = { x: Math.round(bar.x + dx), y: Math.round(bar.y + dy) };
+    this.applyLayout();
+    this.persistPosition();
+  }
+
+  private persistPosition(): void {
+    const { x, y } = barBounds(this.layout);
+    this.anchorPos = { x, y };
+    this.onPositionSaved?.(x, y);
   }
 
   nudgeVertical(deltaPx: number): number {
@@ -444,9 +284,7 @@ export class WindowManager {
   }
 
   repositionHud(): void {
-    if (!this.hud || this.hud.isDestroyed()) return;
-    const current = this.hud.getBounds();
-    this.hud.setBounds(this.clampBounds(current), false);
+    this.applyLayout();
   }
 
   repositionAura(): void {
@@ -483,8 +321,8 @@ export class WindowManager {
 
     const preload = path.resolve(__dirname, "monitorPreload.cjs");
     this.monitor = new BrowserWindow({
-      width: 760,
-      height: 580,
+      width: 920,
+      height: 660,
       minWidth: 560,
       minHeight: 420,
       title: "FLUX — Live Activity Monitor",
@@ -519,6 +357,69 @@ export class WindowManager {
     }
   }
 
+  openWelcomeWindow(): void {
+    if (this.welcome && !this.welcome.isDestroyed()) {
+      if (this.welcome.isMinimized()) {
+        this.welcome.restore();
+      }
+      this.welcome.show();
+      this.welcome.focus();
+      return;
+    }
+
+    const preload = path.resolve(__dirname, "preload.cjs");
+    const work = screen.getPrimaryDisplay().workArea;
+    const width = Math.min(720, work.width - 32);
+    const height = Math.min(548, work.height - 32);
+    const x = work.x + Math.round((work.width - width) / 2);
+    const y = work.y + Math.round((work.height - height) / 2);
+
+    this.welcome = new BrowserWindow({
+      x,
+      y,
+      width,
+      height,
+      minWidth: 600,
+      minHeight: 460,
+      title: "Welcome to FLUX",
+      frame: false,
+      resizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      backgroundColor: "#090A0F",
+      autoHideMenuBar: true,
+      show: false,
+      webPreferences: {
+        preload,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+
+    this.welcome.setMenuBarVisibility(false);
+    this.welcome.setMenu(null);
+
+    this.welcome.once("ready-to-show", () => {
+      if (!this.welcome || this.welcome.isDestroyed()) return;
+      this.welcome.show();
+      this.welcome.focus();
+    });
+
+    this.welcome.on("closed", () => {
+      this.welcome = null;
+    });
+
+    this.loadPage(this.welcome, "welcome");
+  }
+
+  closeWelcomeWindow(): void {
+    if (this.welcome && !this.welcome.isDestroyed()) {
+      this.welcome.close();
+      this.welcome = null;
+    }
+  }
+
   sendToMonitor(channel: string, payload: unknown): void {
     if (this.monitor && !this.monitor.isDestroyed()) {
       this.monitor.webContents.send(channel, payload);
@@ -532,12 +433,15 @@ export class WindowManager {
     if (this.aura && !this.aura.isDestroyed()) {
       this.aura.webContents.send(channel, payload);
     }
+    if (this.welcome && !this.welcome.isDestroyed()) {
+      this.welcome.webContents.send(channel, payload);
+    }
   }
 
   closeAll(): void {
-    if (this.resizeTimer) {
-      clearInterval(this.resizeTimer);
-      this.resizeTimer = null;
+    if (this.welcome && !this.welcome.isDestroyed()) {
+      this.welcome.destroy();
+      this.welcome = null;
     }
     if (this.monitor && !this.monitor.isDestroyed()) {
       this.monitor.destroy();

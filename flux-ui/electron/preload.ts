@@ -1,3 +1,4 @@
+import type { HudLayout } from "../src/shared/hudLayout";
 import { contextBridge, ipcRenderer } from "electron";
 import type { ActionPoint, FluxBridgeApi, FluxSettings, FluxSnapshot, GuidanceHighlight } from "../src/shared/types";
 
@@ -14,9 +15,18 @@ const api: FluxBridgeApi = {
   setAuraPreview: (active: boolean) => ipcRenderer.invoke("flux:set-aura-preview", active),
   updateSettings: (patch: Partial<FluxSettings>) => ipcRenderer.invoke("flux:update-settings", patch),
   nudgeVertical: (deltaPx: number) => ipcRenderer.invoke("flux:nudge-vertical", deltaPx),
+  onHudLayout: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, layout: HudLayout) => listener(layout);
+    ipcRenderer.on("flux:hud-layout", wrapped);
+    ipcRenderer.send("flux:request-hud-layout");
+    return () => ipcRenderer.removeListener("flux:hud-layout", wrapped);
+  },
+  setDockRevealed: (revealed) => ipcRenderer.send("flux:dock-revealed", revealed),
   moveWindow: (dx: number, dy: number) => ipcRenderer.invoke("flux:move-window", dx, dy),
   clearMessages: () => ipcRenderer.invoke("flux:clear-messages"),
   openMonitor: () => ipcRenderer.invoke("flux:open-monitor"),
+  openWelcome: () => ipcRenderer.invoke("flux:open-welcome"),
+  completeOnboarding: () => ipcRenderer.invoke("flux:complete-onboarding"),
   getBackendConfig: () => ipcRenderer.invoke("flux:get-backend-config"),
   saveBackendConfig: (values) => ipcRenderer.invoke("flux:save-backend-config", values),
   testBackendKeys: () => ipcRenderer.invoke("flux:test-backend-keys"),

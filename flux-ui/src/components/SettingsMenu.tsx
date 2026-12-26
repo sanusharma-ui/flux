@@ -20,6 +20,7 @@ interface SettingsMenuProps {
   onUpdateSettings: (patch: Partial<FluxSettings>) => void;
   onOpenApiKeys: () => void;
   onOpenMonitor: () => void;
+  onOpenWelcome?: () => void;
   onOpenBackendSettings: () => void;
   onCheckForUpdates: () => void;
   onInstallUpdate: () => void;
@@ -38,6 +39,7 @@ export function SettingsMenu({
   onUpdateSettings,
   onOpenApiKeys,
   onOpenMonitor,
+  onOpenWelcome,
   onOpenBackendSettings,
   onCheckForUpdates,
   onInstallUpdate,
@@ -53,7 +55,7 @@ export function SettingsMenu({
       const target = event.target as Node | null;
       if (!menuRef.current || !target) return;
       if (menuRef.current.contains(target)) return;
-      // Ignore clicks on the gear button itself (it toggles cleanly).
+      // The gear and HUD buttons handle menu dismissal in their own click handlers.
       if ((target as HTMLElement).closest?.("[data-settings-trigger='true']")) return;
       onClose();
     };
@@ -184,6 +186,21 @@ export function SettingsMenu({
         <span className="menu-row-label">Activity Monitor</span>
         <span className="menu-pill">LOG</span>
       </button>
+
+      {onOpenWelcome && (
+        <button
+          type="button"
+          role="menuitem"
+          className="menu-row"
+          onClick={() => {
+            onOpenWelcome();
+            onClose();
+          }}
+        >
+          <span className="menu-row-label">Welcome Guide</span>
+          <span className="menu-pill">TOUR</span>
+        </button>
+      )}
 
       <button
         type="button"

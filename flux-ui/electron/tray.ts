@@ -102,7 +102,7 @@ export class FluxTray {
       { label: title, enabled: false },
       { type: "separator" },
       { label: "Toggle FLUX (Ctrl+Space)", click: () => this.handlers.onToggleExpand() },
-      { label: "Bring Orb to Front / Reset Position", click: () => this.handlers.onResetPosition() },
+      { label: "Bring HUD to Front / Reset Position", click: () => this.handlers.onResetPosition() },
       { type: "separator" },
       {
         label: paused ? "Resume FLUX" : "Pause FLUX",

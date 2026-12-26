@@ -258,6 +258,17 @@ function registerIpc(): void {
     windows.openMonitorWindow();
   });
 
+  ipcMain.handle("flux:open-welcome", () => {
+    windows.openWelcomeWindow();
+  });
+
+  ipcMain.handle("flux:complete-onboarding", () => {
+    store.update({ onboardingComplete: true });
+    windows.closeWelcomeWindow();
+    windows.ensureVisible(false);
+    syncAll();
+  });
+
   ipcMain.handle("flux:monitor-get-history", () => traceHistory.slice());
 
   ipcMain.handle("flux:monitor-clear-history", () => {
@@ -404,6 +415,13 @@ function registerIpc(): void {
   ipcMain.handle("flux:nudge-vertical", (_event, deltaPx: unknown) => {
     if (typeof deltaPx !== "number" || !Number.isFinite(deltaPx)) return;
     windows.nudgeVertical(deltaPx);
+  });
+
+  ipcMain.on("flux:request-hud-layout", (event) => {
+    if (event.sender === windows.hud?.webContents) windows.sendHudLayout();
+  });
+  ipcMain.on("flux:dock-revealed", (event, revealed: unknown) => {
+    if (event.sender === windows.hud?.webContents) windows.setDockRevealed(revealed === true);
   });
 
   ipcMain.handle("flux:move-window", (_event, dx: unknown, dy: unknown) => {
@@ -667,6 +685,9 @@ app.whenReady().then(() => {
 
   registerIpc();
   windows.createAll();
+  if (!store.get().onboardingComplete) {
+    windows.openWelcomeWindow();
+  }
   registerShortcuts();
   backend.start(process.platform === "win32" ? windows.hud?.getNativeWindowHandle().readUInt32LE(0) : undefined);
   if (app.isPackaged && process.platform === "win32") {

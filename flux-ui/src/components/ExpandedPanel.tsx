@@ -1,11 +1,17 @@
 import type React from "react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import type { Box } from "../shared/hudLayout";
 import type { FluxSettings, FluxSnapshot, FluxStatus } from "../shared/types";
 import { ApiKeysView } from "./ApiKeysView";
 import { MessageContent } from "./MessageContent";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface ExpandedPanelProps {
+  panel: Box;
+  settingsOpen: boolean;
+  setSettingsOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  keysOpen: boolean;
+  setKeysOpen: (open: boolean) => void;
   snapshot: FluxSnapshot;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   onSendChat: (text: string) => void;
@@ -19,6 +25,7 @@ interface ExpandedPanelProps {
   onCollapse: () => void;
   onClearMessages: () => void;
   onOpenMonitor: () => void;
+  onOpenWelcome?: () => void;
   onCheckForUpdates: () => void;
   onInstallUpdate: () => void;
   onTerminate: () => void;
@@ -123,6 +130,11 @@ function CopyMessageButton({ text, role }: { text: string; role: "user" | "flux"
 }
 
 export function ExpandedPanel({
+  panel,
+  settingsOpen,
+  setSettingsOpen,
+  keysOpen,
+  setKeysOpen,
   snapshot,
   composerRef,
   onSendChat,
@@ -136,13 +148,12 @@ export function ExpandedPanel({
   onCollapse,
   onClearMessages,
   onOpenMonitor,
+  onOpenWelcome,
   onCheckForUpdates,
   onInstallUpdate,
   onTerminate,
 }: ExpandedPanelProps) {
   const [input, setInput] = useState("");
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [keysOpen, setKeysOpen] = useState(false);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const composerId = useId();
 
@@ -201,6 +212,7 @@ export function ExpandedPanel({
   return (
     <section
       className={`panel ${isBusy ? "panel--busy" : ""} ${snapshot.liveActive ? "panel--live" : ""}`}
+      style={{ left: panel.x, top: panel.y, width: panel.width, height: panel.height }}
       aria-label="FLUX Assistant"
     >
       {/* Top specular rim + ambient sci-fi glow */}
@@ -265,8 +277,8 @@ export function ExpandedPanel({
             type="button"
             className="hdr-icon-btn"
             onClick={onCollapse}
-            title="Collapse to orb (Esc)"
-            aria-label="Collapse to orb"
+            title="Collapse to HUD (Esc)"
+            aria-label="Collapse to HUD"
           >
             <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" aria-hidden="true">
               <path d="M4.5 9h9" />
@@ -302,6 +314,7 @@ export function ExpandedPanel({
           onUpdateSettings={onUpdateSettings}
           onOpenApiKeys={() => setKeysOpen(true)}
           onOpenMonitor={onOpenMonitor}
+          onOpenWelcome={onOpenWelcome}
           onOpenBackendSettings={() => onAction("settings")}
           onCheckForUpdates={onCheckForUpdates}
           onInstallUpdate={onInstallUpdate}
@@ -340,7 +353,7 @@ export function ExpandedPanel({
         <>
           {/* Scrollable Chat Log */}
           <div className="chat-log" role="log" aria-live="polite" aria-label="FLUX chat log">
-            {snapshot.messages.length === 0 ? (
+            {snapshot.messages.every(message => message.role === "system") && !isBusy && (
               <div className="chat-empty">
                 <div className="empty-core" aria-hidden="true">
                   <svg viewBox="0 0 56 56" width="52" height="52" className="empty-core-svg">
@@ -360,9 +373,9 @@ export function ExpandedPanel({
                     <circle cx="28" cy="28" r="3.2" className="empty-core-dot" />
                   </svg>
                 </div>
-                <span className="chat-empty-title">FLUX Command Ready</span>
+                <span className="chat-empty-title">How can I help?</span>
                 <span className="chat-empty-hint">
-                  Type a command, speak in English/Hinglish, or launch Live Mode
+                  Type a message or speak in English or Hinglish.
                 </span>
                 <div className="starter-grid" role="group" aria-label="Suggested commands">
                   {STARTER_PROMPTS.map((item) => (
@@ -379,28 +392,27 @@ export function ExpandedPanel({
                   ))}
                 </div>
               </div>
-            ) : (
-              snapshot.messages.map((msg) =>
-                msg.role === "system" ? (
-                  <div key={msg.id} className="sys-line" title={msg.text}>
-                    <span className="sys-time">{formatTime(msg.timestamp)}</span>
-                    <span className="sys-dot" aria-hidden="true">&middot;</span>
-                    <span className="sys-text">{msg.text}</span>
-                  </div>
-                ) : (
-                  <div key={msg.id} className={`bubble-row bubble-row--${msg.role}`}>
-                    <div className={`bubble bubble--${msg.role}`}>
-                      <div className="bubble-top">
-                        <span className="bubble-sender">
-                          {msg.role === "flux" ? "FLUX" : "YOU"}
-                        </span>
-                        <CopyMessageButton text={msg.text} role={msg.role} />
-                      </div>
-                      <MessageContent text={msg.text} />
-                      <time className="bubble-time">{formatTime(msg.timestamp)}</time>
+            )}
+            {snapshot.messages.map((msg) =>
+              msg.role === "system" ? (
+                <div key={msg.id} className="sys-line" title={msg.text}>
+                  <span className="sys-time">{formatTime(msg.timestamp)}</span>
+                  <span className="sys-dot" aria-hidden="true">&middot;</span>
+                  <span className="sys-text">{msg.text}</span>
+                </div>
+              ) : (
+                <div key={msg.id} className={`bubble-row bubble-row--${msg.role}`}>
+                  <div className={`bubble bubble--${msg.role}`}>
+                    <div className="bubble-top">
+                      <span className="bubble-sender">
+                        {msg.role === "flux" ? "FLUX" : "YOU"}
+                      </span>
+                      <CopyMessageButton text={msg.text} role={msg.role} />
                     </div>
+                    <MessageContent text={msg.text} />
+                    <time className="bubble-time">{formatTime(msg.timestamp)}</time>
                   </div>
-                )
+                </div>
               )
             )}
 
@@ -600,7 +612,7 @@ export function ExpandedPanel({
                     ? "Paused — click Resume..."
                     : snapshot.liveActive
                       ? "Live active — speak or type..."
-                      : "Command FLUX..."
+                      : "Message FLUX..."
                 }
                 disabled={snapshot.paused}
               />
